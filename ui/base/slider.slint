@@ -118,7 +118,7 @@ export component KindleSlider inherits Rectangle {
         width: root.value-width;
         height: parent.height;
         text: root.display-value;
-        font-family: KindleTheme.numeric-font;
+        font-family: root.value-override != "" ? KindleTheme.sans-font : KindleTheme.numeric-font;
         font-weight: 700;
         color: root.enabled ? KindleTheme.ink : KindleTheme.disabled;
         horizontal-alignment: right;

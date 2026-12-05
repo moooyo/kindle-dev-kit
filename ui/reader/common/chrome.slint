@@ -34,6 +34,7 @@ export component KindleReaderHeader inherits Rectangle {
     KindleIconButton {
         x: root.inset;
         y: (root.content-height - self.height) / 2;
+        width: KindleTheme.touch;
         icon: "back";
         label: root.back-label;
         clicked => { root.back(); }

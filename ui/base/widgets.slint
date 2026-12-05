@@ -237,6 +237,7 @@ export component KindleIconButton inherits Rectangle {
     property <color> fg: !root.enabled ? KindleTheme.disabled : root.inverted ? KindleTheme.paper : KindleTheme.ink;
     property <length> text-gap: root.text != "" ? 6px : 0px;
     preferred-width: root.text != "" ? max(KindleTheme.touch, root.icon-size + root.text-gap + caption.preferred-width + 16px) : KindleTheme.touch;
+    width: self.preferred-width;
     height: KindleTheme.touch;
     background: root.inverted ? KindleTheme.ink : transparent;
     accessible-role: button;
