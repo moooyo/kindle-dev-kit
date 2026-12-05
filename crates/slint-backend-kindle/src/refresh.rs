@@ -1,151 +1,14 @@
 //! Project-owned queued refresh extension; see PATCHES.md for provenance.
 
-use std::fmt;
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::lifecycle::LifecycleState;
-
-const MAX_PENDING: usize = 32;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum RefreshWaveform {
-    #[default]
-    Auto,
-    Gc16,
-    Gl16,
-    Reagl,
-    Du,
-    A2,
-}
-
-/// Animation direction in the application's logical screen coordinates.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SwipeDirection {
-    Left,
-    Right,
-    Up,
-    Down,
-}
-
-impl SwipeDirection {
-    pub(crate) fn rotated(self, degrees: u32) -> Self {
-        let mut direction = self;
-        for _ in 0..((degrees % 360) / 90) {
-            direction = match direction {
-                Self::Left => Self::Up,
-                Self::Up => Self::Right,
-                Self::Right => Self::Down,
-                Self::Down => Self::Left,
-            };
-        }
-        direction
-    }
-
-    pub(crate) const fn native_value(self) -> u32 {
-        match self {
-            Self::Down => 0,
-            Self::Up => 1,
-            Self::Left => 2,
-            Self::Right => 3,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct PhysicalRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: u32,
-    pub height: u32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RefreshArea {
-    /// The dirty pixels from this frame. No dirty pixels means no update.
-    Dirty,
-    Full,
-    /// Window physical coordinates, before the backend's render rotation.
-    Rect(PhysicalRect),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RefreshRequest {
-    pub waveform: RefreshWaveform,
-    pub flashing: bool,
-    pub animation: Option<SwipeDirection>,
-    pub area: RefreshArea,
-}
-
-impl RefreshRequest {
-    pub const fn full() -> Self {
-        Self {
-            waveform: RefreshWaveform::Gc16,
-            flashing: true,
-            animation: None,
-            area: RefreshArea::Full,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RefreshError {
-    EmptyRegion,
-    EventLoopTerminated,
-    QueuePoisoned,
-    DisplaySuspended,
-}
-
-impl fmt::Display for RefreshError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::EmptyRegion => "refresh rectangle has no area",
-            Self::EventLoopTerminated => "the Kindle event loop has terminated",
-            Self::QueuePoisoned => "the refresh queue lock was poisoned",
-            Self::DisplaySuspended => "the Kindle display is suspended",
-        })
-    }
-}
-
-impl std::error::Error for RefreshError {}
-
-#[derive(Default)]
-pub(crate) struct PendingRefresh {
-    requests: Vec<RefreshRequest>,
-    overflowed: bool,
-}
-
-impl PendingRefresh {
-    fn push(&mut self, request: RefreshRequest) {
-        if self.overflowed {
-            return;
-        }
-        if self.requests.len() == MAX_PENDING {
-            // A stalled producer must not grow an unbounded allocation. A full
-            // refresh conservatively includes all requests already accepted.
-            self.requests.clear();
-            self.requests.push(RefreshRequest::full());
-            self.overflowed = true;
-        } else {
-            self.requests.push(request);
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.requests.is_empty()
-    }
-
-    pub(crate) fn requests_full_or_rect(&self) -> bool {
-        self.requests
-            .iter()
-            .any(|request| !matches!(request.area, RefreshArea::Dirty))
-    }
-
-    pub(crate) fn take(&mut self) -> Self {
-        std::mem::take(self)
-    }
-}
+pub use kindle_hw::refresh::{
+    MAX_PENDING_REFRESHES as MAX_PENDING, PendingRefresh, PhysicalRect, RefreshArea, RefreshError,
+    RefreshRequest, RefreshWaveform, ResolvedRefresh, SwipeDirection,
+};
 
 /// A thread-safe producer. Success acknowledges queueing, not a panel result.
 #[derive(Clone)]
@@ -192,14 +55,6 @@ impl RefreshHandle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ResolvedRefresh {
-    pub region: PhysicalRect,
-    pub waveform: RefreshWaveform,
-    pub flashing: bool,
-    pub animation: Option<SwipeDirection>,
-}
-
 /// Resolve only after the current pixels have been written to the framebuffer.
 pub(crate) fn resolve(
     pending: PendingRefresh,
@@ -214,7 +69,7 @@ pub(crate) fn resolve(
     let mut flashing = false;
     let mut animation = None;
     let mut animation_conflict = false;
-    for request in pending.requests {
+    for &request in pending.requests() {
         let requested_region = match request.area {
             RefreshArea::Dirty => dirty,
             RefreshArea::Full => clamp(
