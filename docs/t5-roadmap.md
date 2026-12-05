@@ -50,7 +50,9 @@ of cross-app duplication across `aidokuForKindle`, `weread`, and `bilicomics`.
      strided f32 & Q8 vertical row accumulation, white-border margin scanning,
      and Gray8->RGB8 expansion.
 
-5. **T5-E: Native Home Catalog Entry & App Tail Cleanups (`c/catalog_entry/`)**
-   - Shared Kindle home-screen catalog entry hooks/dispatcher (`document-launcher.sh`,
-     native catalog client) plus remaining app-side tail migrations
-     (`DeviceProfile` and `sh/kindle-launcher-lib.sh`).
+5. **T5-E (done): App Tail Cleanups & T5-D NEON Pilot**
+   - Aidoku delegates `DeviceProfile` geometry/capabilities to
+     `kindle-hw::profile::DeviceProfile` and all 8 shared NEON imaging kernels
+     in `src/imaging/cover_neon.c` to `c/imaging_neon/kindle_imaging_neon.c`.
+   - Native home-screen catalog entry hooks remain app-local until more than
+     one app converges on a single catalog-entry protocol.
