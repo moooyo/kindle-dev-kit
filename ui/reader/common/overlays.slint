@@ -1,0 +1,102 @@
+// Layer 2 (@kindle-ui/reader/common): In-reader toast, loading/error state
+// overlay, and modal dialog card shells.
+
+import { KindleTheme } from "../../base/theme.slint";
+import { KindleText, KindleCaption, KindleTitle, KindleActionButton } from "../../base/widgets.slint";
+
+export component KindleReaderToast inherits Rectangle {
+    in property <string> message;
+    height: max(KindleTheme.touch, toast-text.preferred-height + 20px);
+    background: KindleTheme.ink;
+
+    toast-text := KindleText {
+        x: 20px;
+        y: 0px;
+        width: max(0px, parent.width - 40px);
+        height: parent.height;
+        text: root.message;
+        font-size: KindleTheme.caption-size;
+        color: KindleTheme.paper;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+}
+
+export component KindleReaderStateOverlay inherits Rectangle {
+    in property <string> title: "";
+    in property <string> message: "";
+    in property <string> action-label: "";
+    in property <bool> opaque: false;
+    callback action();
+
+    background: root.opaque ? KindleTheme.paper : transparent;
+
+    VerticalLayout {
+        alignment: center;
+        padding-left: KindleTheme.margin * 2;
+        padding-right: KindleTheme.margin * 2;
+        spacing: 16px;
+
+        if root.title != "": KindleText {
+            text: root.title;
+            font-size: KindleTheme.heading-size;
+            font-weight: 700;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+
+        if root.message != "": KindleCaption {
+            text: root.message;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+
+        if root.action-label != "": HorizontalLayout {
+            alignment: center;
+            KindleActionButton {
+                text: root.action-label;
+                primary: true;
+                clicked => { root.action(); }
+            }
+        }
+    }
+}
+
+export component KindleReaderDialogCard inherits Rectangle {
+    in property <string> title: "";
+    in property <string> close-label: "Done";
+    callback close();
+
+    property <length> pad: KindleTheme.scribe ? 28px : 20px;
+    background: KindleTheme.paper;
+    border-width: KindleTheme.popup-border;
+    border-color: KindleTheme.ink;
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    VerticalLayout {
+        padding: root.pad;
+        spacing: 16px;
+
+        HorizontalLayout {
+            spacing: 12px;
+            KindleTitle {
+                text: root.title;
+                font-size: KindleTheme.scribe ? 26px : 21px;
+                horizontal-stretch: 1;
+            }
+            KindleActionButton {
+                text: root.close-label;
+                primary: true;
+                clicked => { root.close(); }
+            }
+        }
+
+        @children
+    }
+}

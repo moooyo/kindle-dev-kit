@@ -1,0 +1,126 @@
+// Layer 2 (@kindle-ui/reader/common): Responsive KSC/KPW6 setting primitives
+// shared by comic reading settings and plain-text typography panels.
+
+import { KindleTheme } from "../../base/theme.slint";
+import {
+    KindleText,
+    KindleCaption,
+    KindleIconButton,
+    KindleSegmentedOption,
+    KindleSegmentedControl,
+} from "../../base/widgets.slint";
+import { KindleSlider } from "../../base/slider.slint";
+
+export component KindleSettingSectionLabel inherits KindleCaption {
+    height: KindleTheme.scribe ? 26px : 22px;
+    font-size: KindleTheme.scribe ? 16px : 14px;
+    font-weight: 700;
+    letter-spacing: 1px;
+}
+
+// Single option row: stacked label-above-control on KSC (great for 2-column
+// grids), compact inline label+control on KPW6 (or forced stacked).
+export component KindleSettingRow inherits Rectangle {
+    in property <string> label;
+    in property <string> value;
+    in property <[KindleSegmentedOption]> options;
+    in property <bool> enabled: true;
+    in property <bool> paused: false;
+    in property <bool> stacked: KindleTheme.scribe;
+    in property <length> label-width: 108px;
+    callback selected(string);
+
+    property <length> control-height: KindleTheme.scribe ? 50px : 44px;
+    height: root.stacked ? (26px + 6px + root.control-height) : max(KindleTheme.row-height, root.control-height + 8px);
+
+    KindleCaption {
+        x: 0px;
+        y: root.stacked ? 0px : 0px;
+        width: root.stacked ? parent.width : root.label-width;
+        height: root.stacked ? 26px : parent.height;
+        text: root.label;
+        font-size: root.stacked ? (KindleTheme.scribe ? 16px : 14px) : KindleTheme.caption-size;
+        font-weight: root.stacked ? 700 : 500;
+        color: root.enabled && !root.paused ? KindleTheme.secondary : KindleTheme.disabled;
+    }
+
+    KindleSegmentedControl {
+        x: root.stacked ? 0px : root.label-width + 12px;
+        y: root.stacked ? 32px : (parent.height - self.height) / 2;
+        width: max(0px, parent.width - self.x);
+        cell-height: root.control-height;
+        accessible-group: root.label;
+        options: root.options;
+        value: root.value;
+        enabled: root.enabled;
+        paused: root.paused;
+        chosen(id) => { root.selected(id); }
+    }
+}
+
+// Secondary drawer sub-page header: "<- Parent · Current".
+export component KindleSubsheetHeader inherits Rectangle {
+    in property <string> back-title: "Back";
+    in property <string> title: "";
+    callback back();
+
+    height: KindleTheme.touch;
+
+    HorizontalLayout {
+        spacing: 4px;
+        KindleIconButton {
+            icon: "back";
+            text: root.back-title;
+            clicked => { root.back(); }
+        }
+        if root.title != "": KindleText {
+            text: "· " + root.title;
+            font-size: KindleTheme.heading-size;
+            font-weight: 700;
+            horizontal-stretch: 1;
+        }
+    }
+
+    Rectangle {
+        x: 0px;
+        y: parent.height - KindleTheme.rule-width;
+        width: parent.width;
+        height: KindleTheme.rule-width;
+        background: KindleTheme.line;
+    }
+}
+
+// Compact labelled numeric slider row for font sizes, contrast, or margins.
+export component KindleScaleRow inherits Rectangle {
+    in property <string> label;
+    in property <int> value: 0;
+    in property <int> minimum: 0;
+    in property <int> maximum: 24;
+    in property <bool> enabled: true;
+    in property <bool> separator: false;
+    in property <int> input-epoch: 0;
+    in property <string> value-override: "";
+    in property <length> label-width: KindleTheme.scribe ? 84px : 68px;
+    in property <length> value-width: KindleTheme.scribe ? 60px : 48px;
+    callback committed(int);
+
+    height: KindleTheme.row-height;
+
+    KindleSlider {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        label: root.label;
+        value: root.value;
+        minimum: root.minimum;
+        maximum: root.maximum;
+        enabled: root.enabled;
+        separator: root.separator;
+        input-epoch: root.input-epoch;
+        value-override: root.value-override;
+        label-width: root.label-width;
+        value-width: root.value-width;
+        committed(v) => { root.committed(v); }
+    }
+}

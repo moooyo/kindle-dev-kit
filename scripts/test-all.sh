@@ -29,7 +29,7 @@ echo "==> C dbus_lipc host + mock D-Bus tests"
 KINDLE_DBUS_TEST_CLI="$TMP_BIN/test_dbus_cli" \
     python3 -m unittest "$ROOT/c/dbus_lipc/tests/test_dbus_lipc.py" -v
 
-echo "==> Rust workspace tests (kindle-hot-pages + kindle-hw)"
+echo "==> Rust workspace tests (kindle-fonts + kindle-hot-pages + kindle-hw + slint-backend-kindle + kindle-ui-check)"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --workspace --manifest-path "$ROOT/Cargo.toml"
 
 if command -v zig >/dev/null 2>&1; then

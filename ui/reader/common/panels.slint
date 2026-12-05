@@ -1,0 +1,158 @@
+// Layer 2 (@kindle-ui/reader/common): Shared hardware and display control
+// panels backed by kindle-hw::{frontlight, refresh_policy}.
+
+import { KindleTheme } from "../../base/theme.slint";
+import {
+    KindleText,
+    KindleInlineAction,
+    KindleSegmentedOption,
+    KindleSegmentedControl,
+    KindleToggleRow,
+} from "../../base/widgets.slint";
+import { KindleSlider } from "../../base/slider.slint";
+import { KindleSettingSectionLabel } from "settings-primitives.slint";
+
+// Frontlight & night-mode drawer panel (brightness 0..24, warmth 0..24,
+// optional night-mode toggle, plus @children slot for app-specific rows such as
+// Aidoku's image contrast slider).
+export component KindleFrontlightPanel inherits VerticalLayout {
+    in property <int> brightness: 0;
+    in property <int> warmth: 0;
+    in property <bool> brightness-available: true;
+    in property <bool> warmth-available: true;
+    in property <bool> light-busy: false;
+    in property <bool> show-night-mode: true;
+    in property <bool> night-mode: false;
+    in property <bool> night-mode-available: true;
+    in property <int> input-epoch: 0;
+
+    in property <string> brightness-label: "Brightness";
+    in property <string> warmth-label: "Warmth";
+    in property <string> night-mode-label: "Night mode";
+    in property <string> unavailable-label: "—";
+
+    callback brightness-committed(int);
+    callback warmth-committed(int);
+    callback night-mode-toggled(bool);
+
+    spacing: 0px;
+
+    property <length> unified-label-width: max(
+        KindleTheme.scribe ? 84px : 68px,
+        max(brightness-slider.natural-label-width, warmth-slider.natural-label-width)
+    );
+    property <length> unified-value-width: KindleTheme.scribe ? 60px : 48px;
+
+    brightness-slider := KindleSlider {
+        label: root.brightness-label;
+        value: root.brightness;
+        minimum: 0;
+        maximum: 24;
+        enabled: root.brightness-available && !root.light-busy;
+        input-epoch: root.input-epoch;
+        value-override: root.brightness-available ? "" : root.unavailable-label;
+        label-width: root.unified-label-width;
+        value-width: root.unified-value-width;
+        separator: true;
+        committed(v) => { root.brightness-committed(v); }
+    }
+
+    warmth-slider := KindleSlider {
+        label: root.warmth-label;
+        value: root.warmth;
+        minimum: 0;
+        maximum: 24;
+        enabled: root.warmth-available && !root.light-busy;
+        input-epoch: root.input-epoch;
+        value-override: root.warmth-available ? "" : root.unavailable-label;
+        label-width: root.unified-label-width;
+        value-width: root.unified-value-width;
+        separator: root.show-night-mode;
+        committed(v) => { root.warmth-committed(v); }
+    }
+
+    @children
+
+    if root.show-night-mode: KindleToggleRow {
+        text: root.night-mode-label;
+        checked: root.night-mode;
+        enabled: root.night-mode-available;
+        toggled(next) => { root.night-mode-toggled(next); }
+    }
+}
+
+// Unified E-ink refresh policy panel mapped to kindle-hw::refresh_policy.
+// Supports both comic readers (interval + display mode + optional extra rows)
+// and text readers (interval + immediate full refresh).
+export component KindleRefreshPolicyPanel inherits VerticalLayout {
+    in property <string> interval-label: "Full refresh";
+    in property <string> refresh-now-label: "Refresh now";
+    in property <[KindleSegmentedOption]> interval-options: [
+        { id: "1", label: "Every page" },
+        { id: "6", label: "6 pages" },
+        { id: "12", label: "12 pages" },
+        { id: "0", label: "Never" },
+    ];
+    in property <string> interval-value: "6";
+    in property <bool> interval-enabled: true;
+
+    in property <bool> show-display-mode: false;
+    in property <string> display-mode-label: "Display mode";
+    in property <[KindleSegmentedOption]> display-mode-options: [
+        { id: "fast", label: "Fast" },
+        { id: "normal", label: "Normal" },
+        { id: "high_quality", label: "High" },
+        { id: "kindle", label: "Kindle" },
+    ];
+    in property <string> display-mode-value: "normal";
+
+    callback interval-selected(string);
+    callback display-mode-selected(string);
+    callback refresh-now();
+
+    spacing: KindleTheme.scribe ? 12px : 10px;
+
+    Rectangle {
+        height: KindleTheme.touch;
+        KindleText {
+            x: 0px;
+            y: 0px;
+            width: max(0px, clear-action.x - 12px);
+            height: parent.height;
+            text: root.interval-label;
+        }
+        clear-action := KindleInlineAction {
+            x: parent.width - self.width;
+            y: 0px;
+            width: self.preferred-width;
+            text: root.refresh-now-label;
+            clicked => {
+                KindleTheme.refresh("full");
+                root.refresh-now();
+            }
+        }
+    }
+
+    KindleSegmentedControl {
+        accessible-group: root.interval-label;
+        options: root.interval-options;
+        value: root.interval-value;
+        enabled: root.interval-enabled;
+        chosen(id) => { root.interval-selected(id); }
+    }
+
+    if root.show-display-mode: VerticalLayout {
+        spacing: 8px;
+        KindleSettingSectionLabel {
+            text: root.display-mode-label;
+        }
+        KindleSegmentedControl {
+            accessible-group: root.display-mode-label;
+            options: root.display-mode-options;
+            value: root.display-mode-value;
+            chosen(id) => { root.display-mode-selected(id); }
+        }
+    }
+
+    @children
+}

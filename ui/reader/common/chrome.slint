@@ -1,0 +1,500 @@
+// Layer 2 (@kindle-ui/reader/common): Mode-agnostic reader HUD chrome.
+//
+// Shared by both comic/manga and plain-text readers:
+// - KindleReaderHeader: back button, two-line title/chapter, trailing @children slot
+// - KindleReaderToolbar: equal-width bottom tool bar driven by [KindleReaderToolItem]
+// - KindleReaderBottomSheet: top-bordered drawer hosting any panel via @children
+// - KindleReaderProgressBar: page counter, prev/next chapter buttons, KindleSlider
+// - KindleTapZoneOverlay: dashed tap-zone guidance aligned with kindle-hw::gestures
+
+import { KindleTheme } from "../../base/theme.slint";
+import { KindleText, KindleCaption, KindleChevron, KindleIconButton, KindleDashedRule } from "../../base/widgets.slint";
+import { KindleSlider } from "../../base/slider.slint";
+
+export component KindleReaderHeader inherits Rectangle {
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <string> back-label: "Back";
+    in property <length> trailing-width: KindleTheme.touch;
+    in property <bool> centered-title: false;
+    callback back();
+
+    property <length> inset: KindleTheme.scribe ? 20px : 10px;
+    property <length> content-height: max(0px, self.height - KindleTheme.control-border);
+    height: KindleTheme.header-height;
+    background: KindleTheme.paper;
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    KindleIconButton {
+        x: root.inset;
+        y: (root.content-height - self.height) / 2;
+        icon: "back";
+        label: root.back-label;
+        clicked => { root.back(); }
+    }
+
+    Rectangle {
+        property <length> left-edge: root.inset + KindleTheme.touch + 8px;
+        property <length> right-edge: root.inset + root.trailing-width + 8px;
+        property <length> symmetric-edge: max(self.left-edge, self.right-edge);
+        x: root.centered-title ? self.symmetric-edge : self.left-edge;
+        y: (root.content-height - self.height) / 2;
+        width: max(0px, parent.width - (root.centered-title ? self.symmetric-edge * 2 : self.left-edge + self.right-edge));
+        height: book-title.height + (root.subtitle != "" ? 2px + chapter-title.height : 0px);
+
+        book-title := KindleCaption {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: KindleTheme.scribe ? 22px : 19px;
+            text: root.title;
+            font-family: KindleTheme.serif-font;
+            font-size: KindleTheme.scribe ? 16px : 14px;
+            font-weight: 700;
+            color: root.subtitle == "" ? KindleTheme.ink : KindleTheme.secondary;
+            horizontal-alignment: root.centered-title ? center : left;
+        }
+
+        chapter-title := KindleText {
+            visible: root.subtitle != "";
+            x: 0px;
+            y: book-title.height + 2px;
+            width: parent.width;
+            height: KindleTheme.scribe ? 28px : 24px;
+            text: root.subtitle;
+            font-size: KindleTheme.scribe ? 21px : 17px;
+            font-weight: 700;
+            horizontal-alignment: root.centered-title ? center : left;
+        }
+    }
+
+    Rectangle {
+        x: parent.width - root.inset - root.trailing-width;
+        y: (root.content-height - self.height) / 2;
+        width: root.trailing-width;
+        height: KindleTheme.touch;
+        @children
+    }
+
+    Rectangle {
+        x: 0px;
+        y: parent.height - self.height;
+        width: parent.width;
+        height: KindleTheme.control-border;
+        background: KindleTheme.ink;
+    }
+}
+
+export struct KindleReaderToolItem {
+    id: string,
+    label: string,
+    // Icon kind: "toc", "progress", "notes", "mode", "picture", "light", "type", "settings"
+    icon: string,
+    checkable: bool,
+}
+
+component ReaderToolGlyph inherits Path {
+    in property <string> kind;
+    in property <bool> active;
+    in property <color> foreground: KindleTheme.ink;
+    width: KindleTheme.scribe ? 26px : 22px;
+    height: self.width;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke: root.foreground;
+    stroke-width: root.active ? 2.3px : 1.8px;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+    accessible-role: none;
+    commands: root.kind == "toc" ? "M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01" :
+        root.kind == "progress" ? "M4 18h16M4 12h10M4 6h14" :
+        root.kind == "notes" ? "M5 4h14v14H9l-4 3V4z" :
+        root.kind == "mode" || root.kind == "settings" ? "M3 5h6a3 3 0 0 1 3 3v12a2.5 2.5 0 0 0-2.5-2.5H3zM21 5h-6a3 3 0 0 0-3 3v12a2.5 2.5 0 0 1 2.5-2.5H21z" :
+        root.kind == "picture" ? "M19.5 10A8 8 0 0 0 5.3 7.2M4.5 3.5v4h4M4.5 14a8 8 0 0 0 14.2 2.8M19.5 20.5v-4h-4" :
+        root.kind == "type" ? "M4 7V5h16v2M12 5v14M9 19h6" :
+        "M12 8a4 4 0 1 0 0 8a4 4 0 1 0 0-8zM12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4";
+}
+
+export component KindleReaderToolbar inherits Rectangle {
+    in property <[KindleReaderToolItem]> items;
+    in property <string> active-id: "";
+    callback selected(string);
+
+    property <length> label-height: KindleTheme.scribe ? 22px : 20px;
+    height: KindleTheme.toolbar-height;
+    background: KindleTheme.paper;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: KindleTheme.rule-width;
+        background: KindleTheme.line;
+    }
+
+    for item[index] in root.items: Rectangle {
+        property <bool> is-active: item.id == root.active-id;
+        property <bool> pressed: item-touch.pressed;
+        x: index * parent.width / max(1, root.items.length);
+        y: 0px;
+        width: parent.width / max(1, root.items.length);
+        height: parent.height;
+        background: self.pressed ? KindleTheme.ink : transparent;
+        accessible-role: button;
+        accessible-label: item.label;
+        accessible-checkable: item.checkable;
+        accessible-checked: self.is-active;
+        accessible-action-default => { root.selected(item.id); }
+
+        if self.is-active && !self.pressed: Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: 0px;
+            width: 56px;
+            height: 4px;
+            background: KindleTheme.ink;
+        }
+
+        glyph := ReaderToolGlyph {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height - 3px - root.label-height) / 2;
+            kind: item.icon;
+            active: parent.is-active;
+            foreground: parent.pressed ? KindleTheme.paper : KindleTheme.ink;
+        }
+
+        KindleText {
+            x: 4px;
+            y: glyph.y + glyph.height + 3px;
+            width: max(0px, parent.width - 8px);
+            height: root.label-height;
+            text: item.label;
+            font-size: KindleTheme.scribe ? 16px : 14px;
+            font-weight: parent.is-active ? 700 : 500;
+            color: parent.pressed ? KindleTheme.paper : KindleTheme.ink;
+            horizontal-alignment: center;
+        }
+
+        item-touch := TouchArea {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            pointer-event(event) => {
+                if event.kind == PointerEventKind.down { KindleTheme.refresh("press"); }
+                if event.kind == PointerEventKind.up { KindleTheme.refresh("release"); }
+            }
+            clicked => { root.selected(item.id); }
+        }
+    }
+}
+
+export component KindleReaderBottomSheet inherits Rectangle {
+    in property <length> horizontal-padding: KindleTheme.margin;
+    in property <length> top-padding: KindleTheme.popup-border + (KindleTheme.scribe ? 16px : 12px);
+    in property <length> bottom-padding: KindleTheme.scribe ? 18px : 14px;
+    background: KindleTheme.paper;
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: KindleTheme.popup-border;
+        background: KindleTheme.ink;
+    }
+
+    VerticalLayout {
+        padding-left: root.horizontal-padding;
+        padding-right: root.horizontal-padding;
+        padding-top: root.top-padding;
+        padding-bottom: root.bottom-padding;
+        @children
+    }
+}
+
+component ChapterStepButton inherits Rectangle {
+    in property <bool> forward;
+    in property <bool> enabled;
+    in property <string> label;
+    callback clicked();
+
+    property <color> fg: root.enabled ? KindleTheme.ink : KindleTheme.disabled;
+    preferred-width: label-text.preferred-width + chevron.width + 4px;
+    height: KindleTheme.touch;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        if root.enabled { root.clicked(); }
+    }
+
+    chevron := KindleChevron {
+        x: root.forward ? parent.width - self.width : 0px;
+        y: (parent.height - self.height) / 2;
+        forward: root.forward;
+        foreground: root.fg;
+    }
+
+    label-text := KindleText {
+        x: root.forward ? 0px : chevron.width + 4px;
+        y: 0px;
+        width: max(0px, parent.width - chevron.width - 4px);
+        height: parent.height;
+        text: root.label;
+        font-size: KindleTheme.caption-size;
+        font-weight: 700;
+        color: root.fg;
+        horizontal-alignment: root.forward ? right : left;
+    }
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component KindleReaderProgressBar inherits Rectangle {
+    in property <int> page: 1;
+    in property <int> total: 1;
+    in property <bool> rtl: false;
+    in property <bool> seek-enabled: root.total > 1;
+    in property <bool> has-previous-chapter: false;
+    in property <bool> has-next-chapter: false;
+    in property <int> input-epoch: 0;
+    in property <string> previous-chapter-label: "Previous";
+    in property <string> next-chapter-label: "Next";
+    in property <string> slider-label: "Page";
+    callback seek(int);
+    callback previous-chapter();
+    callback next-chapter();
+
+    property <length> inset: KindleTheme.scribe ? 32px : 18px;
+    property <length> inset-top: KindleTheme.popup-border + (KindleTheme.scribe ? 12px : 10px);
+    property <length> number-height: KindleTheme.scribe ? 36px : 30px;
+    property <length> chapter-width: KindleTheme.scribe ? 108px : 84px;
+    property <length> slider-top: root.inset-top + root.number-height + 2px;
+    height: root.slider-top + KindleTheme.touch + (KindleTheme.scribe ? 14px : 10px);
+    background: KindleTheme.paper;
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+    }
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: KindleTheme.popup-border;
+        background: KindleTheme.ink;
+    }
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: root.inset-top;
+        width: current-label.preferred-width + total-label.preferred-width + 6px;
+        height: root.number-height;
+
+        current-label := KindleText {
+            x: 0px;
+            y: 0px;
+            width: self.preferred-width;
+            height: parent.height;
+            text: "" + slider.shown-value;
+            font-family: KindleTheme.numeric-font;
+            font-size: KindleTheme.scribe ? 26px : 22px;
+            font-weight: 700;
+        }
+
+        total-label := KindleCaption {
+            x: current-label.width + 6px;
+            y: KindleTheme.scribe ? 3px : 2px;
+            width: self.preferred-width;
+            height: parent.height;
+            text: "/ " + root.total;
+            font-family: KindleTheme.numeric-font;
+        }
+    }
+
+    previous-btn := ChapterStepButton {
+        x: root.inset;
+        y: root.slider-top;
+        width: max(root.chapter-width, self.preferred-width);
+        forward: false;
+        enabled: root.has-previous-chapter;
+        label: root.previous-chapter-label;
+        clicked => { root.previous-chapter(); }
+    }
+
+    next-btn := ChapterStepButton {
+        x: parent.width - root.inset - self.width;
+        y: root.slider-top;
+        width: max(root.chapter-width, self.preferred-width);
+        forward: true;
+        enabled: root.has-next-chapter;
+        label: root.next-chapter-label;
+        clicked => { root.next-chapter(); }
+    }
+
+    slider := KindleSlider {
+        x: previous-btn.x + previous-btn.width + 4px;
+        y: root.slider-top;
+        width: max(0px, next-btn.x - self.x - 4px);
+        height: KindleTheme.touch;
+        label: root.slider-label;
+        show-label: false;
+        show-value: false;
+        show-buttons: false;
+        minimum: 1;
+        maximum: max(1, root.total);
+        value: root.page;
+        rtl: root.rtl;
+        enabled: root.seek-enabled;
+        input-epoch: root.input-epoch;
+        commit-unchanged: true;
+        committed(target) => { root.seek(target); }
+    }
+}
+
+component TapZoneTag inherits Rectangle {
+    in property <string> text;
+    in property <bool> emphasized: false;
+    width: tag-text.preferred-width + 32px;
+    height: KindleTheme.scribe ? 52px : 46px;
+    border-width: root.emphasized ? 0px : KindleTheme.control-border;
+    border-color: KindleTheme.ink;
+    background: root.emphasized ? KindleTheme.ink : KindleTheme.paper;
+
+    tag-text := KindleText {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        text: root.text;
+        font-size: KindleTheme.scribe ? 20px : 17px;
+        font-weight: 700;
+        color: root.emphasized ? KindleTheme.paper : KindleTheme.ink;
+        horizontal-alignment: center;
+    }
+}
+
+export component KindleTapZoneOverlay inherits Rectangle {
+    // Matches kindle-hw::gestures presets: "default", "reversed", "l-shaped", "swipe-only".
+    in property <string> tap-layout: "default";
+    in property <bool> vertical: false;
+    in property <bool> next-on-left: false;
+    in property <bool> reverse-taps: false;
+    in property <float> side-fraction: 0.333333;
+    in property <length> top-inset: KindleTheme.header-height;
+    in property <length> bottom-inset: KindleTheme.toolbar-height;
+    in property <string> next-label: "Next";
+    in property <string> previous-label: "Previous";
+    in property <string> menu-label: "Menu";
+    in property <string> swipe-only-label: "Swipe only";
+    background: transparent;
+
+    property <bool> swipe-only: root.tap-layout == "swipe-only";
+    property <bool> l-shaped: !root.vertical && root.tap-layout == "l-shaped";
+
+    if !root.vertical: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+
+        for boundary in [root.side-fraction, 1.0 - root.side-fraction]: KindleDashedRule {
+            x: root.width * boundary - 1px;
+            y: 0px;
+            width: 2px;
+            height: root.l-shaped ? root.height * 2 / 3 : root.height;
+            vertical: true;
+        }
+
+        if root.l-shaped: KindleDashedRule {
+            x: 0px;
+            y: root.height * 2 / 3 - 1px;
+            width: root.width;
+            height: 2px;
+        }
+
+        TapZoneTag {
+            x: root.width * root.side-fraction / 2 - self.width / 2;
+            y: (root.top-inset + min(root.height - root.bottom-inset, root.l-shaped ? root.height * 2 / 3 : root.height) - self.height) / 2;
+            text: root.swipe-only ? root.swipe-only-label : root.next-on-left ? root.next-label : root.previous-label;
+            emphasized: !root.swipe-only && root.next-on-left;
+        }
+
+        TapZoneTag {
+            x: (root.width - self.width) / 2;
+            y: (root.top-inset + min(root.height - root.bottom-inset, root.l-shaped ? root.height * 2 / 3 : root.height) - self.height) / 2;
+            text: root.menu-label;
+        }
+
+        TapZoneTag {
+            x: root.width * (1.0 - root.side-fraction / 2) - self.width / 2;
+            y: (root.top-inset + min(root.height - root.bottom-inset, root.l-shaped ? root.height * 2 / 3 : root.height) - self.height) / 2;
+            text: root.swipe-only ? root.swipe-only-label : root.next-on-left ? root.previous-label : root.next-label;
+            emphasized: !root.swipe-only && !root.next-on-left;
+        }
+
+        if root.l-shaped && root.height - root.bottom-inset - root.height * 2 / 3 >= (KindleTheme.scribe ? 62px : 54px): TapZoneTag {
+            x: (root.width - self.width) / 2;
+            y: (root.height * 2 / 3 + root.height - root.bottom-inset - self.height) / 2;
+            text: root.reverse-taps ? root.previous-label : root.next-label;
+            emphasized: !root.reverse-taps;
+        }
+    }
+
+    if root.vertical: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+
+        for boundary in [1.0 / 3.0, 2.0 / 3.0]: KindleDashedRule {
+            x: 0px;
+            y: root.height * boundary - 1px;
+            width: root.width;
+            height: 2px;
+        }
+
+        TapZoneTag {
+            x: (root.width - self.width) / 2;
+            y: (root.top-inset + max(root.top-inset, root.height / 3) - self.height) / 2;
+            text: root.swipe-only ? root.swipe-only-label : root.reverse-taps ? root.next-label : root.previous-label;
+            emphasized: !root.swipe-only && root.reverse-taps;
+        }
+
+        TapZoneTag {
+            x: (root.width - self.width) / 2;
+            y: (max(root.top-inset, root.height / 3) + min(root.height - root.bottom-inset, root.height * 2 / 3) - self.height) / 2;
+            text: root.menu-label;
+        }
+
+        TapZoneTag {
+            x: (root.width - self.width) / 2;
+            y: (min(root.height - root.bottom-inset, root.height * 2 / 3) + root.height - root.bottom-inset - self.height) / 2;
+            text: root.swipe-only ? root.swipe-only-label : root.reverse-taps ? root.previous-label : root.next-label;
+            emphasized: !root.swipe-only && !root.reverse-taps;
+        }
+    }
+}

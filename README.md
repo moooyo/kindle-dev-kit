@@ -42,6 +42,13 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   scheduling, `poll(0)` touch preemption, optional `fontdb-stage` /
   `startup-draw-diagnostics` / `static-default-font` / orientation features,
   and `FrameObserver` trait).
+- `ui/` — Shared four-layer Slint E-ink UI kit (`@kindle-ui`, see
+  `docs/t3-ui-kit-spec.md`): Layer 1 `ui/base/` (KSC/KPW6 & light/dark
+  `KindleTheme`, atomic widgets, commit-on-release `KindleSlider`,
+  `KindleSleepScreen`) and Layer 2 `ui/reader/common/` (mode-agnostic reader
+  HUD chrome, responsive settings primitives, `KindleFrontlightPanel`,
+  `KindleRefreshPolicyPanel`, `KindleCatalogShell`, and overlays), verified by
+  `crates/kindle-ui-check`.
 - `c/dbus_lipc/` — Static C11 direct Unix-socket D-Bus 1.0 client (`AUTH
   EXTERNAL`, pipelined `BEGIN + Hello`, out-of-order `reply_serial` batch LIPC
   queries, and `AddMatch` signal polling with interleaved-signal queueing).

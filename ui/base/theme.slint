@@ -1,0 +1,49 @@
+// Layer 1 (@kindle-ui/base): Shared Kindle E-ink design tokens.
+//
+// Supports both Kindle Scribe (scribe: true) and Kindle Paperwhite 6
+// (scribe: false), as well as software dark surfaces (dark-surface: true) and
+// hardware EPDC night-mode inversion (dark-surface: false).
+
+export global KindleTheme {
+    // Optional E-ink refresh hint ("press", "release", "fast", "full").
+    callback refresh(string);
+
+    in-out property <bool> scribe: false;
+    in-out property <bool> dark-surface: false;
+
+    // High-contrast E-ink grayscale palette.
+    out property <color> ink: root.dark-surface ? #eeeeee : #111111;
+    out property <color> secondary: root.dark-surface ? #bbbbbb : #444444;
+    out property <color> muted: root.dark-surface ? #999999 : #666666;
+    out property <color> disabled: root.dark-surface ? #777777 : #999999;
+    out property <color> line: root.dark-surface ? #555555 : #bbbbbb;
+    out property <color> fill: root.dark-surface ? #222222 : #dddddd;
+    out property <color> pale: root.dark-surface ? #1a1a1a : #eeeeee;
+    out property <color> paper: root.dark-surface ? #111111 : #ffffff;
+
+    // Typography families (override per-app when bundled font names differ).
+    in-out property <string> sans-font: "Noto Sans CJK SC";
+    in-out property <string> serif-font: "Noto Serif CJK SC";
+    in-out property <string> numeric-font: root.sans-font;
+
+    // Responsive KSC / KPW6 layout metrics.
+    out property <length> margin: root.scribe ? 36px : 20px;
+    out property <length> touch: root.scribe ? 56px : 48px;
+    out property <length> status-height: root.scribe ? 32px : 28px;
+    out property <length> header-height: root.scribe ? 72px : 60px;
+    out property <length> toolbar-height: root.scribe ? 74px : 64px;
+    out property <length> row-height: root.scribe ? 60px : 52px;
+
+    // Typography scale.
+    out property <length> title-size: root.scribe ? 28px : 22px;
+    out property <length> heading-size: root.scribe ? 22px : 18px;
+    out property <length> body-size: root.scribe ? 20px : 17px;
+    out property <length> caption-size: root.scribe ? 17px : 15px;
+    out property <length> meta-size: root.scribe ? 15px : 13px;
+
+    // Sharp E-ink chrome geometry (no rounded blurs or drop shadows).
+    out property <length> rule-width: 1px;
+    out property <length> control-border: 1.5px;
+    out property <length> popup-border: 2px;
+    out property <length> control-radius: 0px;
+}
