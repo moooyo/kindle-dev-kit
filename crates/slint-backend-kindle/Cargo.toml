@@ -16,6 +16,7 @@ exclude = ["*.JPG", "*.jpg", "*.png", "*.webp", "examples"]
 default = ["fontdb-stage"]
 fontdb-stage = ["dep:fontdb"]
 startup-draw-diagnostics = []
+# Requires a patched `i-slint-core` exposing `Platform::default_font_data(&self) -> Option<&'static [u8]>`.
 static-default-font = []
 startup-orientation-reuse = []
 startup-orientation-reconcile = ["startup-orientation-reuse"]

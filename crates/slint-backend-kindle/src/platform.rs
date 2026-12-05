@@ -96,6 +96,8 @@ impl RepaintReason {
 
 pub(crate) struct KindlePlatform {
     pub(crate) window: Rc<MinimalSoftwareWindow>,
+    #[cfg(feature = "static-default-font")]
+    default_font_data: Option<&'static [u8]>,
     start: Instant,
     queue: Queue,
     wakeup: Wakeup,
@@ -281,6 +283,8 @@ impl KindlePlatform {
         let dithering = DitheringHandle::native(wakeup.write.clone());
         Ok(Self {
             window,
+            #[cfg(feature = "static-default-font")]
+            default_font_data: None,
             start: Instant::now(),
             queue: wakeup::new_queue(),
             wakeup,
@@ -307,6 +311,12 @@ impl KindlePlatform {
             refresh_pending: Arc::new(Mutex::new(PendingRefresh::default())),
             clipboard: RefCell::new(ClipboardStore::default()),
         })
+    }
+
+    #[cfg(feature = "static-default-font")]
+    pub(crate) fn with_default_font(mut self, data: &'static [u8]) -> Self {
+        self.default_font_data = Some(data);
+        self
     }
 
     pub(crate) fn refresh_handle(&self) -> RefreshHandle {
@@ -565,6 +575,11 @@ impl KindlePlatform {
 }
 
 impl Platform for KindlePlatform {
+    #[cfg(feature = "static-default-font")]
+    fn default_font_data(&self) -> Option<&'static [u8]> {
+        self.default_font_data
+    }
+
     fn set_clipboard_text(&self, text: &str, clipboard: Clipboard) {
         let kind = match clipboard {
             Clipboard::DefaultClipboard => ClipboardKind::Default,
@@ -623,6 +638,7 @@ impl Platform for KindlePlatform {
         if !self.wait_for_native_ownership()? {
             return self.event_loop_result();
         }
+        crate::startup_timing::mark("backend_event_loop_enter");
         // Serialize the pre-I/O calibration claim with its public setter.
         let (binding, revision) = {
             let binding = self
@@ -681,6 +697,7 @@ impl Platform for KindlePlatform {
             &mut portrait,
             &mut input_epoch,
         )?;
+        crate::startup_timing::mark("portrait_opened");
         // The first meaningful scene owns the initial full update. Keep input
         // behind its completion barrier even without a portrait calibration.
         if !input_epoch.is_blocked() {
@@ -1258,6 +1275,9 @@ impl Platform for KindlePlatform {
                     || leaving_direct;
                 self.window.draw_if_needed(|renderer| {
                     did_draw = true;
+                    if initial_scene_pending {
+                        crate::startup_timing::mark("first_application_frame_render_begin");
+                    }
                     let _scanout_rotation = ScanoutRotation::new(
                         renderer,
                         match render_rotation {
@@ -1274,6 +1294,9 @@ impl Platform for KindlePlatform {
                     let dirty = scene.render(renderer, width);
                     if force_new_buffer {
                         renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+                    }
+                    if initial_scene_pending {
+                        crate::startup_timing::mark("first_application_frame_render_done");
                     }
                     let origin = dirty.bounding_box_origin();
                     let size = dirty.bounding_box_size();
@@ -1365,6 +1388,9 @@ impl Platform for KindlePlatform {
                 )
             };
             let write_elapsed = write_started.map_or(Duration::ZERO, |start| start.elapsed());
+            if initial_scene_pending && written.region.is_some() {
+                crate::startup_timing::mark("first_application_frame_fb_write_done");
+            }
             let frame_sequence = written.region.map(|_| {
                 self.lifecycle
                     .frame_write_count
@@ -1501,6 +1527,9 @@ impl Platform for KindlePlatform {
             let accepted = matches!(&submission, Some(Ok(())));
             let initial = initial_scene_pending;
             if accepted {
+                if initial {
+                    crate::startup_timing::mark("first_application_frame_submitted");
+                }
                 initial_scene_pending = false;
                 self.lifecycle
                     .frame_send_count

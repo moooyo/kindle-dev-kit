@@ -138,10 +138,12 @@ pub fn native_accelerometer_available() -> std::io::Result<bool> {
     Ok(observe_native_portrait_sensor()?.is_some())
 }
 
-/// Read-only `/dev/fb0` portrait probe returning `(inverted_gray8, rotation)`.
+/// Read-only `/dev/fb0` + sysfs portrait probe returning
+/// `(accelerometer_available, rotation)`.
 pub fn probe_native_portrait_framebuffer() -> std::io::Result<(bool, u32)> {
     let obs = kindle_hw::probe_native_framebuffer()?;
-    Ok((obs.inverted_gray8, obs.rotation))
+    let accel = native_accelerometer_available().unwrap_or(false);
+    Ok((accel, obs.rotation))
 }
 
 /// Read-only sysfs-first portrait pose probe (zero `/dev/input` opens on KPW6).
@@ -689,9 +691,9 @@ pub fn stage_default_font(font_data: &[u8]) -> Result<(), slint::PlatformError> 
     Ok(())
 }
 
-/// Install the Kindle Slint backend after [`stage_default_font`] has already
-/// configured `SLINT_DEFAULT_FONT`.
-pub fn install_with_staged_font() -> Result<KindleBackend, slint::PlatformError> {
+fn install_inner(
+    #[cfg(feature = "static-default-font")] static_font: Option<&'static [u8]>,
+) -> Result<KindleBackend, slint::PlatformError> {
     let wake_schedule = Arc::new(Mutex::new(None));
     let on_wake: OnWakeCallback = Rc::new(RefCell::new(None));
     let input_observer: InputObserver = Rc::new(RefCell::new(None));
@@ -699,7 +701,8 @@ pub fn install_with_staged_font() -> Result<KindleBackend, slint::PlatformError>
     let frame_observer = Rc::new(frame_observer::FrameObserverState::default());
     let black_and_white = Arc::new(AtomicBool::new(false));
     let rotation = Arc::new(AtomicU32::new(0));
-    let platform = KindlePlatform::new(
+    #[allow(unused_mut)]
+    let mut platform = KindlePlatform::new(
         wake_schedule.clone(),
         on_wake.clone(),
         black_and_white.clone(),
@@ -709,6 +712,10 @@ pub fn install_with_staged_font() -> Result<KindleBackend, slint::PlatformError>
         frame_observer.clone(),
     )
     .map_err(|e| slint::PlatformError::Other(format!("failed to init Kindle platform: {e}")))?;
+    #[cfg(feature = "static-default-font")]
+    if let Some(font_data) = static_font {
+        platform = platform.with_default_font(font_data);
+    }
     let window = platform.window.clone();
     INSTALLED_WINDOW.with(|slot| *slot.borrow_mut() = Some(Rc::downgrade(&window)));
     let ui_callbacks = platform.ui_callbacks.clone();
@@ -742,17 +749,24 @@ pub fn install_with_staged_font() -> Result<KindleBackend, slint::PlatformError>
     })
 }
 
+/// Install the Kindle Slint backend after [`stage_default_font`] has already
+/// configured `SLINT_DEFAULT_FONT`.
+pub fn install_with_staged_font() -> Result<KindleBackend, slint::PlatformError> {
+    install_inner(
+        #[cfg(feature = "static-default-font")]
+        None,
+    )
+}
+
 pub fn install(font_data: &[u8]) -> Result<KindleBackend, slint::PlatformError> {
     stage_default_font(font_data)?;
     install_with_staged_font()
 }
 
 /// Install the Kindle Slint backend with an embedded `&'static [u8]` default
-/// font for consumers using Slint's patched in-memory default font support
-/// (registering the font in memory without staging a temp copy to disk).
+/// font for consumers using Slint's patched `Platform::default_font_data()`,
+/// skipping `/tmp/slint-kindle-default.ttf` disk staging and fontconfig scans.
 #[cfg(feature = "static-default-font")]
 pub fn install_static(font_data: &'static [u8]) -> Result<KindleBackend, slint::PlatformError> {
-    let backend = install_with_staged_font()?;
-    let _ = backend.register_font_from_memory(font_data);
-    Ok(backend)
+    install_inner(Some(font_data))
 }

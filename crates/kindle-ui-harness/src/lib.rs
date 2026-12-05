@@ -1,19 +1,28 @@
-//! Reusable KSC / KPW6 headless Slint UI replay, Gray8 frame diffing, and
-//! PNG screenshot capture harness with zero additional external crates.
+//! Reusable KSC / KPW6 headless Slint UI replay, RGBA8/Gray8 frame diffing,
+//! synchronous `EventLoopProxy` draining, and PNG screenshot capture harness
+//! with zero additional external crates.
 
 pub mod png;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use kindle_hw::profile::DeviceProfile;
 use slint::platform::software_renderer::{
     MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType,
 };
-use slint::platform::{Platform, PointerEventButton, WindowAdapter, WindowEvent};
+use slint::platform::{
+    EventLoopProxy, Platform, PointerEventButton, WindowAdapter, WindowEvent,
+};
 use slint::{LogicalPosition, PhysicalSize};
+
+type EventCallback = Box<dyn FnOnce() + Send>;
+type EventQueue = Arc<Mutex<VecDeque<EventCallback>>>;
 
 /// Canonical headless capture viewport for dual-device Kindle UI verification.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +72,49 @@ impl HeadlessProfile {
 
     pub const fn is_scribe(self) -> bool {
         self.device.is_scribe()
+    }
+}
+
+/// Captured packed RGBA8 frame (4 bytes per pixel) from the software renderer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RgbaFrame {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+impl RgbaFrame {
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let idx = ((y * self.width + x) as usize) * 4;
+        Some([
+            self.pixels[idx],
+            self.pixels[idx + 1],
+            self.pixels[idx + 2],
+            self.pixels[idx + 3],
+        ])
+    }
+
+    /// Convert to an 8-bit Rec.709 grayscale frame.
+    pub fn to_gray8(&self) -> GrayFrame {
+        let pixels = self
+            .pixels
+            .chunks_exact(4)
+            .map(|px| {
+                ((54 * u32::from(px[0])
+                    + 183 * u32::from(px[1])
+                    + 19 * u32::from(px[2])
+                    + 128)
+                    >> 8) as u8
+            })
+            .collect();
+        GrayFrame {
+            width: self.width,
+            height: self.height,
+            pixels,
+        }
     }
 }
 
@@ -192,37 +244,96 @@ impl GrayFrame {
     }
 }
 
+struct HarnessProxy(EventQueue);
+
+impl EventLoopProxy for HarnessProxy {
+    fn quit_event_loop(&self) -> Result<(), slint::EventLoopError> {
+        Ok(())
+    }
+
+    fn invoke_from_event_loop(&self, event: EventCallback) -> Result<(), slint::EventLoopError> {
+        self.0
+            .lock()
+            .map_err(|_| slint::EventLoopError::EventLoopTerminated)?
+            .push_back(event);
+        Ok(())
+    }
+}
+
 struct HarnessPlatform {
     last_window: Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>>,
+    events: EventQueue,
+    started: Instant,
+    buffer_type: RepaintBufferType,
 }
 
 impl Platform for HarnessPlatform {
     fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
-        let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        let win = MinimalSoftwareWindow::new(self.buffer_type);
         *self.last_window.borrow_mut() = Some(win.clone());
         Ok(win)
     }
+
+    fn duration_since_start(&self) -> Duration {
+        self.started.elapsed()
+    }
+
+    fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
+        Some(Box::new(HarnessProxy(self.events.clone())))
+    }
 }
 
-/// Process-local headless Slint platform driver for screenshot & pointer replay.
+/// Process-local headless Slint platform driver for screenshot, event-loop
+/// draining, and pointer replay.
 pub struct HeadlessHarness {
     last_window: Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>>,
+    events: EventQueue,
 }
 
 impl HeadlessHarness {
-    /// Install the software headless platform. Must be called once per test binary
-    /// before instantiating any Slint component.
+    /// Install the software headless platform with `RepaintBufferType::NewBuffer`.
+    /// Must be called once per test binary (or isolated thread) before
+    /// instantiating any Slint component.
     pub fn install() -> Result<Self, slint::platform::SetPlatformError> {
+        Self::install_with_buffer_type(RepaintBufferType::NewBuffer)
+    }
+
+    /// Install the software headless platform with an explicit [`RepaintBufferType`].
+    pub fn install_with_buffer_type(
+        buffer_type: RepaintBufferType,
+    ) -> Result<Self, slint::platform::SetPlatformError> {
         let last_window: Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>> =
             Rc::new(RefCell::new(None));
+        let events: EventQueue = Arc::new(Mutex::new(VecDeque::new()));
         slint::platform::set_platform(Box::new(HarnessPlatform {
             last_window: last_window.clone(),
+            events: events.clone(),
+            started: Instant::now(),
+            buffer_type,
         }))?;
-        Ok(Self { last_window })
+        Ok(Self {
+            last_window,
+            events,
+        })
+    }
+
+    /// Synchronously run all queued `slint::invoke_from_event_loop` callbacks
+    /// (up to `max_events`, returning how many ran).
+    pub fn drain_events(&self, max_events: usize) -> usize {
+        let mut ran = 0usize;
+        while ran < max_events {
+            let next = self.events.lock().expect("harness queue poisoned").pop_front();
+            let Some(callback) = next else {
+                break;
+            };
+            callback();
+            ran += 1;
+        }
+        ran
     }
 
     /// Return the most recently instantiated Slint window wrapped for replay
-    /// and Gray8 frame capture.
+    /// and RGBA8/Gray8 frame capture.
     pub fn active_window(&self) -> Option<HeadlessWindow> {
         self.last_window
             .borrow()
@@ -232,12 +343,16 @@ impl HeadlessHarness {
 }
 
 /// Handle to a headless Slint software window supporting profile resizing,
-/// synthetic pointer replay, and Gray8 screenshot capture.
+/// synthetic pointer replay, and RGBA8/Gray8 screenshot capture.
 pub struct HeadlessWindow {
     window: Rc<MinimalSoftwareWindow>,
 }
 
 impl HeadlessWindow {
+    pub fn raw_window(&self) -> &Rc<MinimalSoftwareWindow> {
+        &self.window
+    }
+
     pub fn set_profile(&self, profile: HeadlessProfile) {
         self.window.set_size(profile.physical_size());
     }
@@ -279,9 +394,8 @@ impl HeadlessWindow {
         slint::platform::update_timers_and_animations();
     }
 
-    /// Force a redraw and capture the current window contents as an 8-bit
-    /// Rec.709 grayscale frame.
-    pub fn capture_gray8(&self) -> GrayFrame {
+    /// Force a redraw and capture the current window contents as packed RGBA8.
+    pub fn capture_rgba8(&self) -> RgbaFrame {
         let size = self.window.size();
         let width = size.width;
         let height = size.height;
@@ -292,25 +406,28 @@ impl HeadlessWindow {
         self.window.draw_if_needed(|renderer| {
             renderer.render(&mut rgba, width as usize);
         });
-        let pixels = rgba
-            .iter()
-            .map(|px| {
-                ((54 * u32::from(px.red) + 183 * u32::from(px.green) + 19 * u32::from(px.blue)
-                    + 128)
-                    >> 8) as u8
-            })
-            .collect();
-        GrayFrame {
+        let mut pixels = Vec::with_capacity(len * 4);
+        for px in rgba {
+            pixels.extend_from_slice(&[px.red, px.green, px.blue, px.alpha]);
+        }
+        RgbaFrame {
             width,
             height,
             pixels,
         }
+    }
+
+    /// Force a redraw and capture the current window contents as an 8-bit
+    /// Rec.709 grayscale frame.
+    pub fn capture_gray8(&self) -> GrayFrame {
+        self.capture_rgba8().to_gray8()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn png_encoder_writes_valid_signature_chunks_and_crc() {
@@ -328,6 +445,20 @@ mod tests {
         assert_eq!(bytes[25], 0);
         assert!(bytes.windows(4).any(|w| w == b"IDAT"));
         assert_eq!(&bytes[bytes.len() - 8..bytes.len() - 4], b"IEND");
+    }
+
+    #[test]
+    fn rgba_frame_converts_to_rec709_gray_and_exposes_sentinel_colors() {
+        let rgba = RgbaFrame {
+            width: 2,
+            height: 1,
+            pixels: vec![255, 0, 255, 255, 0, 255, 0, 255],
+        };
+        assert_eq!(rgba.pixel(0, 0), Some([255, 0, 255, 255]));
+        assert_eq!(rgba.pixel(1, 0), Some([0, 255, 0, 255]));
+        assert_eq!(rgba.pixel(2, 0), None);
+        let gray = rgba.to_gray8();
+        assert_eq!(gray.pixels, vec![73, 182]);
     }
 
     #[test]
@@ -362,5 +493,18 @@ mod tests {
         assert_eq!(profiles[1].id, "kpw6");
         assert!(!profiles[1].is_scribe());
         assert_eq!((profiles[1].width, profiles[1].height), (632, 840));
+    }
+
+    #[test]
+    fn harness_drains_event_loop_proxy_callbacks() {
+        let harness = HeadlessHarness::install().expect("install harness");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        slint::invoke_from_event_loop(move || {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("enqueue callback");
+        assert_eq!(harness.drain_events(16), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }
