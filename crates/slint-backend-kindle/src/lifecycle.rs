@@ -4,13 +4,16 @@ use std::fmt;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, AtomicI32, AtomicU64, Ordering};
 
-use crate::framebuffer::NativeFramebufferObservation;
+use crate::framebuffer::{NativeFramebufferObservation, probe_native_framebuffer};
 use crate::portrait::{
     NativePortraitBinding, NativePortraitCalibration, NativePortraitOrientation,
 };
 use crate::portrait_pose::NativePortraitSensorHandle;
+
+/// Alias preserving BiliComics' naming for the display ownership controller.
+pub type DisplayLifecycleHandle = LifecycleHandle;
 
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 pub struct LifecycleStatus {
@@ -71,6 +74,36 @@ pub(crate) struct LifecycleState {
     pub(crate) portrait_sensor: Mutex<Option<(u64, NativePortraitSensorHandle)>>,
     pub(crate) portrait_revision: AtomicU64,
     pub(crate) sleep_presentation: crate::sleep_presentation::SleepPresentationControl,
+    /// Opt-in fast non-flashing binary DU path for initial startup frames (BiliComics).
+    pub(crate) fast_initial_startup_du: AtomicBool,
+    /// Optional one-shot admission predicate gating initial render-ahead (BiliComics).
+    pub(crate) initial_render_ahead_gate: Mutex<Option<Box<dyn FnOnce() -> bool + Send>>>,
+    /// Last observed native `/dev/fb0` Y8INV polarity: -1 unknown, 0 false, 1 true.
+    pub(crate) native_output_inverted: AtomicI8,
+    /// Explicit native output polarity override requested by launcher owner.
+    pub(crate) output_inverted_override: Mutex<Option<bool>>,
+}
+
+impl LifecycleState {
+    pub(crate) fn new() -> Self {
+        Self {
+            native_output_inverted: AtomicI8::new(-1),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn publish_native_output_inverted(&self, inverted: bool) {
+        self.native_output_inverted
+            .store(if inverted { 1 } else { 0 }, Ordering::Release);
+    }
+
+    pub(crate) fn native_output_inverted(&self) -> Option<bool> {
+        match self.native_output_inverted.load(Ordering::Acquire) {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
 }
 
 /// Enqueues ownership changes; applied status is published only by the UI loop.
@@ -282,6 +315,105 @@ impl LifecycleHandle {
             resume_full_frame_count: self.state.resume_full_frame_count.load(Ordering::Acquire),
             input_generation: self.state.input_generation.load(Ordering::Acquire),
         }
+    }
+
+    /// Alias for [`Self::begin_pause`] matching BiliComics' `DisplayLifecycleHandle`.
+    pub fn suspend(&self) -> Result<(), LifecycleError> {
+        self.begin_pause()
+    }
+
+    /// True while a pause/suspend request is active or applied.
+    pub fn is_suspended(&self) -> bool {
+        self.state.pause_requested.load(Ordering::Acquire)
+            || self.state.applied_paused.load(Ordering::Acquire)
+    }
+
+    /// Allow an initial binary-only frame to use fast non-flashing DU on startup.
+    pub fn enable_fast_initial_startup_du(&self) {
+        self.state
+            .fast_initial_startup_du
+            .store(true, Ordering::Release);
+    }
+
+    /// Gate initial render-ahead with a one-shot caller predicate checked right
+    /// before Frame #1 is drawn.
+    pub fn allow_initial_render_ahead_if(
+        &self,
+        still_current: impl FnOnce() -> bool + Send + 'static,
+    ) {
+        if let Ok(mut gate) = self.state.initial_render_ahead_gate.lock() {
+            *gate = Some(Box::new(still_current));
+        }
+        crate::wakeup::poke(&self.wake);
+    }
+
+    /// Read-only `/dev/fb0` output polarity probe (`Some(true)` for Y8INV,
+    /// `Some(false)` for Y8, `None` for non-8bpp formats).
+    pub fn probe_output_inversion(&self) -> std::io::Result<Option<bool>> {
+        let obs = kindle_hw::probe_native_framebuffer()?;
+        if obs.bits_per_pixel == 8 {
+            Ok(Some(obs.inverted_gray8))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Read-only `/dev/fb0` layout & rotation probe.
+    pub fn probe_native_framebuffer(&self) -> std::io::Result<NativeFramebufferObservation> {
+        probe_native_framebuffer()
+    }
+
+    /// Read-only sysfs-first portrait pose probe (zero evdev opens on KPW6).
+    pub fn probe_native_portrait_pose(&self) -> std::io::Result<Option<NativePortraitOrientation>> {
+        crate::probe_native_portrait_pose()
+    }
+
+    /// Apply an explicit native output polarity override before/during rendering.
+    pub fn set_output_inverted(&self, enabled: bool) -> Result<(), LifecycleError> {
+        self.ensure_live()?;
+        if let Ok(mut slot) = self.state.output_inverted_override.lock() {
+            *slot = Some(enabled);
+        }
+        self.state.publish_native_output_inverted(enabled);
+        self.state
+            .full_repaint_requested
+            .store(true, Ordering::Release);
+        crate::wakeup::poke(&self.wake);
+        Ok(())
+    }
+
+    /// Calibrate native portrait orientation using a fresh `/dev/fb0` read.
+    pub fn set_native_portrait_orientation(
+        &self,
+        orientation: NativePortraitOrientation,
+    ) -> Result<(), LifecycleError> {
+        let observed = probe_native_framebuffer()
+            .map_err(|_| LifecycleError::InvalidPortraitCalibration)?;
+        self.set_native_framebuffer_portrait_calibration(orientation, orientation, observed)
+    }
+
+    /// Calibrate native portrait orientation asserting the observed `raw_rotation`.
+    pub fn set_native_framebuffer_portrait_orientation(
+        &self,
+        orientation: NativePortraitOrientation,
+        raw_rotation: u32,
+    ) -> Result<(), LifecycleError> {
+        let observed = probe_native_framebuffer()
+            .map_err(|_| LifecycleError::InvalidPortraitCalibration)?;
+        if observed.rotation != raw_rotation {
+            return Err(LifecycleError::InvalidPortraitCalibration);
+        }
+        self.set_native_framebuffer_portrait_calibration(orientation, orientation, observed)
+    }
+
+    /// Alias for [`Self::set_native_framebuffer_portrait_orientation`] for
+    /// callers calibrating presentation orientation explicitly.
+    pub fn set_native_framebuffer_portrait_presentation(
+        &self,
+        orientation: NativePortraitOrientation,
+        raw_rotation: u32,
+    ) -> Result<(), LifecycleError> {
+        self.set_native_framebuffer_portrait_orientation(orientation, raw_rotation)
     }
 
     /// Keep this handle alive while a signal handler uses the returned fd.

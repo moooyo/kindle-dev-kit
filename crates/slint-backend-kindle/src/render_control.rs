@@ -8,8 +8,16 @@ use std::sync::{Arc, Mutex};
 
 use slint::Rgb8Pixel;
 
+use crate::dithering::{DitheringHandle, RawImageRegion};
 use crate::gray_target::{Gray8Pixel, RetainedScene, ScenePixels};
+use crate::lifecycle::LifecycleHandle;
+use crate::managed_sleep::ManagedSleepState;
 use crate::refresh::PhysicalRect;
+use kindle_hw::epdc::{FrameRenderSpec, PreRenderedGrayFrame};
+use kindle_hw::epdc::night_mode::NightModeConfig;
+
+/// Alias preserving BiliComics' direct-reader handle name.
+pub type DirectReaderFrameHandle = RenderHandle;
 
 /// An immutable full-screen Gray8 reader frame presented directly into the
 /// retained scene buffer without expanding to RGB8 or running Slint's renderer.
@@ -78,8 +86,13 @@ pub(crate) struct PreallocatedScene {
 #[derive(Clone)]
 pub struct RenderHandle {
     pub(crate) dark_mode: Arc<AtomicBool>,
+    pub(crate) night_mode_config: Arc<Mutex<NightModeConfig>>,
     pub(crate) direct_gray: Arc<Mutex<Option<DirectGrayFrame>>>,
+    pub(crate) prerendered_frame: Arc<Mutex<Option<Arc<PreRenderedGrayFrame>>>>,
+    pub(crate) current_frame_spec: Arc<Mutex<Option<FrameRenderSpec>>>,
     pub(crate) preallocated_scene: Arc<Mutex<Option<PreallocatedScene>>>,
+    pub(crate) dithering: DitheringHandle,
+    pub(crate) lifecycle: LifecycleHandle,
     pub(crate) wake: Arc<OwnedFd>,
     pub(crate) quit: Arc<AtomicBool>,
     pub(crate) active_touch_fd_plus_one: Arc<AtomicI32>,
@@ -152,6 +165,113 @@ impl RenderHandle {
             crate::wakeup::poke(&self.wake);
         }
         Ok(())
+    }
+
+    /// Configure hardware vs software night mode strategy (WeRead contract).
+    pub fn configure_night_mode(&self, config: NightModeConfig) -> Result<(), RenderError> {
+        if self.quit.load(Ordering::SeqCst) {
+            return Err(RenderError::EventLoopTerminated);
+        }
+        if let Ok(mut slot) = self.night_mode_config.lock() {
+            *slot = config;
+        }
+        crate::wakeup::poke(&self.wake);
+        Ok(())
+    }
+
+    /// Enable or disable night mode according to the configured [`NightModeConfig`].
+    pub fn set_night_mode(&self, enabled: bool) -> Result<(), RenderError> {
+        self.set_dark_mode(enabled)
+    }
+
+    /// Last observed native `/dev/fb0` Y8INV polarity, if known.
+    pub fn native_output_inverted(&self) -> Option<bool> {
+        self.lifecycle.state.native_output_inverted()
+    }
+
+    /// Return the active framebuffer geometry & pixel-mode spec once the event
+    /// loop has opened `/dev/fb0` (used by offscreen pre-renderers).
+    pub fn current_frame_spec(&self) -> Option<FrameRenderSpec> {
+        self.current_frame_spec.lock().ok().and_then(|slot| *slot)
+    }
+
+    /// Queue a one-shot pre-rendered grayscale frame (WeRead Route B fast turn).
+    /// The event loop verifies `frame.spec == current_frame_spec()` before
+    /// blitting directly to `/dev/fb0` and notifies `on_fast_frame_presented`.
+    pub fn queue_prerendered_frame(
+        &self,
+        frame: Arc<PreRenderedGrayFrame>,
+    ) -> Result<(), RenderError> {
+        if self.quit.load(Ordering::SeqCst) {
+            return Err(RenderError::EventLoopTerminated);
+        }
+        if let Ok(mut slot) = self.prerendered_frame.lock() {
+            *slot = Some(frame);
+        }
+        crate::wakeup::poke(&self.wake);
+        Ok(())
+    }
+
+    /// Convenience alias for [`Self::set_direct_gray_frame`] matching
+    /// BiliComics' `DirectReaderFrameHandle::set`.
+    pub fn set(&self, frame: Option<DirectGrayFrame>) {
+        let _ = self.set_direct_gray_frame(frame);
+    }
+
+    pub fn hardware_y4_available(&self) -> bool {
+        self.dithering.hardware_y4_available()
+    }
+
+    /// Stage explicit raw image regions for hardware Y4 dithering on the next frame.
+    pub fn set_hardware_y4_for_frame(
+        &self,
+        regions: Vec<RawImageRegion>,
+    ) -> Result<(), RenderError> {
+        if self.quit.load(Ordering::SeqCst) {
+            return Err(RenderError::EventLoopTerminated);
+        }
+        self.dithering.set_raw_regions(regions);
+        Ok(())
+    }
+
+    /// Request process-resident managed suspend (`true`) or resume (`false`).
+    pub fn set_managed_sleep(&self, sleeping: bool) -> Result<(), RenderError> {
+        if self.quit.load(Ordering::SeqCst) {
+            return Err(RenderError::EventLoopTerminated);
+        }
+        let result = if sleeping {
+            self.lifecycle.begin_pause()
+        } else {
+            self.lifecycle.resume()
+        };
+        result.map_err(|_| RenderError::EventLoopTerminated)
+    }
+
+    /// Observe current managed sleep state derived from [`LifecycleState`].
+    pub fn managed_sleep_state(&self) -> ManagedSleepState {
+        ManagedSleepState::from_lifecycle(&self.lifecycle.state, self.quit.load(Ordering::SeqCst))
+    }
+
+    /// Request a checked sleep-screen frame and completion receipt via the
+    /// shared lifecycle controller.
+    pub fn request_sleep_presentation(&self) -> Result<u64, RenderError> {
+        self.lifecycle
+            .request_sleep_presentation()
+            .map_err(|_| RenderError::EventLoopTerminated)
+    }
+
+    /// Check whether a previously requested sleep-screen presentation completed.
+    pub fn sleep_presentation_completed(&self, token: u64) -> Result<bool, RenderError> {
+        self.lifecycle
+            .sleep_presentation_completed(token)
+            .map_err(|_| RenderError::EventLoopTerminated)
+    }
+
+    /// Cancel any unfinished sleep-screen presentation token.
+    pub fn cancel_pending_sleep_presentation(&self) -> Result<(), RenderError> {
+        self.lifecycle
+            .cancel_sleep_presentation()
+            .map_err(|_| RenderError::EventLoopTerminated)
     }
 
     /// Non-blocking `poll(0)` check for queued kernel touch events so optional
@@ -726,12 +846,23 @@ mod tests {
     #[test]
     fn render_requests_wake_the_loop_and_latest_state_controls_actual_pixels() {
         let wakeup = crate::wakeup::make_wakeup().unwrap();
+        let quit = Arc::new(AtomicBool::new(false));
+        let lifecycle = LifecycleHandle {
+            state: Arc::new(crate::lifecycle::LifecycleState::new()),
+            wake: wakeup.write.clone(),
+            quit: quit.clone(),
+        };
         let handle = RenderHandle {
             dark_mode: Arc::new(AtomicBool::new(false)),
+            night_mode_config: Arc::new(Mutex::new(NightModeConfig::SoftwareOnly)),
             direct_gray: Arc::new(Mutex::new(None)),
+            prerendered_frame: Arc::new(Mutex::new(None)),
+            current_frame_spec: Arc::new(Mutex::new(None)),
             preallocated_scene: Arc::new(Mutex::new(None)),
+            dithering: DitheringHandle::for_test(true),
+            lifecycle: lifecycle.clone(),
             wake: wakeup.write.clone(),
-            quit: Arc::new(AtomicBool::new(false)),
+            quit,
             active_touch_fd_plus_one: Arc::new(AtomicI32::new(0)),
         };
         handle.set_dark_mode(true).unwrap();
@@ -762,6 +893,98 @@ mod tests {
         );
         panel.draw(&mut renderer, &rgb, full(2, 1), mode);
         assert_eq!(panel.visible(), [0, 235]);
+    }
+
+    #[test]
+    fn t2e_render_and_lifecycle_hooks_track_sleep_night_mode_prerender_and_du() {
+        let wakeup = crate::wakeup::make_wakeup().unwrap();
+        let quit = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(crate::lifecycle::LifecycleState::new());
+        let lifecycle = LifecycleHandle {
+            state: state.clone(),
+            wake: wakeup.write.clone(),
+            quit: quit.clone(),
+        };
+        let handle = RenderHandle {
+            dark_mode: Arc::new(AtomicBool::new(false)),
+            night_mode_config: Arc::new(Mutex::new(NightModeConfig::SoftwareOnly)),
+            direct_gray: Arc::new(Mutex::new(None)),
+            prerendered_frame: Arc::new(Mutex::new(None)),
+            current_frame_spec: Arc::new(Mutex::new(None)),
+            preallocated_scene: Arc::new(Mutex::new(None)),
+            dithering: DitheringHandle::for_test(true),
+            lifecycle: lifecycle.clone(),
+            wake: wakeup.write.clone(),
+            quit: quit.clone(),
+            active_touch_fd_plus_one: Arc::new(AtomicI32::new(0)),
+        };
+
+        // Managed sleep transitions derive cleanly from LifecycleState.
+        assert_eq!(handle.managed_sleep_state(), ManagedSleepState::Running);
+        assert!(!lifecycle.is_suspended());
+        handle.set_managed_sleep(true).unwrap();
+        assert_eq!(handle.managed_sleep_state(), ManagedSleepState::Suspending);
+        assert!(lifecycle.is_suspended());
+        state.applied_paused.store(true, Ordering::Release);
+        assert_eq!(handle.managed_sleep_state(), ManagedSleepState::Suspended);
+        handle.set_managed_sleep(false).unwrap();
+        assert_eq!(handle.managed_sleep_state(), ManagedSleepState::Resuming);
+        state.applied_paused.store(false, Ordering::Release);
+        assert_eq!(handle.managed_sleep_state(), ManagedSleepState::Running);
+
+        // Night mode, hardware Y4 raw regions, output inversion, and DU startup gate.
+        handle
+            .configure_night_mode(NightModeConfig::HardwareIfSupported)
+            .unwrap();
+        handle.set_night_mode(true).unwrap();
+        assert!(handle.hardware_y4_available());
+        handle
+            .set_hardware_y4_for_frame(vec![RawImageRegion {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 200,
+            }])
+            .unwrap();
+        assert_eq!(handle.dithering.raw_regions().len(), 1);
+        assert_eq!(handle.native_output_inverted(), None);
+        lifecycle.set_output_inverted(true).unwrap();
+        assert_eq!(handle.native_output_inverted(), Some(true));
+        lifecycle.enable_fast_initial_startup_du();
+        assert!(state.fast_initial_startup_du.load(Ordering::Acquire));
+
+        // Pre-rendered frame queuing & orientation calibration handle.
+        let spec = FrameRenderSpec {
+            width: 8,
+            height: 4,
+            rotation: 0,
+            invert: false,
+            black_and_white: false,
+        };
+        *handle.current_frame_spec.lock().unwrap() = Some(spec);
+        assert_eq!(handle.current_frame_spec(), Some(spec));
+        let frame = Arc::new(PreRenderedGrayFrame {
+            pixels: Arc::from(vec![0xFFu8; 32]),
+            spec,
+            paper_gray: 0xFF,
+        });
+        handle.queue_prerendered_frame(frame).unwrap();
+        assert!(handle.prerendered_frame.lock().unwrap().is_some());
+
+        let orientation = crate::NativeOrientationHandle {
+            lifecycle: lifecycle.clone(),
+        };
+        let obs = crate::framebuffer::NativeFramebufferObservation::for_test_rotation(3);
+        orientation
+            .set_calibrated_presentation_with_observation(
+                crate::NativePortraitOrientation::Up,
+                crate::NativePortraitOrientation::Up,
+                obs,
+            )
+            .unwrap();
+
+        quit.store(true, Ordering::SeqCst);
+        assert_eq!(handle.managed_sleep_state(), ManagedSleepState::Terminated);
     }
 
     #[test]

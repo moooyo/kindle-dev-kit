@@ -44,6 +44,10 @@ pub struct NativeFramebufferObservation {
 }
 
 impl NativeFramebufferObservation {
+    pub const fn inverted_gray8(&self) -> bool {
+        self.inverted_gray8
+    }
+
     pub(crate) fn supports_hardware_y4(&self) -> bool {
         self.layout.words[6] == 8 && matches!(self.layout.words[7], 1 | 2)
     }
@@ -597,6 +601,14 @@ impl Framebuffer {
         // admits native rendering. A changed format still requires a new owner.
         self.inverted_gray8.set(observed.inverted_gray8);
         Ok(observed)
+    }
+
+    pub(crate) fn inverted_gray8(&self) -> bool {
+        self.inverted_gray8.get()
+    }
+
+    pub(crate) fn set_inverted_gray8_override(&self, inverted: bool) {
+        self.inverted_gray8.set(inverted);
     }
 
     /// Encode a horizontal span of canonical grayscale into the mmap at row `y`.

@@ -4,7 +4,7 @@
 //! snapshots this policy alongside the canonical scene before writing pixels.
 
 use std::os::fd::OwnedFd;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use kindle_hw::dithering::RawImageRegion;
@@ -20,6 +20,7 @@ struct State {
     revision: AtomicU32,
     delivery_uncertain: AtomicBool,
     advanced_refresh_rejected: AtomicBool,
+    raw_regions: Mutex<Vec<RawImageRegion>>,
 }
 
 /// A producer-side choice for the image already published to the scene.
@@ -74,6 +75,24 @@ impl DitheringHandle {
             self.changed();
         }
         enabled && self.hardware_y4_available()
+    }
+
+    /// Stage explicit raw image regions for hardware Y4 dithering on the next
+    /// frame (WeRead contract). Passing an empty slice clears raw regions.
+    pub fn set_raw_regions(&self, regions: Vec<RawImageRegion>) -> bool {
+        let enable = !regions.is_empty();
+        if let Ok(mut slot) = self.state.raw_regions.lock() {
+            *slot = regions;
+        }
+        self.set_hardware_y4(enable)
+    }
+
+    pub fn raw_regions(&self) -> Vec<RawImageRegion> {
+        self.state
+            .raw_regions
+            .lock()
+            .map(|slot| slot.clone())
+            .unwrap_or_default()
     }
 
     pub fn hardware_y4_enabled(&self) -> bool {

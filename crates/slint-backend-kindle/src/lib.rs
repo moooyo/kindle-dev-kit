@@ -26,6 +26,8 @@ mod framebuffer;
 mod gray_target;
 mod input_discovery;
 mod lifecycle;
+mod managed_sleep;
+mod orientation;
 mod platform;
 mod portrait;
 mod portrait_events;
@@ -36,6 +38,7 @@ mod refresh;
 mod render_control;
 mod sleep_presentation;
 mod splash;
+mod startup_timing;
 mod touch;
 mod wakeup;
 
@@ -55,7 +58,9 @@ pub use kindle_hw::refresh_policy::{
     LogicalRect, ReaderSceneMode, RefreshKind, RefreshPlan, RefreshPolicyConfig, RefreshPreset,
     RefreshReason, RefreshScheduler,
 };
-pub use lifecycle::{LifecycleError, LifecycleHandle, LifecycleStatus};
+pub use lifecycle::{DisplayLifecycleHandle, LifecycleError, LifecycleHandle, LifecycleStatus};
+pub use managed_sleep::ManagedSleepState;
+pub use orientation::{NativeOrientationError, NativeOrientationHandle};
 pub use portrait::NativePortraitOrientation;
 pub use portrait_pose::{
     NativePortraitSensorHandle, NativePortraitSensorObservation, observe_native_portrait_sensor,
@@ -65,10 +70,15 @@ pub use refresh::{
     PhysicalRect, RefreshArea, RefreshError, RefreshHandle, RefreshRequest, RefreshWaveform,
     SwipeDirection,
 };
-pub use render_control::{DirectGrayFrame, RenderError, RenderHandle};
-pub use splash::{StartupImage, StartupImages, StartupSplash};
+pub use render_control::{DirectGrayFrame, DirectReaderFrameHandle, RenderError, RenderHandle};
+pub use splash::{
+    StartupFramebuffer, StartupHandoff, StartupImage, StartupImages, StartupPortraitSensor,
+    StartupSplash,
+};
+pub use startup_timing::{STARTUP_DRAW_TRACE_POLICY, mark as record_startup_stage};
 
-/// Split render + accepted EPDC `SEND` timestamps reported to [`FrameObserver`].
+/// Split render + accepted EPDC `SEND` timestamps and frame metadata reported
+/// to [`FrameObserver`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameSubmissionEvent {
     pub sequence: u64,
@@ -76,6 +86,11 @@ pub struct FrameSubmissionEvent {
     pub submitted_monotonic_ns: u64,
     pub update_marker: u32,
     pub is_full_refresh: bool,
+    pub is_initial_fill: bool,
+    pub is_direct_gray: bool,
+    pub waveform: RefreshWaveform,
+    pub flashing: bool,
+    pub dirty_rect: Option<PhysicalRect>,
 }
 
 /// Optional `MXCFB_WAIT_FOR_UPDATE_COMPLETE` completion timestamp reported only
@@ -137,10 +152,25 @@ pub fn probe_native_portrait_pose() -> std::io::Result<Option<NativePortraitOrie
     Ok(observe_native_portrait_sensor()?.and_then(|obs| obs.pose))
 }
 
-/// Render an offscreen Slint [`MinimalSoftwareWindow`] into an immutable
-/// [`PreRenderedGrayFrame`] matching `spec` (for pre-rendered Route B pages and
-/// sleep covers).
+thread_local! {
+    static INSTALLED_WINDOW: RefCell<Option<std::rc::Weak<MinimalSoftwareWindow>>> =
+        const { RefCell::new(None) };
+}
+
+/// Render the currently installed Slint [`MinimalSoftwareWindow`] offscreen
+/// into an immutable [`PreRenderedGrayFrame`] matching `spec` (WeRead Route B
+/// pre-rendered page contract).
 pub fn render_offscreen_window_to_gray(
+    spec: FrameRenderSpec,
+    scale_factor: f32,
+) -> Option<PreRenderedGrayFrame> {
+    let window = INSTALLED_WINDOW.with(|slot| slot.borrow().as_ref().and_then(|w| w.upgrade()))?;
+    render_window_to_gray(&window, spec, scale_factor)
+}
+
+/// Render an explicit Slint [`MinimalSoftwareWindow`] offscreen into an
+/// immutable [`PreRenderedGrayFrame`] matching `spec`.
+pub fn render_window_to_gray(
     window: &MinimalSoftwareWindow,
     spec: FrameRenderSpec,
     scale_factor: f32,
@@ -237,6 +267,14 @@ pub(crate) type InputObserver =
     Rc<RefCell<Option<Box<dyn FnMut(&slint::platform::WindowEvent) -> bool>>>>;
 pub(crate) type ControlCallback = Rc<RefCell<Option<Box<dyn FnMut()>>>>;
 
+#[derive(Default)]
+pub(crate) struct UiCallbacks {
+    pub(crate) startup_frame: Option<Box<dyn StartupFrameObserver>>,
+    pub(crate) first_frame_completed: Option<Box<dyn FnOnce()>>,
+    pub(crate) fast_frame_presented: Option<Box<dyn FnMut(bool)>>,
+    pub(crate) frame_presented: Option<Box<dyn FnMut()>>,
+}
+
 /// How often to wake from suspend-to-RAM and how long to stay awake afterwards.
 ///
 /// Pass to [`KindleBackend::set_wake_schedule`] to opt in. Without it, the
@@ -268,6 +306,10 @@ pub struct KindleBackend<State = NoSchedule> {
     window: Rc<MinimalSoftwareWindow>,
     wake_schedule: Arc<Mutex<Option<WakeSchedule>>>,
     on_wake: OnWakeCallback,
+    ui_callbacks: Rc<RefCell<UiCallbacks>>,
+    unified_frame_observer: Arc<Mutex<Option<Box<dyn FrameObserver>>>>,
+    startup_framebuffer: Arc<Mutex<Option<framebuffer::Framebuffer>>>,
+    startup_portrait_sensor: Arc<Mutex<Option<portrait_pose::NativePortraitSensorHandle>>>,
     input_observer: InputObserver,
     control_callback: ControlCallback,
     frame_observer: Rc<frame_observer::FrameObserverState>,
@@ -281,6 +323,64 @@ pub struct KindleBackend<State = NoSchedule> {
 }
 
 impl<State> KindleBackend<State> {
+    /// Register a unified [`FrameObserver`] receiving split render, EPDC
+    /// `SEND`, and optional completion timestamps.
+    pub fn set_unified_frame_observer(&self, observer: impl FrameObserver + 'static) {
+        if let Ok(mut slot) = self.unified_frame_observer.lock() {
+            *slot = Some(Box::new(observer));
+        }
+    }
+
+    /// Gate Frame #1 admission through a [`StartupFrameObserver`] (WeRead contract).
+    pub fn observe_startup_frame(&self, observer: impl StartupFrameObserver + 'static) {
+        self.ui_callbacks.borrow_mut().startup_frame = Some(Box::new(observer));
+    }
+
+    /// Run a one-shot callback immediately after the initial application frame
+    /// has been rendered and submitted to the EPDC.
+    pub fn on_first_frame_completed(&self, callback: impl FnOnce() + 'static) {
+        self.ui_callbacks.borrow_mut().first_frame_completed = Some(Box::new(callback));
+    }
+
+    /// Run a callback after a queued pre-rendered grayscale frame is presented
+    /// (`true`) or rejected due to a concurrent mode/geometry change (`false`).
+    pub fn on_fast_frame_presented(&self, callback: impl FnMut(bool) + 'static) {
+        self.ui_callbacks.borrow_mut().fast_frame_presented = Some(Box::new(callback));
+    }
+
+    /// Run a callback immediately after each normal Slint-rendered frame
+    /// submits its refresh update to the EPDC.
+    pub fn on_frame_presented(&self, callback: impl FnMut() + 'static) {
+        self.ui_callbacks.borrow_mut().frame_presented = Some(Box::new(callback));
+    }
+
+    /// Hand off startup resources (opened framebuffer and verified portrait
+    /// sensor descriptor) for one-shot reuse when the event loop starts.
+    pub fn attach_startup_handoff(&self, handoff: StartupHandoff) {
+        if let Some(framebuffer) = handoff.framebuffer
+            && let Ok(mut slot) = self.startup_framebuffer.lock()
+        {
+            *slot = Some(framebuffer.0);
+        }
+        if let Some(sensor) = handoff.portrait_sensor
+            && let Ok(mut slot) = self.startup_portrait_sensor.lock()
+        {
+            *slot = Some(sensor.0);
+        }
+    }
+
+    /// Handle for authenticating portrait holding/scanout calibration pairs.
+    pub fn native_orientation_handle(&self) -> NativeOrientationHandle {
+        NativeOrientationHandle {
+            lifecycle: self.lifecycle_handle.clone(),
+        }
+    }
+
+    /// Publish unobstructed content-only Gray8 pages directly to `/dev/fb0`
+    /// (alias for [`Self::render_handle`] matching BiliComics).
+    pub fn direct_reader_frame_handle(&self) -> DirectReaderFrameHandle {
+        self.render_handle.clone()
+    }
     /// Observe accepted startup output without altering completion or input gates.
     /// The UI-thread callback must not change UI models or render recursively.
     pub fn set_checkpoint_observer(
@@ -479,6 +579,10 @@ impl<State> KindleBackend<State> {
             window: self.window,
             wake_schedule: self.wake_schedule,
             on_wake: self.on_wake,
+            ui_callbacks: self.ui_callbacks,
+            unified_frame_observer: self.unified_frame_observer,
+            startup_framebuffer: self.startup_framebuffer,
+            startup_portrait_sensor: self.startup_portrait_sensor,
             input_observer: self.input_observer,
             control_callback: self.control_callback,
             frame_observer: self.frame_observer,
@@ -606,6 +710,11 @@ pub fn install_with_staged_font() -> Result<KindleBackend, slint::PlatformError>
     )
     .map_err(|e| slint::PlatformError::Other(format!("failed to init Kindle platform: {e}")))?;
     let window = platform.window.clone();
+    INSTALLED_WINDOW.with(|slot| *slot.borrow_mut() = Some(Rc::downgrade(&window)));
+    let ui_callbacks = platform.ui_callbacks.clone();
+    let unified_frame_observer = platform.unified_frame_observer.clone();
+    let startup_framebuffer = platform.startup_framebuffer.clone();
+    let startup_portrait_sensor = platform.startup_portrait_sensor.clone();
     let refresh_handle = platform.refresh_handle();
     let render_handle = platform.render_handle();
     let dithering_handle = platform.dithering_handle();
@@ -616,6 +725,10 @@ pub fn install_with_staged_font() -> Result<KindleBackend, slint::PlatformError>
         window,
         wake_schedule,
         on_wake,
+        ui_callbacks,
+        unified_frame_observer,
+        startup_framebuffer,
+        startup_portrait_sensor,
         input_observer,
         control_callback,
         frame_observer,

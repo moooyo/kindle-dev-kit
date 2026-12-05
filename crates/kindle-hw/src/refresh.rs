@@ -137,17 +137,31 @@ impl std::error::Error for RefreshError {}
 pub struct PendingRefresh {
     requests: Vec<RefreshRequest>,
     overflowed: bool,
+    initial_full: bool,
 }
 
 impl PendingRefresh {
     pub fn push(&mut self, request: RefreshRequest) {
+        self.initial_full = false;
         if self.overflowed {
             return;
         }
         if self.requests.len() == MAX_PENDING_REFRESHES {
-            self.requests.clear();
-            self.requests.push(RefreshRequest::full());
-            self.overflowed = true;
+            if request.waveform == RefreshWaveform::Du
+                && !request.flashing
+                && request.area == RefreshArea::Dirty
+                && self.requests.iter().all(|pending| *pending == request)
+            {
+                // Identical bilevel DU requests share the next frame's dirty
+                // pixels; keep the queue open for a later gray overlay or
+                // explicit full refresh.
+                self.requests.clear();
+                self.requests.push(request);
+            } else {
+                self.requests.clear();
+                self.requests.push(RefreshRequest::full());
+                self.overflowed = true;
+            }
         } else {
             self.requests.push(request);
         }
@@ -161,6 +175,41 @@ impl PendingRefresh {
         self.requests
             .iter()
             .any(|request| !matches!(request.area, RefreshArea::Dirty))
+    }
+
+    /// Record whether this batch represents an unmodified initial full refresh
+    /// (for first-frame signaling and startup DU gating).
+    pub fn bind_initial_full(&mut self) -> bool {
+        self.initial_full = !self.overflowed
+            && !self.requests.is_empty()
+            && self
+                .requests
+                .iter()
+                .all(|request| *request == RefreshRequest::full());
+        self.initial_full
+    }
+
+    pub fn is_initial_full(&self) -> bool {
+        self.initial_full
+    }
+
+    /// Structural eligibility check for preserving non-flashing binary DU
+    /// repaints. Callers separately verify binary pixels, Y4 state, and
+    /// lifecycle requirements before issuing DU.
+    pub fn is_nonflashing_du_repaint(&self) -> bool {
+        !self.requests.is_empty()
+            && self.requests.iter().all(|request| {
+                request.waveform == RefreshWaveform::Du
+                    && !request.flashing
+                    && matches!(request.area, RefreshArea::Dirty | RefreshArea::Full)
+            })
+    }
+
+    /// An explicit full-area update replaces the complete retained scene.
+    pub fn requires_complete_frame(&self) -> bool {
+        self.requests
+            .iter()
+            .any(|request| matches!(request.area, RefreshArea::Full))
     }
 
     pub fn requests(&self) -> &[RefreshRequest] {
@@ -185,13 +234,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pending_refresh_caps_overflow_to_full_refresh() {
-        let mut queue = PendingRefresh::default();
+    fn pending_refresh_caps_mixed_overflow_to_full_and_coalesces_bilevel_du() {
+        let mut du_queue = PendingRefresh::default();
         for _ in 0..=MAX_PENDING_REFRESHES {
-            queue.push(RefreshRequest::partial(RefreshWaveform::Du));
+            du_queue.push(RefreshRequest::partial(RefreshWaveform::Du));
         }
-        assert_eq!(queue.requests(), &[RefreshRequest::full()]);
-        assert!(queue.requests_full_or_rect());
+        assert!(du_queue.is_nonflashing_du_repaint());
+        assert!(!du_queue.requires_complete_frame());
+        assert_eq!(du_queue.requests().len(), 1);
+
+        let mut mixed = PendingRefresh::default();
+        for _ in 0..=MAX_PENDING_REFRESHES {
+            mixed.push(RefreshRequest::partial(RefreshWaveform::Gl16));
+        }
+        assert_eq!(mixed.requests(), &[RefreshRequest::full()]);
+        assert!(mixed.requests_full_or_rect());
+        assert!(mixed.requires_complete_frame());
+        assert!(!mixed.is_nonflashing_du_repaint());
+
+        let mut initial = PendingRefresh::default();
+        initial.push(RefreshRequest::full());
+        assert!(initial.bind_initial_full());
+        assert!(initial.is_initial_full());
+        initial.push(RefreshRequest::partial(RefreshWaveform::Auto));
+        assert!(!initial.is_initial_full());
     }
 
     #[test]

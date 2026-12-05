@@ -25,11 +25,16 @@ use crate::lifecycle::{LifecycleHandle, LifecycleState};
 use crate::portrait::{InputEpoch, NativePortraitBinding};
 use crate::portrait_runtime::LivePortrait;
 use crate::power::{arm_wakealarm, find_wakealarm, suspend_to_mem};
-use crate::refresh::{PendingRefresh, PhysicalRect, RefreshHandle};
+use crate::refresh::{PendingRefresh, PhysicalRect, RefreshHandle, RefreshWaveform};
 use crate::render_control::{DirectGrayFrame, GrayMode, GrayRenderer, RenderHandle};
 use crate::touch::{TouchInput, has_accelerometer, synchronization_retryable};
 use crate::wakeup::{self, KindleEventLoopProxy, Queue, Wakeup};
-use crate::{ControlCallback, InputObserver, OnWakeCallback, WakeSchedule};
+use crate::{
+    ControlCallback, FrameCompletionEvent, FrameObserver, FrameSubmissionEvent, InputObserver,
+    OnWakeCallback, StartupFrameReadiness, UiCallbacks, WakeSchedule,
+};
+use kindle_hw::epdc::{FrameRenderSpec, PreRenderedGrayFrame};
+use kindle_hw::epdc::night_mode::NightModeConfig;
 
 // Animations get redrawn at most ~30 fps. E-ink can't keep up with anything
 // faster, so quicker wakes would just waste battery.
@@ -97,13 +102,21 @@ pub(crate) struct KindlePlatform {
     quit_flag: Arc<AtomicBool>,
     pub(crate) wake_schedule: Arc<Mutex<Option<WakeSchedule>>>,
     pub(crate) on_wake: OnWakeCallback,
+    pub(crate) ui_callbacks: Rc<RefCell<UiCallbacks>>,
+    pub(crate) unified_frame_observer: Arc<Mutex<Option<Box<dyn FrameObserver>>>>,
+    pub(crate) startup_framebuffer: Arc<Mutex<Option<Framebuffer>>>,
+    pub(crate) startup_portrait_sensor:
+        Arc<Mutex<Option<crate::portrait_pose::NativePortraitSensorHandle>>>,
     input_observer: InputObserver,
     control_callback: ControlCallback,
     frame_observer: Rc<FrameObserverState>,
     lifecycle: Arc<LifecycleState>,
     black_and_white: Arc<AtomicBool>,
     dark_mode: Arc<AtomicBool>,
+    night_mode_config: Arc<Mutex<NightModeConfig>>,
     direct_gray: Arc<Mutex<Option<DirectGrayFrame>>>,
+    prerendered_frame: Arc<Mutex<Option<Arc<PreRenderedGrayFrame>>>>,
+    current_frame_spec: Arc<Mutex<Option<FrameRenderSpec>>>,
     preallocated_scene: Arc<Mutex<Option<crate::render_control::PreallocatedScene>>>,
     dithering: DitheringHandle,
     rotation: Arc<AtomicU32>,
@@ -274,13 +287,20 @@ impl KindlePlatform {
             quit_flag: Arc::new(AtomicBool::new(false)),
             wake_schedule,
             on_wake,
+            ui_callbacks: Rc::new(RefCell::new(UiCallbacks::default())),
+            unified_frame_observer: Arc::new(Mutex::new(None)),
+            startup_framebuffer: Arc::new(Mutex::new(None)),
+            startup_portrait_sensor: Arc::new(Mutex::new(None)),
             input_observer,
             control_callback,
             frame_observer,
-            lifecycle: Arc::new(LifecycleState::default()),
+            lifecycle: Arc::new(LifecycleState::new()),
             black_and_white,
             dark_mode: Arc::new(AtomicBool::new(false)),
+            night_mode_config: Arc::new(Mutex::new(NightModeConfig::SoftwareOnly)),
             direct_gray: Arc::new(Mutex::new(None)),
+            prerendered_frame: Arc::new(Mutex::new(None)),
+            current_frame_spec: Arc::new(Mutex::new(None)),
             preallocated_scene: Arc::new(Mutex::new(None)),
             dithering,
             rotation,
@@ -301,8 +321,13 @@ impl KindlePlatform {
     pub(crate) fn render_handle(&self) -> RenderHandle {
         RenderHandle {
             dark_mode: self.dark_mode.clone(),
+            night_mode_config: self.night_mode_config.clone(),
             direct_gray: self.direct_gray.clone(),
+            prerendered_frame: self.prerendered_frame.clone(),
+            current_frame_spec: self.current_frame_spec.clone(),
             preallocated_scene: self.preallocated_scene.clone(),
+            dithering: self.dithering.clone(),
+            lifecycle: self.lifecycle_handle(),
             wake: self.wakeup.write.clone(),
             quit: self.quit_flag.clone(),
             active_touch_fd_plus_one: self.lifecycle.active_touch_fd_plus_one.clone(),
@@ -614,9 +639,30 @@ impl Platform for KindlePlatform {
             )
         };
         let mut portrait = LivePortrait::new(binding, revision);
+        if let Some(sensor) = self
+            .startup_portrait_sensor
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+            && let Ok(mut target) = self.lifecycle.portrait_sensor.lock()
+            && target.is_none()
+        {
+            *target = Some((revision, sensor));
+        }
         let mut input_epoch = InputEpoch::default();
-        let mut frame_buffer = Framebuffer::open()
-            .map_err(|error| PlatformError::Other(format!("failed to open /dev/fb0: {error}")))?;
+        let mut frame_buffer = match self
+            .startup_framebuffer
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            Some(fb) => fb,
+            None => Framebuffer::open().map_err(|error| {
+                PlatformError::Other(format!("failed to open /dev/fb0: {error}"))
+            })?,
+        };
+        self.lifecycle
+            .publish_native_output_inverted(frame_buffer.inverted_gray8());
         // Frame #1 starts behind the full-frame input barrier; defer evdev touch
         // discovery/EVIOCGRAB and RTC wakealarm probing until immediately after
         // Frame #1 submits so they run hidden inside the ~450 ms hardware GC16 wait.
@@ -966,7 +1012,73 @@ impl Platform for KindlePlatform {
                 continue;
             }
 
+            if let Some(override_inv) = self
+                .lifecycle
+                .output_inverted_override
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+            {
+                frame_buffer.set_inverted_gray8_override(override_inv);
+                self.lifecycle.publish_native_output_inverted(override_inv);
+            }
+
             let output_mode = self.output_mode();
+            let render_rotation =
+                (applied_rotation + portrait.render_offset(compatibility_offset)) % 360;
+            let active_spec = FrameRenderSpec {
+                width: panel_width,
+                height: panel_height,
+                rotation: render_rotation,
+                invert: output_mode.dark_mode,
+                black_and_white: output_mode.black_and_white,
+            };
+            if let Ok(mut spec_slot) = self.current_frame_spec.lock() {
+                *spec_slot = Some(active_spec);
+            }
+
+            // Initial-frame admission gates (WeRead StartupFrameObserver &
+            // BiliComics allow_initial_render_ahead_if).
+            let mut startup_observer_ready = false;
+            if initial_scene_pending && sleep_token.is_none() {
+                if let Some(gate) = self
+                    .lifecycle
+                    .initial_render_ahead_gate
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+                    && !gate()
+                {
+                    continue;
+                }
+                let readiness = {
+                    let mut cbs = self.ui_callbacks.borrow_mut();
+                    match cbs.startup_frame.as_mut() {
+                        Some(obs) => Some(obs.prepare()),
+                        None => None,
+                    }
+                };
+                match readiness {
+                    Some(StartupFrameReadiness::Waiting) => continue,
+                    Some(StartupFrameReadiness::Cancelled) => {
+                        self.ui_callbacks.borrow_mut().startup_frame = None;
+                    }
+                    Some(StartupFrameReadiness::Ready) => {
+                        let confirmed = self
+                            .ui_callbacks
+                            .borrow()
+                            .startup_frame
+                            .as_ref()
+                            .is_none_or(|obs| obs.confirm_draw());
+                        if !confirmed {
+                            continue;
+                        }
+                        startup_observer_ready = true;
+                    }
+                    None => {}
+                }
+            }
+
             frame_buffer
                 .require_known_dithering_delivery()
                 .map_err(|error| {
@@ -981,8 +1093,6 @@ impl Platform for KindlePlatform {
             if output_mode != gray_renderer.mode() {
                 self.window.request_redraw();
             }
-            let render_rotation =
-                (applied_rotation + portrait.render_offset(compatibility_offset)) % 360;
             let rotation_changed =
                 applied_rotation != drawn_rotation || render_rotation != drawn_render_rotation;
             if rotation_changed {
@@ -1048,7 +1158,39 @@ impl Platform for KindlePlatform {
             };
             let mut handled_direct = false;
             let mut direct_write_frame: Option<(DirectGrayFrame, bool)> = None;
-            if let Some(frame) = direct_candidate {
+            let mut fast_frame_presented_result: Option<bool> = None;
+            // One-shot Route B pre-rendered grayscale fast turn (WeRead).
+            if sleep_token.is_none()
+                && !initial_scene_pending
+                && direct_candidate.is_none()
+                && let Some(prerendered) = self
+                    .prerendered_frame
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.take())
+            {
+                if prerendered.spec == active_spec
+                    && prerendered.pixels.len()
+                        >= (panel_width as usize).saturating_mul(panel_height as usize)
+                {
+                    let frame = DirectGrayFrame::from_prerendered(&prerendered, 0);
+                    did_draw = true;
+                    dirty_region = Some(PhysicalRect {
+                        x: 0,
+                        y: 0,
+                        width: panel_width,
+                        height: panel_height,
+                    });
+                    handled_direct = true;
+                    direct_write_frame = Some((frame, false));
+                    fast_frame_presented_result = Some(true);
+                } else {
+                    fast_frame_presented_result = Some(false);
+                }
+            }
+            if !handled_direct
+                && let Some(frame) = direct_candidate
+            {
                 let needs_direct_blit = direct_gray_drawn_gen != Some(frame.generation)
                     || rotation_changed
                     || output_mode != gray_renderer.mode()
@@ -1166,6 +1308,16 @@ impl Platform for KindlePlatform {
                 });
             }
             let render_elapsed = render_started.map_or(Duration::ZERO, |start| start.elapsed());
+            let has_unified_observer = self
+                .unified_frame_observer
+                .lock()
+                .ok()
+                .is_some_and(|slot| slot.is_some());
+            let rendered_monotonic_ns = if has_unified_observer {
+                crate::startup_timing::monotonic_ns()
+            } else {
+                0
+            };
             #[cfg(feature = "startup-draw-diagnostics")]
             let draw = draw_before.filter(|_| did_draw).map(|before| before.finish(
                 panel_width, panel_height, || matches!(scene.pixels(), crate::gray_target::ScenePixels::Gray(_)),
@@ -1246,6 +1398,9 @@ impl Platform for KindlePlatform {
             let submission_started = measure_frame.then(Instant::now);
             let fallback_writes_before = frame_buffer.canonical_rewrite_count();
             let mut sleep_submission = None;
+            let mut submitted_waveform = RefreshWaveform::Gc16;
+            let mut submitted_flashing = true;
+            let mut submitted_rect = written.region;
             let submission = if sleep_token.is_some() {
                 Some(
                     frame_buffer
@@ -1256,6 +1411,36 @@ impl Platform for KindlePlatform {
                         .map_err(|error| {
                             PlatformError::Other(format!(
                                 "sleep presentation update was rejected: {error}"
+                            ))
+                        }),
+                )
+            } else if initial_scene_pending
+                && self.lifecycle.fast_initial_startup_du.load(Ordering::Acquire)
+                && pending.is_nonflashing_du_repaint()
+                && !rotation_changed
+                && !written.mode_changed
+                && matches!(scene.pixels(), crate::gray_target::ScenePixels::Gray(px) if kindle_hw::all_binary_bytes(crate::gray_target::Gray8Pixel::as_u8_slice(px)))
+            {
+                let refresh = kindle_hw::ResolvedRefresh {
+                    region: PhysicalRect {
+                        x: 0,
+                        y: 0,
+                        width: panel_width,
+                        height: panel_height,
+                    },
+                    waveform: RefreshWaveform::Du,
+                    flashing: false,
+                    animation: None,
+                };
+                submitted_waveform = refresh.waveform;
+                submitted_flashing = refresh.flashing;
+                submitted_rect = Some(refresh.region);
+                Some(
+                    frame_buffer
+                        .refresh_planned_scene(refresh, scene.pixels(), output_mode)
+                        .map_err(|error| {
+                            PlatformError::Other(format!(
+                                "initial fast DU framebuffer refresh was rejected: {error}"
                             ))
                         }),
                 )
@@ -1270,13 +1455,26 @@ impl Platform for KindlePlatform {
                             ))
                         }),
                 )
-            } else if let Some(refresh) = crate::refresh::resolve(
+            } else if let Some(mut refresh) = crate::refresh::resolve(
                 pending,
                 written.region,
                 panel_width,
                 panel_height,
                 render_rotation,
             ) {
+                // Binary DU safety guard: never route non-binary direct Gray8
+                // frames onto non-flashing DU.
+                if refresh.waveform == RefreshWaveform::Du
+                    && !refresh.flashing
+                    && direct_write_frame
+                        .as_ref()
+                        .is_some_and(|(frame, _)| !frame.is_all_binary())
+                {
+                    refresh.waveform = RefreshWaveform::Auto;
+                }
+                submitted_waveform = refresh.waveform;
+                submitted_flashing = refresh.flashing;
+                submitted_rect = Some(refresh.region);
                 Some(
                     frame_buffer
                         .refresh_planned_scene(refresh, scene.pixels(), output_mode)
@@ -1345,6 +1543,11 @@ impl Platform for KindlePlatform {
             drawn_rotation = applied_rotation;
             drawn_render_rotation = render_rotation;
             if accepted {
+                let submitted_monotonic_ns = if has_unified_observer {
+                    crate::startup_timing::monotonic_ns()
+                } else {
+                    0
+                };
                 let checkpoint = NativeFrameCheckpoint {
                     #[cfg(feature = "startup-draw-diagnostics")]
                     draw: draw.filter(|_| frame_sequence.is_some() && rewritten_sequence.is_none()),
@@ -1365,6 +1568,77 @@ impl Platform for KindlePlatform {
                 };
                 input_checkpoint = Some(checkpoint);
                 self.frame_observer.checkpoint(checkpoint);
+
+                // Invoke unified FrameObserver (split timestamps, opt-in completion wait).
+                if has_unified_observer {
+                    let marker = checkpoint.marker.unwrap_or(0);
+                    let wants_wait = if let Ok(mut guard) = self.unified_frame_observer.lock()
+                        && let Some(obs) = guard.as_mut()
+                    {
+                        obs.on_frame_submitted(FrameSubmissionEvent {
+                            sequence: checkpoint.frame_sequence,
+                            rendered_monotonic_ns,
+                            submitted_monotonic_ns,
+                            update_marker: marker,
+                            is_full_refresh: checkpoint.full,
+                            is_initial_fill: initial,
+                            is_direct_gray: direct_write_frame.is_some(),
+                            waveform: submitted_waveform,
+                            flashing: submitted_flashing,
+                            dirty_rect: submitted_rect,
+                        });
+                        obs.wants_completion_wait()
+                    } else {
+                        false
+                    };
+                    if wants_wait
+                        && marker != 0
+                        && frame_buffer.wait_for_update_complete_checked().is_ok()
+                        && let Ok(mut guard) = self.unified_frame_observer.lock()
+                        && let Some(obs) = guard.as_mut()
+                    {
+                        obs.on_frame_completed(FrameCompletionEvent {
+                            sequence: checkpoint.frame_sequence,
+                            update_marker: marker,
+                            completed_monotonic_ns: crate::startup_timing::monotonic_ns(),
+                        });
+                    }
+                }
+
+                // Invoke WeRead-style lifecycle callbacks after accepted SEND
+                // (never holding any RefCell borrow across user callbacks).
+                if startup_observer_ready {
+                    let obs = self.ui_callbacks.borrow_mut().startup_frame.take();
+                    if let Some(obs) = obs {
+                        obs.submitted();
+                    }
+                }
+                if initial {
+                    let cb = self.ui_callbacks.borrow_mut().first_frame_completed.take();
+                    if let Some(cb) = cb {
+                        cb();
+                    }
+                }
+                if let Some(presented) = fast_frame_presented_result {
+                    let mut cb = self.ui_callbacks.borrow_mut().fast_frame_presented.take();
+                    if let Some(f) = cb.as_mut() {
+                        f(presented);
+                    }
+                    let mut slot = self.ui_callbacks.borrow_mut();
+                    if slot.fast_frame_presented.is_none() {
+                        slot.fast_frame_presented = cb;
+                    }
+                } else if !handled_direct {
+                    let mut cb = self.ui_callbacks.borrow_mut().frame_presented.take();
+                    if let Some(f) = cb.as_mut() {
+                        f();
+                    }
+                    let mut slot = self.ui_callbacks.borrow_mut();
+                    if slot.frame_presented.is_none() {
+                        slot.frame_presented = cb;
+                    }
+                }
+
                 #[cfg(feature = "startup-draw-diagnostics")]
                 if let Some(marker) = checkpoint.marker
                     && crate::draw_diagnostics::take_library_completion(checkpoint.frame_sequence, marker)

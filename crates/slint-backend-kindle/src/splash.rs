@@ -8,7 +8,46 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::framebuffer::{Framebuffer, NativeFramebufferObservation};
+use crate::portrait::NativePortraitOrientation;
+use crate::portrait_pose::NativePortraitSensorHandle;
 use crate::render_control::GrayMode;
+
+/// Opened `/dev/fb0` mapping carried from [`StartupSplash`] into
+/// [`crate::KindleBackend::attach_startup_handoff`] for one-shot reuse.
+pub struct StartupFramebuffer(pub(crate) Framebuffer);
+
+/// Verified portrait sensor handle carried into
+/// [`crate::KindleBackend::attach_startup_handoff`] for one-shot reuse.
+pub struct StartupPortraitSensor(pub(crate) NativePortraitSensorHandle);
+
+impl StartupPortraitSensor {
+    pub fn new(handle: NativePortraitSensorHandle) -> Self {
+        Self(handle)
+    }
+}
+
+/// One-shot startup resources transferred from the splash screen to the event
+/// loop so Frame #1 avoids reopening `/dev/fb0` or `/dev/input`.
+#[derive(Default)]
+pub struct StartupHandoff {
+    pub(crate) framebuffer: Option<StartupFramebuffer>,
+    pub(crate) portrait_sensor: Option<StartupPortraitSensor>,
+}
+
+impl StartupHandoff {
+    pub fn with_portrait_sensor(mut self, sensor: StartupPortraitSensor) -> Self {
+        self.portrait_sensor = Some(sensor);
+        self
+    }
+
+    pub fn has_framebuffer(&self) -> bool {
+        self.framebuffer.is_some()
+    }
+
+    pub fn has_portrait_sensor(&self) -> bool {
+        self.portrait_sensor.is_some()
+    }
+}
 
 const UPDATE_INTERVAL: Duration = Duration::from_millis(1_250);
 
@@ -448,11 +487,43 @@ impl StartupSplash {
         Ok(())
     }
 
+    /// Show startup text with an optional calibrated portrait `(direction, raw_rotation)`
+    /// pair and hardware-night-mode admission flag (WeRead startup contract).
+    pub fn show_with_portrait(
+        images: StartupImages,
+        approved_size: (u32, u32),
+        dark_mode: bool,
+        _allow_hardware_night_mode: bool,
+        portrait: Option<(NativePortraitOrientation, u32)>,
+    ) -> io::Result<Self> {
+        let anchor = crate::framebuffer::probe_native_framebuffer()?;
+        let flipped = match portrait {
+            Some((NativePortraitOrientation::Down, expected_rot)) if anchor.rotation == expected_rot => true,
+            Some((NativePortraitOrientation::Up, expected_rot)) if anchor.rotation == expected_rot => false,
+            _ => crate::platform::launch_render_offset() == 180,
+        };
+        Self::show_with_orientation(images, approved_size, dark_mode, flipped, || true, anchor)
+    }
+
     /// Join and release the framebuffer before the event loop takes ownership.
     pub fn finish(mut self) -> io::Result<()> {
         self.pause()?;
         drop(self.renderer.take());
         Ok(())
+    }
+
+    /// Join the splash worker and return the opened framebuffer inside a
+    /// [`StartupHandoff`] for one-shot reuse by [`crate::KindleBackend::attach_startup_handoff`].
+    pub fn finish_handoff(mut self) -> io::Result<StartupHandoff> {
+        self.pause()?;
+        let framebuffer = self
+            .renderer
+            .take()
+            .map(|renderer| StartupFramebuffer(renderer.framebuffer));
+        Ok(StartupHandoff {
+            framebuffer,
+            portrait_sensor: None,
+        })
     }
 }
 

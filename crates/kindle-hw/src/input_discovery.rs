@@ -179,7 +179,8 @@ impl EventSnapshot {
         .is_ok_and(|current| current.entries == self.entries)
     }
 
-    #[cfg(test)]
+    /// Construct a deterministic snapshot for downstream unit tests without
+    /// touching `/sys/class/input` or `/dev/input`.
     pub fn from_test_names(nodes: &[(usize, &[u8])]) -> Self {
         let entries = nodes
             .iter()
