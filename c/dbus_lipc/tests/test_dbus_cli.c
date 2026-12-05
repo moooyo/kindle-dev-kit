@@ -1,0 +1,79 @@
+#define _GNU_SOURCE
+#include "../kindle_dbus.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s <socket_path> <mode: batch|signals>\n", argv[0]);
+        return 2;
+    }
+    const char *sock = argv[1];
+    const char *mode = argv[2];
+    uint64_t deadline = kindle_dbus_monotonic_ms() + 3000ULL;
+
+    struct kindle_dbus_client client;
+    if (!kindle_dbus_connect(&client, sock, deadline)) {
+        fprintf(stderr, "connect failed\n");
+        return 1;
+    }
+
+    if (strcmp(mode, "batch") == 0) {
+        struct kindle_lipc_query qs[3];
+        memset(qs, 0, sizeof(qs));
+        qs[0].service = "com.lab126.winmgr";
+        qs[0].property = "orientation";
+        qs[0].trim = true;
+        qs[1].service = "com.lab126.powerd";
+        qs[1].property = "state";
+        qs[1].trim = true;
+        qs[2].service = "com.lab126.blanket";
+        qs[2].property = "missingOpt";
+        qs[2].optional = true;
+
+        if (!kindle_dbus_lipc_query_batch(&client, qs, 3, deadline)) {
+            fprintf(stderr, "batch failed\n");
+            kindle_dbus_close(&client);
+            return 1;
+        }
+        printf("q0=%s\nq1=%s\nq2_ok=%d\n", qs[0].value, qs[1].value, qs[2].ok ? 1 : 0);
+
+        /* Also verify any interleaved signal emitted mid-batch was preserved. */
+        struct kindle_dbus_signal sig;
+        int rc = kindle_dbus_poll_signal(&client, 100, &sig);
+        if (rc == 1) {
+            printf("sig=%s.%s:%s\n", sig.interface, sig.member,
+                   sig.has_string_arg ? sig.string_arg : "");
+        }
+    } else if (strcmp(mode, "signals") == 0) {
+        const char *rules[2] = {
+            "type='signal',interface='com.lab126.powerd',member='goingToScreenSaver'",
+            "type='signal',interface='com.lab126.powerd',member='outOfScreenSaver'",
+        };
+        if (!kindle_dbus_add_match_batch(&client, rules, 2, deadline)) {
+            fprintf(stderr, "add_match failed\n");
+            kindle_dbus_close(&client);
+            return 1;
+        }
+        for (int i = 0; i < 2; ++i) {
+            struct kindle_dbus_signal sig;
+            int rc = kindle_dbus_poll_signal(&client, 1000, &sig);
+            if (rc != 1) {
+                fprintf(stderr, "poll_signal %d failed rc=%d\n", i, rc);
+                kindle_dbus_close(&client);
+                return 1;
+            }
+            printf("sig%d=%s.%s:%s\n", i, sig.interface, sig.member,
+                   sig.has_string_arg ? sig.string_arg : "");
+        }
+    } else {
+        fprintf(stderr, "unknown mode: %s\n", mode);
+        kindle_dbus_close(&client);
+        return 2;
+    }
+
+    kindle_dbus_close(&client);
+    return 0;
+}

@@ -1,0 +1,9 @@
+[package]
+name = "kindle-hot-pages"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Shared KHOT0001 cold-boot mincore hot-pages format and recorder for Kindle applications"
+
+[dependencies]
+libc = "0.2"

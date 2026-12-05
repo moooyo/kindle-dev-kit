@@ -1,0 +1,37 @@
+# kindle-dev-kit
+
+Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
+`bilicomics` as a pinned Git submodule for reproducible offline builds.
+
+## Layout
+
+- `tools/device_lock.py` — Canonical OS-level exclusive physical Kindle lock
+  (`/var/lib/kindle-physical/device.lock` via `fcntl.flock`, fork/symlink/owner
+  verified).
+- `tools/byte_verified_zip.py` — Deterministic ZIP packager and `--byte-verified`
+  reopen/CRC-32/byte-for-byte staging verifier with `.byte-verification.json`
+  receipts.
+- `c/hot_pages/` — Static C11 `KHOT0001` sequential `pread(2)` prefetcher,
+  FAT32-tolerant ext3 mirror, Kindle `/mnt/us` FUSE `stat`-based executable
+  check, `mincore(2)` cold filtering, and `ioprio` control.
+- `crates/kindle-hot-pages/` — Zero-bloat Rust (`libc`-only) `KHOT0001` encoder,
+  decoder, and `mincore(2)` cold-start recorder with `r-xp` (`.text`) priority,
+  cold-start residency gate, and flag-bitmask upgrade semantics.
+- `c/dbus_lipc/` — Static C11 direct Unix-socket D-Bus 1.0 client (`AUTH
+  EXTERNAL`, pipelined `BEGIN + Hello`, out-of-order `reply_serial` batch LIPC
+  queries, and `AddMatch` signal polling with interleaved-signal queueing).
+
+## Verification
+
+Run the full test suite (Rust, Python, native C tests, and optional ARMv7 musl
+static cross-compile check) via:
+
+```sh
+scripts/test-all.sh
+```
+
+## Submodule Integration
+
+Consuming repositories pin `kindle-dev-kit` to an explicit commit SHA (for
+example under `third_party/kindle-dev-kit`) so offline `--locked --offline`
+builds on `test-env` remain deterministic and auditable.

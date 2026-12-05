@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TMP_BIN="$(mktemp -d "${TMPDIR:-/tmp}/kindle-dev-kit-test.XXXXXX")"
+trap 'rm -rf "$TMP_BIN"' EXIT
+
+CC_BIN="${CC:-cc}"
+CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror)
+
+echo "==> Python tool tests"
+python3 -m unittest discover -s "$ROOT/tools/tests" -v
+
+echo "==> C hot_pages host tests"
+"$CC_BIN" "${CFLAGS[@]}" \
+    "$ROOT/c/hot_pages/kindle_hot_pages.c" \
+    "$ROOT/c/hot_pages/tests/test_hot_pages.c" \
+    -o "$TMP_BIN/test_hot_pages"
+"$TMP_BIN/test_hot_pages"
+
+echo "==> C dbus_lipc host + mock D-Bus tests"
+"$CC_BIN" "${CFLAGS[@]}" \
+    "$ROOT/c/dbus_lipc/kindle_dbus.c" \
+    "$ROOT/c/dbus_lipc/tests/test_dbus_cli.c" \
+    -o "$TMP_BIN/test_dbus_cli"
+KINDLE_DBUS_TEST_CLI="$TMP_BIN/test_dbus_cli" \
+    python3 -m unittest "$ROOT/c/dbus_lipc/tests/test_dbus_lipc.py" -v
+
+echo "==> Rust kindle-hot-pages tests"
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --manifest-path "$ROOT/Cargo.toml"
+
+if command -v zig >/dev/null 2>&1; then
+    echo "==> ARMv7 musl static cross-compile check (C libraries)"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -c "$ROOT/c/hot_pages/kindle_hot_pages.c" -o "$TMP_BIN/kindle_hot_pages.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -c "$ROOT/c/dbus_lipc/kindle_dbus.c" -o "$TMP_BIN/kindle_dbus.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        "$TMP_BIN/kindle_dbus.arm.o" "$ROOT/c/dbus_lipc/tests/test_dbus_cli.c" \
+        -o "$TMP_BIN/test_dbus_cli.arm"
+    echo "ARMv7 musl static link OK: $(ls -lh "$TMP_BIN/test_dbus_cli.arm" | awk '{print $5}')"
+fi
+
+echo "==> All kindle-dev-kit tests passed"

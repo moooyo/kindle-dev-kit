@@ -1,0 +1,9 @@
+/target/
+/Cargo.lock
+**/__pycache__/
+*.pyc
+*.o
+*.a
+*.so
+/build/
+.DS_Store
