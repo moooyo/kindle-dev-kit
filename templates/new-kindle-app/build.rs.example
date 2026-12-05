@@ -1,0 +1,11 @@
+use std::{collections::HashMap, path::PathBuf};
+
+fn main() {
+    let ui_kit = PathBuf::from("third_party/kindle-dev-kit/ui");
+    println!("cargo:rerun-if-changed={}", ui_kit.display());
+    println!("cargo:rerun-if-changed=ui");
+
+    let config = slint_build::CompilerConfiguration::new()
+        .with_library_paths(HashMap::from([("kindle-ui".to_string(), ui_kit)]));
+    slint_build::compile_with_config("ui/app.slint", config).expect("Compile Slint UI");
+}

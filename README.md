@@ -101,6 +101,9 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   (powerd/Wi-Fi/battery/charging/frontlight/epdcMode via `c/dbus_lipc`),
   typed `com.lab126.powerd` signal subscriber, and 160-byte `/dev/fb0` ABI
   probe (`kindle_native_query.h`).
+- `templates/new-kindle-app/` — Lightweight starter template for onboarding new
+  Kindle apps (`Cargo.toml.example`, `build.rs.example`, canonical
+  `kindle_device_lock.py` CLI wrapper, and KUAL `menu.json`/`config.xml`).
 - `c/dbus_lipc/` — Static C11 direct Unix-socket D-Bus 1.0 client (`AUTH
   EXTERNAL`, pipelined `BEGIN + Hello`, out-of-order `reply_serial` batch LIPC
   queries, and `AddMatch` signal polling with interleaved-signal queueing).

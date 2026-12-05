@@ -12,6 +12,7 @@
 //!   16-lane row quantization.
 
 pub mod grayscale;
+pub mod qr;
 pub mod resize;
 pub mod spatial_dither;
 pub mod triangle_q15;
@@ -41,6 +42,7 @@ pub use grayscale::{
     composite_on_white, luma_a8_row_to_gray, luma_a8_to_gray_with_cancel, rgb_to_luma,
     rgb8_row_to_gray, rgb8_to_gray_with_cancel, rgba8_row_to_gray, rgba8_to_gray_with_cancel,
 };
+pub use qr::render_qr_matrix_gray8;
 pub use resize::{ResizeFilter, resize_gray, resize_gray_with_cancel};
 pub use spatial_dither::{
     BAYER8_TABLES, BAYER8_THRESHOLDS, OFF_TABLE, SpatialDither, apply_spatial_dither,

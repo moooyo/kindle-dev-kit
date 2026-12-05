@@ -32,6 +32,11 @@ coordination layers and pure-text reading infrastructure.
      `GlyphMeasurer` + `EstimateMeasurer`, first-line indent, paragraph
      spacing, justification flags, and $O(\log P)$ UTF-8 byte-offset lookup).
 
-3. **T6-C: E-Ink QR Pairing Card & New-App Starter Template**
-   - Crisp non-antialiased `@kindle-ui/shell` `KindleQrCard` and a lightweight
-     starter template for new Kindle apps.
+3. **T6-C (done): E-Ink QR Pairing Card & New-App Starter Template**
+   - Crisp non-antialiased `@kindle-ui/shell` `KindleQrCard` (always-white quiet
+     zone for reliable scanning in dark mode, `image-rendering: pixelated`) +
+     `kindle-imaging::render_qr_matrix_gray8` integer-scaled binary QR bitmap
+     renderer.
+   - Lightweight new-app starter template under `templates/new-kindle-app/`
+     (`Cargo.toml.example`, `build.rs.example`, `scripts/kindle_device_lock.py`,
+     KUAL `menu.json`/`config.xml`, and setup README).

@@ -1,0 +1,10 @@
+{
+  "items": [
+    {
+      "name": "<APP_TITLE>",
+      "priority": 0,
+      "action": "/mnt/us/<APP_ID>/launch.sh",
+      "exitmenu": true
+    }
+  ]
+}

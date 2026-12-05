@@ -51,6 +51,7 @@ mod tests {
             ("shell-library", "frontlight", "", "all", "toc", "pinyin"),
             ("shell-settings", "frontlight", "", "all", "toc", "pinyin"),
             ("shell-dialog", "frontlight", "", "all", "toc", "pinyin"),
+            ("shell-qr", "frontlight", "", "all", "toc", "pinyin"),
             ("shell-splash", "frontlight", "", "all", "toc", "pinyin"),
             ("sleep", "frontlight", "", "all", "toc", "pinyin"),
         ];

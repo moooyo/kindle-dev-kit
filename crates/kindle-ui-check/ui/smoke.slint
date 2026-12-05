@@ -82,6 +82,7 @@ import {
     KindleCoverCard,
     KindleEmptyState,
     KindleModalDialog,
+    KindleQrCard,
 } from "@kindle-ui/shell/index.slint";
 
 export { KindleTheme, KindleSleepModel }
@@ -568,6 +569,24 @@ export component KindleUiSmokeWindow inherits Window {
             confirmed => { root.last-action = "modal:confirm"; }
             dismissed => { root.active-scene = "shell-library"; }
             KindleCaption { text: "24 MB will be freed."; }
+        }
+    }
+
+    if root.active-scene == "shell-qr": Rectangle {
+        width: parent.width;
+        height: parent.height;
+        KindleQrCard {
+            x: KindleTheme.margin;
+            y: (parent.height - self.preferred-height) / 2;
+            width: parent.width - KindleTheme.margin * 2;
+            title: "Scan to Pair";
+            message: "Open the companion page on your phone to connect.";
+            code-text: "http://10.0.0.238:8080/pair";
+            status: "Waiting for scan...";
+            primary-label: "Refresh QR";
+            secondary-label: "Cancel";
+            primary-clicked => { root.last-action = "qr:refresh"; }
+            secondary-clicked => { root.active-scene = "shell-library"; }
         }
     }
 

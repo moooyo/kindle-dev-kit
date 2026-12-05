@@ -320,3 +320,117 @@ export component KindleModalDialog inherits Rectangle {
         }
     }
 }
+
+export component KindleQrCard inherits Rectangle {
+    in property <string> title: "";
+    in property <string> message: "";
+    in property <image> qr-image;
+    in property <string> code-text: "";
+    in property <string> status: "";
+    in property <string> primary-label: "";
+    in property <string> secondary-label: "";
+    in property <bool> primary-enabled: true;
+    in property <length> qr-size: KindleTheme.scribe ? 280px : 220px;
+    callback primary-clicked();
+    callback secondary-clicked();
+
+    background: KindleTheme.paper;
+    border-width: KindleTheme.popup-border;
+    border-color: KindleTheme.ink;
+    preferred-height: card-layout.preferred-height;
+
+    card-layout := VerticalLayout {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        padding: KindleTheme.scribe ? 24px : 18px;
+        spacing: KindleTheme.scribe ? 14px : 10px;
+
+        if root.title != "": KindleTitle {
+            text: root.title;
+            font-size: KindleTheme.heading-size;
+            horizontal-alignment: center;
+        }
+
+        if root.message != "": KindleCaption {
+            text: root.message;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            // Always keep a pure white quiet-zone container so phone cameras
+            // scan reliably even when software dark mode is active.
+            Rectangle {
+                width: root.qr-size + 24px;
+                height: root.qr-size + 24px;
+                background: #ffffff;
+                border-width: KindleTheme.control-border;
+                border-color: KindleTheme.ink;
+
+                if root.qr-image.width > 0: Image {
+                    x: 12px;
+                    y: 12px;
+                    width: root.qr-size;
+                    height: root.qr-size;
+                    source: root.qr-image;
+                    image-fit: ImageFit.contain;
+                    image-rendering: pixelated;
+                    accessible-role: none;
+                }
+
+                if root.qr-image.width == 0: KindleCaption {
+                    x: 12px;
+                    y: 12px;
+                    width: root.qr-size;
+                    height: root.qr-size;
+                    text: root.status != "" ? root.status : "QR";
+                    color: #333333;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
+        if root.code-text != "": Rectangle {
+            height: max(40px, code-lbl.preferred-height + 14px);
+            background: KindleTheme.pale;
+            border-width: KindleTheme.rule-width;
+            border-color: KindleTheme.line;
+            code-lbl := KindleText {
+                x: 12px;
+                y: 0px;
+                width: max(0px, parent.width - 24px);
+                height: parent.height;
+                text: root.code-text;
+                font-family: KindleTheme.numeric-font;
+                font-size: KindleTheme.caption-size;
+                font-weight: 700;
+                horizontal-alignment: center;
+            }
+        }
+
+        if root.status != "": KindleCaption {
+            text: root.status;
+            color: KindleTheme.secondary;
+            horizontal-alignment: center;
+        }
+
+        if root.primary-label != "" || root.secondary-label != "": HorizontalLayout {
+            alignment: center;
+            spacing: 12px;
+            padding-top: 4px;
+            if root.secondary-label != "": KindleActionButton {
+                text: root.secondary-label;
+                primary: false;
+                clicked => { root.secondary-clicked(); }
+            }
+            if root.primary-label != "": KindleActionButton {
+                text: root.primary-label;
+                primary: true;
+                enabled: root.primary-enabled;
+                clicked => { root.primary-clicked(); }
+            }
+        }
+    }
+}
