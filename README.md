@@ -11,6 +11,13 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
 - `tools/byte_verified_zip.py` — Deterministic ZIP packager and `--byte-verified`
   reopen/CRC-32/byte-for-byte staging verifier with `.byte-verification.json`
   receipts.
+- `tools/prepare_startup_subsets.py` — Config-driven, frequency-reordered,
+  desubroutinized CJK startup font subset generator with Unicode coverage
+  manifests.
+- `linker/` — Shared three-bucket `.rodata` linker fragment
+  (`kindle-rodata-buckets.ld`), parameterized `.text`/`.rodata` linker script
+  generator (`generate_linker_script.py`), and LLD `--symbol-ordering-file`
+  generator (`generate_symbol_order.py`).
 - `c/hot_pages/` — Static C11 `KHOT0001` sequential `pread(2)` prefetcher,
   FAT32-tolerant ext3 mirror, Kindle `/mnt/us` FUSE `stat`-based executable
   check, `mincore(2)` cold filtering, and `ioprio` control.

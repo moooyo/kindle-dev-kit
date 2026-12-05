@@ -11,6 +11,9 @@ CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror)
 echo "==> Python tool tests"
 python3 -m unittest discover -s "$ROOT/tools/tests" -v
 
+echo "==> Linker tool tests"
+python3 -m unittest discover -s "$ROOT/linker/tests" -v
+
 echo "==> C hot_pages host tests"
 "$CC_BIN" "${CFLAGS[@]}" \
     "$ROOT/c/hot_pages/kindle_hot_pages.c" \
