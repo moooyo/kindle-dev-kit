@@ -38,6 +38,8 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   async worker (`frontlight`), pointer-swipe pagination & tap-zone engine
   (`gestures`), canonical Kindle `DeviceProfile` (`profile`), `powerd`
   lifecycle signals & pinned private sleep-cover protocol records (`powerd`),
+  local clock / `statvfs` free-space / bounded device command / pre-sleep
+  outbound TCP abort helpers (`system`), RAII keep-awake worker (`wake_guard`),
   sysfs-first `evdev` discovery (KPW6 zero-evdev early exit),
   hardware Y4 / Bayer dithering, sleep presentation tokens, RTC suspend, and
   non-blocking wake pipe + `poll(0)` touch preemption guard.

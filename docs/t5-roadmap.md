@@ -24,13 +24,12 @@ of cross-app duplication across `aidokuForKindle`, `weread`, and `bilicomics`.
      `ui/startup.slint` code across all three apps while keeping each app's
      bookshelf, store, account, and business screens independent.
 
-2. **T5-B: System Status, `WakeGuard`, and Native Presentation State Machine (`kindle-hw`)**
-   - Shared device status queries (`HH:MM` clock, `/mnt/us` free bytes, Wi-Fi
-     readiness, battery percentage/charging, bounded-timeout command runner).
-   - Shared `WakeGuard` keep-awake worker thread and pre-sleep outbound TCP
-     abort helper (`abort_own_outbound_tcp`).
-   - Unified sleep-cover / native-portrait handshake coordinator built atop
-     `kindle-hw::powerd::{CoverRequest, CoverReply, PrivateRecordDir}`.
+2. **T5-B (done): System Status, `WakeGuard`, and Pre-Sleep Network Helpers (`kindle-hw`)**
+   - `kindle-hw::system`: `format_local_hhmm()`, `filesystem_free_bytes()`,
+     non-blocking deadline/cancellable `bounded_command()`, and FD-safe
+     `abort_own_outbound_tcp()` / `abort_tcp_descriptors()`.
+   - `kindle-hw::wake_guard`: RAII periodic keep-awake worker (`WakeGuard`,
+     `WakeGuardConfig`) shared by WeRead and BiliComics.
 
 3. **T5-C: Unified Native Query Helper & `powerd` Observer Core (`c/native_query/` + `kindle-hw`)**
    - Consolidate the C11 LIPC/battery/Wi-Fi/frontlight/orientation batch query

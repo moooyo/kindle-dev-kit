@@ -19,6 +19,8 @@ pub mod profile;
 pub mod refresh;
 pub mod refresh_policy;
 pub mod sleep_presentation;
+pub mod system;
+pub mod wake_guard;
 pub mod wake_pipe;
 
 pub use clipboard::{ClipboardKind, ClipboardStore};
@@ -55,4 +57,9 @@ pub use refresh_policy::{
     RefreshReason, RefreshScheduler,
 };
 pub use sleep_presentation::SleepPresentationControl;
+pub use system::{
+    abort_own_outbound_tcp, abort_tcp_descriptors, bounded_command, filesystem_free_bytes,
+    format_local_hhmm,
+};
+pub use wake_guard::{WakeGuard, WakeGuardConfig};
 pub use wake_pipe::{TouchPreemptGuard, WakePipe, drain_pipe, poke_pipe};
