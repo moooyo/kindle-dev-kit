@@ -1,0 +1,322 @@
+// Layer @kindle-ui/shell: Cover card, empty state, and modal dialog.
+
+import {
+    KindleTheme,
+    KindleText,
+    KindleCaption,
+    KindleTitle,
+    KindleActionButton,
+    KindleIconButton,
+} from "../base/index.slint";
+
+export component KindleCoverCard inherits Rectangle {
+    in property <image> cover;
+    in property <string> placeholder-title: "";
+    in property <string> badge: "";
+    in property <string> secondary-badge: "";
+    in property <float> progress: 0;
+    in property <bool> show-progress: true;
+    in property <bool> selection-mode: false;
+    in property <bool> selected: false;
+    in property <string> accessible-name: root.placeholder-title;
+    callback opened();
+    callback held();
+
+    background: KindleTheme.pale;
+    border-width: root.selected ? 2px : KindleTheme.rule-width;
+    border-color: KindleTheme.ink;
+    clip: true;
+    accessible-role: button;
+    accessible-label: root.accessible-name;
+    accessible-action-default => { root.opened(); }
+
+    if root.cover.width > 0: Image {
+        x: 1px;
+        y: 1px;
+        width: max(0px, parent.width - 2px);
+        height: max(0px, parent.height - 2px);
+        source: root.cover;
+        image-fit: ImageFit.cover;
+        accessible-role: none;
+    }
+
+    if root.cover.width == 0 && root.placeholder-title != "": KindleText {
+        x: 10px;
+        y: 12px;
+        width: max(0px, parent.width - 20px);
+        height: max(0px, parent.height - 24px);
+        text: root.placeholder-title;
+        font-family: KindleTheme.serif-font;
+        font-size: KindleTheme.caption-size;
+        font-weight: 700;
+        color: KindleTheme.secondary;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+    }
+
+    if root.badge != "": Rectangle {
+        x: parent.width - self.width;
+        y: 0px;
+        width: max(24px, badge-lbl.preferred-width + 10px);
+        height: KindleTheme.scribe ? 24px : 22px;
+        background: KindleTheme.ink;
+        badge-lbl := Text {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            text: root.badge;
+            color: KindleTheme.paper;
+            font-family: KindleTheme.numeric-font;
+            font-size: KindleTheme.scribe ? 14px : 12px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    if root.secondary-badge != "": Rectangle {
+        x: 0px;
+        y: 0px;
+        width: min(parent.width * 0.65, sec-lbl.preferred-width + 12px);
+        height: KindleTheme.scribe ? 24px : 22px;
+        background: KindleTheme.paper;
+        border-width: 1px;
+        border-color: KindleTheme.ink;
+        sec-lbl := Text {
+            x: 6px;
+            y: 0px;
+            width: max(0px, parent.width - 12px);
+            height: parent.height;
+            text: root.secondary-badge;
+            color: KindleTheme.ink;
+            font-family: KindleTheme.sans-font;
+            font-size: KindleTheme.scribe ? 13px : 11px;
+            font-weight: 700;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    if root.show-progress && root.progress > 0: Rectangle {
+        x: 1px;
+        y: parent.height - self.height - 1px;
+        width: max(0px, parent.width - 2px);
+        height: KindleTheme.scribe ? 8px : 6px;
+        background: KindleTheme.paper;
+        Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: 1px;
+            background: KindleTheme.ink;
+        }
+        Rectangle {
+            x: 0px;
+            y: 1px;
+            width: parent.width * clamp(root.progress, 0, 1);
+            height: max(0px, parent.height - 1px);
+            background: KindleTheme.ink;
+        }
+    }
+
+    if root.selection-mode || root.selected: Rectangle {
+        x: 6px;
+        y: 6px;
+        width: KindleTheme.scribe ? 30px : 26px;
+        height: self.width;
+        border-width: KindleTheme.control-border;
+        border-color: KindleTheme.ink;
+        background: root.selected ? KindleTheme.ink : KindleTheme.paper;
+
+        if root.selected: Path {
+            x: 5px;
+            y: 5px;
+            width: parent.width - 10px;
+            height: parent.height - 10px;
+            viewbox-width: 24;
+            viewbox-height: 24;
+            fill: transparent;
+            stroke: KindleTheme.paper;
+            stroke-width: 3px;
+            stroke-line-cap: round;
+            stroke-line-join: round;
+            commands: "M4 12.5l5.5 5.5L20 6.5";
+        }
+    }
+
+    card-touch := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        property <bool> suppress-click: false;
+        property <length> press-x: 0px;
+        property <length> press-y: 0px;
+        moved => {
+            if self.pressed && (abs(self.mouse-x - self.press-x) >= 12px || abs(self.mouse-y - self.press-y) >= 12px) {
+                self.suppress-click = true;
+                hold-timer.running = false;
+            }
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down {
+                self.press-x = self.mouse-x;
+                self.press-y = self.mouse-y;
+                self.suppress-click = false;
+                hold-timer.running = true;
+            } else if event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel {
+                hold-timer.running = false;
+                if event.kind == PointerEventKind.cancel {
+                    self.suppress-click = true;
+                }
+            }
+        }
+        clicked => {
+            if !self.suppress-click { root.opened(); }
+        }
+    }
+
+    hold-timer := Timer {
+        interval: 500ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if card-touch.pressed && !card-touch.suppress-click {
+                card-touch.suppress-click = true;
+                root.held();
+            }
+        }
+    }
+}
+
+export component KindleEmptyState inherits Rectangle {
+    in property <string> title: "";
+    in property <string> message: "";
+    in property <string> action-label: "";
+    in property <bool> primary-action: true;
+    callback action-clicked();
+
+    background: transparent;
+
+    VerticalLayout {
+        x: KindleTheme.margin;
+        y: (parent.height - self.preferred-height) / 2;
+        width: max(0px, parent.width - KindleTheme.margin * 2);
+        spacing: KindleTheme.scribe ? 14px : 10px;
+        alignment: center;
+
+        if root.title != "": KindleTitle {
+            text: root.title;
+            font-size: KindleTheme.scribe ? 26px : 22px;
+            horizontal-alignment: center;
+        }
+
+        if root.message != "": KindleText {
+            text: root.message;
+            color: KindleTheme.secondary;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+
+        if root.action-label != "": HorizontalLayout {
+            alignment: center;
+            padding-top: 6px;
+            KindleActionButton {
+                width: max(self.preferred-width, KindleTheme.scribe ? 180px : 148px);
+                text: root.action-label;
+                primary: root.primary-action;
+                clicked => { root.action-clicked(); }
+            }
+        }
+    }
+}
+
+export component KindleModalDialog inherits Rectangle {
+    in property <string> title: "";
+    in property <string> message: "";
+    in property <string> confirm-label: "";
+    in property <string> cancel-label: "";
+    in property <bool> confirm-primary: true;
+    in property <bool> dismiss-on-backdrop: true;
+    callback confirmed();
+    callback dismissed();
+
+    background: KindleTheme.dark-surface ? #000000cc : #00000066;
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        clicked => {
+            if root.dismiss-on-backdrop { root.dismissed(); }
+        }
+    }
+
+    property <length> card-w: min(root.width - KindleTheme.margin * 2, KindleTheme.scribe ? 580px : 460px);
+
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: root.card-w;
+        height: min(parent.height - KindleTheme.margin * 2, content.preferred-height);
+        background: KindleTheme.paper;
+        border-width: KindleTheme.popup-border;
+        border-color: KindleTheme.ink;
+
+        // Absorb taps inside the dialog card.
+        TouchArea {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+        }
+
+        content := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            padding: KindleTheme.scribe ? 24px : 18px;
+            spacing: KindleTheme.scribe ? 16px : 12px;
+
+            if root.title != "": HorizontalLayout {
+                spacing: 8px;
+                KindleTitle {
+                    horizontal-stretch: 1;
+                    text: root.title;
+                    font-size: KindleTheme.heading-size;
+                }
+                KindleIconButton {
+                    icon: "close";
+                    label: "Close";
+                    clicked => { root.dismissed(); }
+                }
+            }
+
+            if root.message != "": KindleText {
+                text: root.message;
+                color: KindleTheme.secondary;
+                wrap: word-wrap;
+            }
+
+            @children
+
+            if root.confirm-label != "" || root.cancel-label != "": HorizontalLayout {
+                spacing: 12px;
+                alignment: end;
+                padding-top: 6px;
+                if root.cancel-label != "": KindleActionButton {
+                    text: root.cancel-label;
+                    primary: false;
+                    clicked => { root.dismissed(); }
+                }
+                if root.confirm-label != "": KindleActionButton {
+                    text: root.confirm-label;
+                    primary: root.confirm-primary;
+                    clicked => { root.confirmed(); }
+                }
+            }
+        }
+    }
+}

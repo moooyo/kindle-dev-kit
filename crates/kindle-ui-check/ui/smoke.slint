@@ -67,6 +67,23 @@ import {
 
 import { KindleTouchKeyboard } from "@kindle-ui/keyboard/index.slint";
 
+import {
+    KindleNavTab,
+    KindlePageHeader,
+    KindlePageBar,
+    KindleBottomNav,
+    KindleStartupSplash,
+    KindleFilterChip,
+    KindleRadioRow,
+    KindleChoiceTile,
+    KindleSettingsSection,
+    KindleSettingsRow,
+    KindleSwipeArea,
+    KindleCoverCard,
+    KindleEmptyState,
+    KindleModalDialog,
+} from "@kindle-ui/shell/index.slint";
+
 export { KindleTheme, KindleSleepModel }
 
 export component KindleUiSmokeWindow inherits Window {
@@ -377,6 +394,189 @@ export component KindleUiSmokeWindow inherits Window {
             candidate-page-step(d) => { root.last-action = "cand-page:" + d; }
             mode-switched(m) => { root.keyboard-mode = m; }
         }
+    }
+
+    if root.active-scene == "shell-library": Rectangle {
+        width: parent.width;
+        height: parent.height;
+
+        KindleStatusBar {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            clock: "12:34";
+            network: "Wi-Fi";
+            battery: "88%";
+        }
+
+        KindlePageHeader {
+            x: 0px;
+            y: KindleTheme.status-height;
+            width: parent.width;
+            title: "Library";
+            subtitle: "12 titles";
+            KindleIconButton {
+                icon: "more";
+                label: "More";
+                clicked => { root.last-action = "shell-more"; }
+            }
+        }
+
+        HorizontalLayout {
+            x: KindleTheme.margin;
+            y: KindleTheme.status-height + KindleTheme.header-height + 12px;
+            width: parent.width - KindleTheme.margin * 2;
+            height: KindleTheme.scribe ? 44px : 38px;
+            spacing: 10px;
+            KindleFilterChip { text: "All"; selected: true; clicked => { root.last-action = "chip:all"; } }
+            KindleFilterChip { text: "Downloaded"; selected: false; clicked => { root.last-action = "chip:dl"; } }
+            KindleFilterChip { text: "Unread"; selected: false; clicked => { root.last-action = "chip:unread"; } }
+        }
+
+        KindleSwipeArea {
+            x: KindleTheme.margin;
+            y: KindleTheme.status-height + KindleTheme.header-height + 70px;
+            width: parent.width - KindleTheme.margin * 2;
+            height: 260px;
+            swiped-left => { root.last-action = "swipe:left"; }
+            swiped-right => { root.last-action = "swipe:right"; }
+            tapped(tx, ty) => { root.last-action = "tap"; }
+        }
+
+        KindleCoverCard {
+            x: KindleTheme.margin;
+            y: KindleTheme.status-height + KindleTheme.header-height + 72px;
+            width: KindleTheme.scribe ? 180px : 140px;
+            height: KindleTheme.scribe ? 252px : 196px;
+            placeholder-title: "Sample Book";
+            badge: "5";
+            secondary-badge: "VIP";
+            progress: 0.45;
+            selection-mode: true;
+            selected: true;
+            opened => { root.last-action = "cover:open"; }
+            held => { root.last-action = "cover:hold"; }
+        }
+
+        KindlePageBar {
+            x: 0px;
+            y: parent.height - (KindleTheme.scribe ? 76px : 64px) - self.height;
+            width: parent.width;
+            current: 1;
+            total: 4;
+            previous => { root.last-action = "page:prev"; }
+            next => { root.last-action = "page:next"; }
+            jump => { root.last-action = "page:jump"; }
+        }
+
+        KindleBottomNav {
+            x: 0px;
+            y: parent.height - self.height;
+            width: parent.width;
+            active-id: "library";
+            tabs: [
+                { id: "library", label: "Library", icon: "library", badge-count: 0 },
+                { id: "browse", label: "Browse", icon: "browse", badge-count: 0 },
+                { id: "downloads", label: "Downloads", icon: "downloads", badge-count: 3 },
+                { id: "settings", label: "Settings", icon: "settings", badge-count: 0 },
+            ];
+            selected(id) => { root.last-action = "nav:" + id; }
+        }
+    }
+
+    if root.active-scene == "shell-settings": Rectangle {
+        width: parent.width;
+        height: parent.height;
+
+        KindlePageHeader {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            title: "Settings";
+            show-back: true;
+            back => { root.active-scene = "shell-library"; }
+        }
+
+        VerticalLayout {
+            x: KindleTheme.margin;
+            y: KindleTheme.header-height + 12px;
+            width: parent.width - KindleTheme.margin * 2;
+            spacing: 12px;
+
+            KindleSettingsSection {
+                title: "Display";
+                KindleSettingsRow {
+                    title: "Refresh Policy";
+                    value: "Every 6 pages";
+                    subtitle: "Balanced quality and speed";
+                    clicked => { root.last-action = "settings:refresh"; }
+                }
+                KindleRadioRow {
+                    title: "High Quality";
+                    subtitle: "Full 16-level grayscale";
+                    selected: true;
+                    clicked => { root.last-action = "radio:hq"; }
+                }
+                KindleRadioRow {
+                    title: "Fast";
+                    selected: false;
+                    separator: false;
+                    clicked => { root.last-action = "radio:fast"; }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 12px;
+                KindleChoiceTile {
+                    horizontal-stretch: 1;
+                    title: "Portrait";
+                    subtitle: "Default";
+                    selected: true;
+                    clicked => { root.last-action = "tile:portrait"; }
+                }
+                KindleChoiceTile {
+                    horizontal-stretch: 1;
+                    title: "Landscape";
+                    subtitle: "Wide spread";
+                    selected: false;
+                    clicked => { root.last-action = "tile:landscape"; }
+                }
+            }
+        }
+    }
+
+    if root.active-scene == "shell-dialog": Rectangle {
+        width: parent.width;
+        height: parent.height;
+
+        KindleEmptyState {
+            width: parent.width;
+            height: parent.height;
+            title: "No Downloads";
+            message: "Downloaded chapters will appear here for offline reading.";
+            action-label: "Browse Catalog";
+            action-clicked => { root.last-action = "empty:action"; }
+        }
+
+        KindleModalDialog {
+            width: parent.width;
+            height: parent.height;
+            title: "Clear Cache";
+            message: "Remove cached thumbnails and temporary pages?";
+            cancel-label: "Cancel";
+            confirm-label: "Clear";
+            confirmed => { root.last-action = "modal:confirm"; }
+            dismissed => { root.active-scene = "shell-library"; }
+            KindleCaption { text: "24 MB will be freed."; }
+        }
+    }
+
+    if root.active-scene == "shell-splash": KindleStartupSplash {
+        width: parent.width;
+        height: parent.height;
+        title: "Kindle Reader";
+        status: "Loading library…";
+        dark: KindleTheme.dark-surface;
     }
 
     if root.active-scene == "sleep": KindleSleepScreen {

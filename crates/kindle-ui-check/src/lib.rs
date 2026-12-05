@@ -48,6 +48,10 @@ mod tests {
             ("overlay", "frontlight", "", "all", "toc", "pinyin"),
             ("keyboard", "frontlight", "", "all", "toc", "pinyin"),
             ("keyboard", "frontlight", "", "all", "toc", "numbers"),
+            ("shell-library", "frontlight", "", "all", "toc", "pinyin"),
+            ("shell-settings", "frontlight", "", "all", "toc", "pinyin"),
+            ("shell-dialog", "frontlight", "", "all", "toc", "pinyin"),
+            ("shell-splash", "frontlight", "", "all", "toc", "pinyin"),
             ("sleep", "frontlight", "", "all", "toc", "pinyin"),
         ];
 

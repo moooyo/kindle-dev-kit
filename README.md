@@ -63,9 +63,11 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   `KindleCatalogShell`, overlays), Layer 3a `ui/reader/comic/`
   (`ComicReadingPanel`, `ComicPicturePanel`, `ComicChapterCatalog`,
   `ComicThumbnailGrid`), Layer 3b `ui/reader/text/` (`TextTypographyPanel`,
-  `TextFontPicker`, `TextTapZonePicker`, `TextContentsOverlay`), and
-  `ui/keyboard/` (`KindleTouchKeyboard` paired with `kindle-ime`), all compile-
-  and software-render verified across KSC/KPW6 light/dark profiles by
+  `TextFontPicker`, `TextTapZonePicker`, `TextContentsOverlay`), `ui/keyboard/`
+  (`KindleTouchKeyboard` paired with `kindle-ime`), and `ui/shell/` (T5-A
+  shared app chrome, navigation, settings, cover cards, empty states, modal
+  dialogs, and startup splash; see `docs/t5-roadmap.md`), all compile- and
+  software-render verified across KSC/KPW6 light/dark profiles by
   `crates/kindle-ui-check`.
 - `c/launcher/` — Static C11 native launcher primitives (`kindle_launcher.h`):
   `/proc/<pid>/stat` kernel snapshots, PID-reuse-safe child signaling, WM
