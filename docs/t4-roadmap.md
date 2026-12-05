@@ -17,12 +17,15 @@ UI kit), T4 extracts the remaining high-duplication modules shared across
    - Eliminates ~2,900 lines of duplicated `src/input.rs` and keyboard `.slint`
      code across all three apps.
 
-2. **T4-B (next): Device Profiles, `powerd` Lifecycle/Sleep Cover Protocol & Font Repack Tooling**
-   - Canonical KSC / KPW6 / PW5 device profiles & capability tables in `kindle-hw`.
-   - Shared `powerd` suspend/wake D-Bus observer and sleep-cover protocol helpers.
-   - Build-time OTF fast-startup repacker (moves `CFF ` last and strips unused
-     vertical tables to eliminate cold-boot 128 KiB readahead pollution) plus
-     `cmap` Unicode range extractor.
+2. **T4-B (done): Device Profiles, `powerd` Lifecycle/Sleep Cover Protocol & Font Repack Tooling**
+   - Canonical KSC / KPW6 / PW5 / Scribe 2024–2025 device profiles & capability
+     tables (`kindle-hw::profile::DeviceProfile`).
+   - Shared `powerd` D-Bus lifecycle signal grammar (`PowerdEvent`) and pinned
+     `0700` `O_NOFOLLOW` sleep-cover protocol records (`CoverRequest`,
+     `CoverReply`, `PrivateRecordDir` in `kindle-hw::powerd`).
+   - Build-time OTF fast-startup repacker (`repack_otf_for_fast_startup`) and
+     `cmap` Unicode range extractor (`extract_otf_cmap_ranges`) in
+     `kindle-fonts::otf`.
 
 3. **T4-C: Shared E-Ink Imaging Pipeline (`crates/kindle-imaging`)**
    - Grayscale conversion, CPU row resizers, Bayer8 / Floyd-Steinberg spatial

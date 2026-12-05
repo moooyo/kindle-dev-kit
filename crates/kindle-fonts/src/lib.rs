@@ -20,6 +20,10 @@ use std::{
     sync::Arc,
 };
 
+pub mod otf;
+
+pub use otf::{OtfError, extract_otf_cmap_ranges, repack_otf_for_fast_startup, sfnt_table_checksum};
+
 /// Unified immutable font payload handle usable for both embedded static slices
 /// (`.rodata.startup_hot` / `.rodata.cold_deferred`) and read-only `mmap` files.
 pub type FontBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;

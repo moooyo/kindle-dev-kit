@@ -14,6 +14,8 @@ pub mod gestures;
 pub mod input_discovery;
 pub mod orientation;
 pub mod power;
+pub mod powerd;
+pub mod profile;
 pub mod refresh;
 pub mod refresh_policy;
 pub mod sleep_presentation;
@@ -40,6 +42,10 @@ pub use gestures::{
 };
 pub use input_discovery::{EventCandidate, EventSnapshot, MetadataKind, open_event};
 pub use orientation::{NativePortraitOrientation, decode_portrait_pressure};
+pub use powerd::{
+    CoverReply, CoverReplyStatus, CoverRequest, MAX_RECORD_BYTES, PowerdEvent, PrivateRecordDir,
+};
+pub use profile::DeviceProfile;
 pub use refresh::{
     PendingRefresh, PhysicalRect, RefreshArea, RefreshError, RefreshRequest, RefreshWaveform,
     ResolvedRefresh, SwipeDirection,
