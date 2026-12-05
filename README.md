@@ -67,6 +67,16 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   `ui/keyboard/` (`KindleTouchKeyboard` paired with `kindle-ime`), all compile-
   and software-render verified across KSC/KPW6 light/dark profiles by
   `crates/kindle-ui-check`.
+- `c/launcher/` — Static C11 native launcher primitives (`kindle_launcher.h`):
+  `/proc/<pid>/stat` kernel snapshots, PID-reuse-safe child signaling, WM
+  (`awesome` / `KPPMainApp`) `SIGSTOP`/`SIGCONT` tracking, `/mnt/base-us`
+  read-only VFAT probes, `prettyversion.txt` + allowlist parsing, and atomic
+  `0700` lock-directory acquisition/release.
+- `sh/kindle-launcher-lib.sh` — BusyBox `ash`-compatible POSIX shell library
+  mirroring the `/proc` snapshot, allowlist, record, and native-launcher exec
+  helpers for app `launch.sh` scripts.
+- `crates/kindle-ui-harness/` — Zero-extra-dependency KSC/KPW6 headless Slint
+  pointer-replay, Gray8 frame diffing, and PNG screenshot capture crate.
 - `c/dbus_lipc/` — Static C11 direct Unix-socket D-Bus 1.0 client (`AUTH
   EXTERNAL`, pipelined `BEGIN + Hello`, out-of-order `reply_serial` batch LIPC
   queries, and `AddMatch` signal polling with interleaved-signal queueing).

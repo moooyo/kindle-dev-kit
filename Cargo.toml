@@ -7,5 +7,6 @@ members = [
     "crates/kindle-imaging",
     "crates/kindle-ime",
     "crates/kindle-ui-check",
+    "crates/kindle-ui-harness",
     "crates/slint-backend-kindle",
 ]

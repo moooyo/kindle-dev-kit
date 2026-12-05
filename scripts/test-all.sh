@@ -21,6 +21,16 @@ echo "==> C hot_pages host tests"
     -o "$TMP_BIN/test_hot_pages"
 "$TMP_BIN/test_hot_pages"
 
+echo "==> C launcher primitives host tests"
+"$CC_BIN" "${CFLAGS[@]}" \
+    "$ROOT/c/launcher/kindle_launcher.c" \
+    "$ROOT/c/launcher/tests/test_launcher.c" \
+    -o "$TMP_BIN/test_launcher"
+"$TMP_BIN/test_launcher"
+
+echo "==> POSIX shell launcher library tests"
+sh "$ROOT/sh/tests/test_launcher_lib.sh"
+
 echo "==> C dbus_lipc host + mock D-Bus tests"
 "$CC_BIN" "${CFLAGS[@]}" \
     "$ROOT/c/dbus_lipc/kindle_dbus.c" \
@@ -29,13 +39,15 @@ echo "==> C dbus_lipc host + mock D-Bus tests"
 KINDLE_DBUS_TEST_CLI="$TMP_BIN/test_dbus_cli" \
     python3 -m unittest "$ROOT/c/dbus_lipc/tests/test_dbus_lipc.py" -v
 
-echo "==> Rust workspace tests (kindle-fonts + kindle-hot-pages + kindle-hw + kindle-imaging + kindle-ime + slint-backend-kindle + kindle-ui-check)"
+echo "==> Rust workspace tests (kindle-fonts + kindle-hot-pages + kindle-hw + kindle-imaging + kindle-ime + kindle-ui-harness + slint-backend-kindle + kindle-ui-check)"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --workspace --manifest-path "$ROOT/Cargo.toml"
 
 if command -v zig >/dev/null 2>&1; then
     echo "==> ARMv7 musl static cross-compile check (C libraries)"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         -c "$ROOT/c/hot_pages/kindle_hot_pages.c" -o "$TMP_BIN/kindle_hot_pages.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -c "$ROOT/c/launcher/kindle_launcher.c" -o "$TMP_BIN/kindle_launcher.arm.o"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         -c "$ROOT/c/dbus_lipc/kindle_dbus.c" -o "$TMP_BIN/kindle_dbus.arm.o"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \

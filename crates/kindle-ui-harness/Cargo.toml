@@ -1,0 +1,11 @@
+[package]
+name = "kindle-ui-harness"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Zero-extra-dependency KSC/KPW6 headless Slint replay, Gray8 frame diffing, and PNG screenshot capture harness"
+
+[dependencies]
+kindle-hw = { path = "../kindle-hw" }
+slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }

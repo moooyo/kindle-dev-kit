@@ -6,6 +6,7 @@ license = "MIT"
 publish = false
 
 [dependencies]
+kindle-ui-harness = { path = "../kindle-ui-harness" }
 slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
 
 [build-dependencies]

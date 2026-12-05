@@ -35,7 +35,13 @@ UI kit), T4 extracts the remaining high-duplication modules shared across
      `FloydSteinberg`) with ARMv7 NEON-vectorizable 16-lane row quantization
      (`spatial_dither`).
 
-4. **T4-D: Shared Native Launcher & `launch.sh` Shell Library + Headless UI Harness**
-   - Parameterized C launcher core + shared POSIX shell library for
-     `KPPMainApp` / `awesome` / `statusbar` lifecycle handoff and locking.
-   - Reusable KSC/KPW6 headless Slint replay & screenshot capture harness.
+4. **T4-D (done): Shared Native Launcher & `launch.sh` Shell Library + Headless UI Harness**
+   - Static C11 launcher primitives (`c/launcher/kindle_launcher.{h,c}`):
+     monotonic timing, strict integer/PID parsing, atomic record writes,
+     `/mnt/base-us` read-only VFAT probe shortcut, `/proc/<pid>/stat` snapshots,
+     PID-reuse-safe child signaling, WM `SIGSTOP`/`SIGCONT` tracking,
+     `prettyversion.txt` + allowlist parser, and atomic `0700` lock-directory
+     protocol.
+   - BusyBox `ash`-safe POSIX shell library (`sh/kindle-launcher-lib.sh`).
+   - Reusable KSC/KPW6 headless Slint replay, Gray8 frame diffing, and
+     zero-dependency PNG capture crate (`crates/kindle-ui-harness/`).
