@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::lifecycle::LifecycleState;
 pub use kindle_hw::refresh::{
-    MAX_PENDING_REFRESHES as MAX_PENDING, PendingRefresh, PhysicalRect, RefreshArea, RefreshError,
-    RefreshRequest, RefreshWaveform, ResolvedRefresh, SwipeDirection,
+    PendingRefresh, PhysicalRect, RefreshArea, RefreshError, RefreshRequest, RefreshWaveform,
+    ResolvedRefresh, SwipeDirection,
 };
 
 /// A thread-safe producer. Success acknowledges queueing, not a panel result.
@@ -417,8 +417,8 @@ mod tests {
             worker.join().unwrap();
         }
         let pending = handle.pending.lock().unwrap().take();
-        assert_eq!(pending.requests.len(), 1);
-        assert_eq!(pending.requests[0], RefreshRequest::full());
+        assert_eq!(pending.requests().len(), 1);
+        assert_eq!(pending.requests()[0], RefreshRequest::full());
         handle.quit.store(true, Ordering::SeqCst);
         assert_eq!(
             handle.request(RefreshRequest::full()),
@@ -465,7 +465,7 @@ mod tests {
                 .store(false, Ordering::Release);
             handle.request(RefreshRequest::full()).unwrap();
             assert_eq!(
-                handle.pending.lock().unwrap().requests,
+                handle.pending.lock().unwrap().requests(),
                 [RefreshRequest::full()]
             );
         }
