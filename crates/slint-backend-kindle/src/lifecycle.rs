@@ -65,7 +65,7 @@ pub(crate) struct LifecycleState {
     pub(crate) resume_full_frame_count: AtomicU64,
     pub(crate) input_generation: AtomicU64,
     /// Active touch evdev fd + 1 (0 means no touch fd is currently open).
-    pub(crate) active_touch_fd_plus_one: AtomicI32,
+    pub(crate) active_touch_fd_plus_one: Arc<AtomicI32>,
     pub(crate) native_io_started: AtomicBool,
     pub(crate) portrait_calibration: Mutex<Option<NativePortraitBinding>>,
     pub(crate) portrait_sensor: Mutex<Option<(u64, NativePortraitSensorHandle)>>,

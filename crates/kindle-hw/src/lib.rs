@@ -13,6 +13,7 @@ pub mod input_discovery;
 pub mod orientation;
 pub mod power;
 pub mod refresh;
+pub mod refresh_policy;
 pub mod sleep_presentation;
 pub mod wake_pipe;
 
@@ -21,15 +22,21 @@ pub use dithering::{
     DitheringError, PhysicalImageRegion, RawImageRegion, read_supported_scribe, software_gray,
     supported_scribe,
 };
+pub use epdc::night_mode::{ModeIo, ModeSnapshot, NightModeApplied, NightModeConfig, NightModeState};
 pub use epdc::{
-    EpdcAbi, FramebufferLayout, GrayMode, NativeFramebufferObservation, UpdateMarkers,
-    encode_native_gray, probe_native_framebuffer,
+    EpdcAbi, FrameRenderSpec, FramebufferLayout, GrayMode, NativeFramebufferObservation,
+    PreRenderedGrayFrame, UpdateMarkers, convert_rgb_scanline_to_gray, encode_native_gray,
+    probe_native_framebuffer,
 };
 pub use input_discovery::{EventCandidate, EventSnapshot, MetadataKind, open_event};
 pub use orientation::{NativePortraitOrientation, decode_portrait_pressure};
 pub use refresh::{
     PendingRefresh, PhysicalRect, RefreshArea, RefreshError, RefreshRequest, RefreshWaveform,
     ResolvedRefresh, SwipeDirection,
+};
+pub use refresh_policy::{
+    LogicalRect, ReaderSceneMode, RefreshKind, RefreshPlan, RefreshPolicyConfig, RefreshPreset,
+    RefreshReason, RefreshScheduler,
 };
 pub use sleep_presentation::SleepPresentationControl;
 pub use wake_pipe::{TouchPreemptGuard, WakePipe, drain_pipe, poke_pipe};

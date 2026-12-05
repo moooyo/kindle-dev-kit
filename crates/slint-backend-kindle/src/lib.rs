@@ -46,6 +46,14 @@ pub use frame_observer::{
 };
 pub use framebuffer::{NativeFramebufferObservation, probe_native_framebuffer};
 pub use kindle_hw;
+pub use kindle_hw::epdc::{
+    FrameRenderSpec, PreRenderedGrayFrame, convert_rgb_scanline_to_gray,
+};
+pub use kindle_hw::epdc::night_mode::NightModeConfig;
+pub use kindle_hw::refresh_policy::{
+    LogicalRect, ReaderSceneMode, RefreshKind, RefreshPlan, RefreshPolicyConfig, RefreshPreset,
+    RefreshReason, RefreshScheduler,
+};
 pub use lifecycle::{LifecycleError, LifecycleHandle, LifecycleStatus};
 pub use portrait::NativePortraitOrientation;
 pub use portrait_pose::{
@@ -66,6 +74,22 @@ pub trait FrameObserver: Send {
     fn on_frame_completed(&mut self, _sequence: u64) {}
 }
 
+/// Startup frame admission state matching WeRead's deferred first-frame handshake.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartupFrameReadiness {
+    Waiting,
+    Cancelled,
+    Ready,
+}
+
+/// Startup frame observer contract for applications that coordinate native
+/// display-ready handoffs before committing Frame #1.
+pub trait StartupFrameObserver {
+    fn prepare(&mut self) -> StartupFrameReadiness;
+    fn confirm_draw(&self) -> bool;
+    fn submitted(self: Box<Self>);
+}
+
 /// Fast sysfs-first check for whether a Kindle accelerometer is present without
 /// opening `/dev/input/event0..31` on devices without one (e.g. KPW6).
 pub fn native_accelerometer_available() -> std::io::Result<bool> {
@@ -73,6 +97,105 @@ pub fn native_accelerometer_available() -> std::io::Result<bool> {
         return Ok(present);
     }
     Ok(observe_native_portrait_sensor()?.is_some())
+}
+
+/// Read-only `/dev/fb0` portrait probe returning `(inverted_gray8, rotation)`.
+pub fn probe_native_portrait_framebuffer() -> std::io::Result<(bool, u32)> {
+    let obs = kindle_hw::probe_native_framebuffer()?;
+    Ok((obs.inverted_gray8, obs.rotation))
+}
+
+/// Read-only sysfs-first portrait pose probe (zero `/dev/input` opens on KPW6).
+pub fn probe_native_portrait_pose() -> std::io::Result<Option<NativePortraitOrientation>> {
+    if kindle_hw::orientation::sysfs_accelerometer_present(31) == Some(false) {
+        return Ok(None);
+    }
+    Ok(observe_native_portrait_sensor()?.and_then(|obs| obs.pose))
+}
+
+/// Render an offscreen Slint [`MinimalSoftwareWindow`] into an immutable
+/// [`PreRenderedGrayFrame`] matching `spec` (for pre-rendered Route B pages and
+/// sleep covers).
+pub fn render_offscreen_window_to_gray(
+    window: &MinimalSoftwareWindow,
+    spec: FrameRenderSpec,
+    scale_factor: f32,
+) -> Option<PreRenderedGrayFrame> {
+    use slint::platform::WindowEvent;
+    use slint::platform::software_renderer::{LineBufferProvider, RenderingRotation};
+
+    let width = spec.width as usize;
+    let height = spec.height as usize;
+    let total = width.checked_mul(height)?;
+    if total == 0 {
+        return None;
+    }
+    let rotation = match spec.rotation % 360 {
+        90 => RenderingRotation::Rotate90,
+        180 => RenderingRotation::Rotate180,
+        270 => RenderingRotation::Rotate270,
+        _ => RenderingRotation::NoRotation,
+    };
+    let logical_size = if matches!(spec.rotation % 360, 90 | 270) {
+        slint::PhysicalSize::new(spec.height, spec.width)
+    } else {
+        slint::PhysicalSize::new(spec.width, spec.height)
+    };
+    window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor });
+    window.set_size(logical_size);
+    window.request_redraw();
+
+    let mode = kindle_hw::GrayMode {
+        dark_mode: spec.invert,
+        black_and_white: spec.black_and_white,
+    };
+    let paper_gray = mode.paper();
+    let mut pixels = vec![paper_gray; total];
+    let mut line_rgb = vec![slint::Rgb8Pixel::new(255, 255, 255); width];
+
+    struct GrayLineSink<'a> {
+        pixels: &'a mut [u8],
+        line_rgb: &'a mut [slint::Rgb8Pixel],
+        width: usize,
+        mode: kindle_hw::GrayMode,
+    }
+
+    impl LineBufferProvider for GrayLineSink<'_> {
+        type TargetPixel = slint::Rgb8Pixel;
+
+        fn process_line(
+            &mut self,
+            line: usize,
+            range: std::ops::Range<usize>,
+            render_fn: impl FnOnce(&mut [Self::TargetPixel]),
+        ) {
+            let slice = &mut self.line_rgb[range.clone()];
+            render_fn(slice);
+            let dst = &mut self.pixels[line * self.width + range.start..line * self.width + range.end];
+            for (out, px) in dst.iter_mut().zip(slice.iter()) {
+                let luma = ((77 * u32::from(px.r)
+                    + 150 * u32::from(px.g)
+                    + 29 * u32::from(px.b))
+                    >> 8) as u8;
+                *out = self.mode.grayscale(luma);
+            }
+        }
+    }
+
+    window.draw_if_needed(|renderer| {
+        renderer.set_rendering_rotation(rotation);
+        renderer.render_by_line(GrayLineSink {
+            pixels: &mut pixels,
+            line_rgb: &mut line_rgb,
+            width,
+            mode,
+        });
+    });
+    Some(PreRenderedGrayFrame {
+        pixels: Arc::from(pixels),
+        spec,
+        paper_gray,
+    })
 }
 
 use platform::KindlePlatform;
@@ -485,4 +608,14 @@ pub fn install_with_staged_font() -> Result<KindleBackend, slint::PlatformError>
 pub fn install(font_data: &[u8]) -> Result<KindleBackend, slint::PlatformError> {
     stage_default_font(font_data)?;
     install_with_staged_font()
+}
+
+/// Install the Kindle Slint backend with an embedded `&'static [u8]` default
+/// font for consumers using Slint's patched in-memory default font support
+/// (registering the font in memory without staging a temp copy to disk).
+#[cfg(feature = "static-default-font")]
+pub fn install_static(font_data: &'static [u8]) -> Result<KindleBackend, slint::PlatformError> {
+    let backend = install_with_staged_font()?;
+    let _ = backend.register_font_from_memory(font_data);
+    Ok(backend)
 }

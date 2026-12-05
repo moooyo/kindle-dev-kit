@@ -25,11 +25,12 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   decoder, and `mincore(2)` cold-start recorder with `r-xp` (`.text`) priority,
   cold-start residency gate, and flag-bitmask upgrade semantics.
 - `crates/kindle-hw/` — Slint-independent Kindle hardware primitives (`libc` +
-  `log` only): EPDC ABI & layout probing, branchless `GrayMode` / `Y8INV`
-  transforms, update marker fences, sysfs-first `evdev` discovery (KPW6
-  zero-evdev early exit), hardware Y4 / Bayer dithering, refresh queue, sleep
-  presentation tokens, RTC suspend, and non-blocking wake pipe + `poll(0)`
-  touch preemption guard.
+  `log` only): EPDC ABI & layout probing, hardware/software `NightModeState`,
+  branchless `GrayMode` / `Y8INV` transforms, update marker fences, unified
+  refresh policy & scheduler (`RefreshPreset`, `ReaderSceneMode`,
+  `RefreshScheduler`), sysfs-first `evdev` discovery (KPW6 zero-evdev early
+  exit), hardware Y4 / Bayer dithering, sleep presentation tokens, RTC suspend,
+  and non-blocking wake pipe + `poll(0)` touch preemption guard.
 - `crates/slint-backend-kindle/` — Unified Slint 1.17.1 Kindle platform backend
   built on `kindle-hw` (direct Gray8 reader frames, frame-first event-loop
   scheduling, `poll(0)` touch preemption, optional `fontdb-stage` /

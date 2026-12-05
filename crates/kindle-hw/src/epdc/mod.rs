@@ -2,12 +2,50 @@
 //! and branchless NEON-vectorizable grayscale/Y8INV transforms.
 
 pub mod ffi;
+pub mod night_mode;
 
 use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
+use std::sync::Arc;
+
+/// Geometry and pixel-mode contract shared between offscreen pre-renderers
+/// (e.g. WeRead Route B) and the direct EPDC grayscale fast path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameRenderSpec {
+    pub width: u32,
+    pub height: u32,
+    pub rotation: u32,
+    pub invert: bool,
+    pub black_and_white: bool,
+}
+
+/// Immutable pre-rendered grayscale frame matching an exact [`FrameRenderSpec`].
+#[derive(Clone, Debug)]
+pub struct PreRenderedGrayFrame {
+    pub pixels: Arc<[u8]>,
+    pub spec: FrameRenderSpec,
+    pub paper_gray: u8,
+}
+
+/// Fast integer Rec.601 RGB8 scanline to grayscale conversion with optional
+/// branchless B&W thresholding and inversion.
+#[inline]
+pub fn convert_rgb_scanline_to_gray(
+    rgb: &[u8],
+    dst: &mut [u8],
+    mode: GrayMode,
+) {
+    for (out, chunk) in dst.iter_mut().zip(rgb.chunks_exact(3)) {
+        let luma = ((77 * u32::from(chunk[0])
+            + 150 * u32::from(chunk[1])
+            + 29 * u32::from(chunk[2]))
+            >> 8) as u8;
+        *out = mode.grayscale(luma);
+    }
+}
 
 use crate::refresh::RefreshWaveform;
 use ffi::{

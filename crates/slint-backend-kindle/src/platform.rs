@@ -305,6 +305,7 @@ impl KindlePlatform {
             preallocated_scene: self.preallocated_scene.clone(),
             wake: self.wakeup.write.clone(),
             quit: self.quit_flag.clone(),
+            active_touch_fd_plus_one: self.lifecycle.active_touch_fd_plus_one.clone(),
         }
     }
 

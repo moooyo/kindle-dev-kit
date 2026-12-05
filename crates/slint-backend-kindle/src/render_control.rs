@@ -3,7 +3,7 @@
 use std::fmt;
 use std::ops::Range;
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use slint::Rgb8Pixel;
@@ -20,6 +20,28 @@ pub struct DirectGrayFrame {
     pub height: u32,
     pub paper: u8,
     pub generation: u64,
+}
+
+struct SharedGraySlice(Arc<[u8]>);
+
+impl AsRef<[u8]> for SharedGraySlice {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl DirectGrayFrame {
+    /// Zero-copy bridge from an offscreen [`kindle_hw::PreRenderedGrayFrame`]
+    /// onto the direct EPDC grayscale fast path.
+    pub fn from_prerendered(frame: &kindle_hw::PreRenderedGrayFrame, generation: u64) -> Self {
+        Self {
+            pixels: Arc::new(SharedGraySlice(frame.pixels.clone())),
+            width: frame.spec.width,
+            height: frame.spec.height,
+            paper: frame.paper_gray,
+            generation,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +76,7 @@ pub struct RenderHandle {
     pub(crate) preallocated_scene: Arc<Mutex<Option<PreallocatedScene>>>,
     pub(crate) wake: Arc<OwnedFd>,
     pub(crate) quit: Arc<AtomicBool>,
+    pub(crate) active_touch_fd_plus_one: Arc<AtomicI32>,
 }
 
 impl RenderHandle {
@@ -123,6 +146,23 @@ impl RenderHandle {
             crate::wakeup::poke(&self.wake);
         }
         Ok(())
+    }
+
+    /// Non-blocking `poll(0)` check for queued kernel touch events so optional
+    /// background/post-frame maintenance can yield immediately to page turns.
+    pub fn has_pending_touch(&self) -> bool {
+        let encoded = self.active_touch_fd_plus_one.load(Ordering::Acquire);
+        if encoded <= 0 {
+            return false;
+        }
+        let mut pfd = libc::pollfd {
+            fd: encoded - 1,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd` struct.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        rc > 0 && (pfd.revents & libc::POLLIN) != 0
     }
 }
 
@@ -686,6 +726,7 @@ mod tests {
             preallocated_scene: Arc::new(Mutex::new(None)),
             wake: wakeup.write.clone(),
             quit: Arc::new(AtomicBool::new(false)),
+            active_touch_fd_plus_one: Arc::new(AtomicI32::new(0)),
         };
         handle.set_dark_mode(true).unwrap();
         handle.set_dark_mode(false).unwrap();
