@@ -613,10 +613,31 @@ bool kindle_dbus_lipc_query_batch(struct kindle_dbus_client *client,
 
     if (!dbus_write_all(client->fd, batch_buf, batch_len, deadline_ms)) return false;
 
-    size_t pending = count;
-    while (pending > 0) {
+    for (;;) {
+        size_t pending_req = 0;
+        uint64_t opt_deadline = 0;
+        bool any_pending = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (done[i]) continue;
+            any_pending = true;
+            if (!items[i].optional) {
+                pending_req++;
+            } else {
+                uint64_t dl = items[i].item_deadline_ms != 0 ? items[i].item_deadline_ms : deadline_ms;
+                if (dl > opt_deadline) opt_deadline = dl;
+            }
+        }
+        if (!any_pending) break;
+
+        uint64_t wait_dl = (pending_req > 0) ? deadline_ms : opt_deadline;
+        if (remaining_ms(wait_dl) <= 0) {
+            return pending_req == 0;
+        }
+
         struct dbus_frame f;
-        if (!dbus_read_frame(client->fd, deadline_ms, &f)) return false;
+        if (!dbus_read_frame(client->fd, wait_dl, &f)) {
+            return pending_req == 0;
+        }
         if (f.mtype == DBUS_MSG_SIGNAL) {
             enqueue_signal_frame(client, &f);
             free(f.payload);
@@ -626,7 +647,6 @@ bool kindle_dbus_lipc_query_batch(struct kindle_dbus_client *client,
             for (size_t i = 0; i < count; ++i) {
                 if (!done[i] && serials[i] == f.reply_serial) {
                     done[i] = true;
-                    pending--;
                     uint64_t eff_deadline = items[i].item_deadline_ms != 0
                                                 ? items[i].item_deadline_ms
                                                 : deadline_ms;
@@ -639,6 +659,10 @@ bool kindle_dbus_lipc_query_batch(struct kindle_dbus_client *client,
                                                           items[i].max_len,
                                                           items[i].value, &items[i].value_len);
                         }
+                    }
+                    if (!items[i].ok && !items[i].optional) {
+                        free(f.payload);
+                        return false;
                     }
                     break;
                 }
