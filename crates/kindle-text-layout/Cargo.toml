@@ -1,0 +1,9 @@
+[package]
+name = "kindle-text-layout"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Zero-dependency CJK/Latin pure-text line breaking (kinsoku) and responsive Kindle pagination engine"
+
+[dependencies]

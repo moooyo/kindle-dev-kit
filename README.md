@@ -61,6 +61,10 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   state machine (`Dictionary::from_tsv`, 12-wide beam search, prefix
   completion, partial-prefix commit, configurable page size, optional atomic
   Unicode scalar limits; see `docs/t4-roadmap.md`).
+- `crates/kindle-text-layout/` — Zero-dependency CJK/Latin pure-text line
+  breaking (`kinsoku` 避头尾 rules, combining-mark clustering, Latin word wrap)
+  and responsive pagination engine (`paginate`, `paginate_paragraphs`,
+  pluggable `GlyphMeasurer`, `page_for_byte_offset`; see `docs/t6-roadmap.md`).
 - `crates/slint-backend-kindle/` — Unified Slint 1.17.1 Kindle platform backend
   built on `kindle-hw` (direct Gray8 reader frames, frame-first event-loop
   scheduling, `poll(0)` touch preemption, optional `fontdb-stage` /

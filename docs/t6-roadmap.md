@@ -26,10 +26,11 @@ coordination layers and pure-text reading infrastructure.
      (`FontBootstrap`, `FontFaceSpec`, `FontFaceRole`) with on-demand coverage
      promotion.
 
-2. **T6-B: Shared CJK Pure-Text Pagination Engine (`crates/kindle-text-layout`)**
-   - Callback-measured CJK line breaking (禁则/避头尾 punctuation), first-line
-     indent, paragraph spacing, and responsive viewport pagination shared by
-     `weread` and `legado-kindle`.
+2. **T6-B (done): Shared CJK Pure-Text Pagination Engine (`crates/kindle-text-layout`)**
+   - Zero-dependency pure-`std` CJK/Latin line-breaking and pagination crate
+     (`kinsoku` 避头尾 punctuation + combining-mark clustering, pluggable
+     `GlyphMeasurer` + `EstimateMeasurer`, first-line indent, paragraph
+     spacing, justification flags, and $O(\log P)$ UTF-8 byte-offset lookup).
 
 3. **T6-C: E-Ink QR Pairing Card & New-App Starter Template**
    - Crisp non-antialiased `@kindle-ui/shell` `KindleQrCard` and a lightweight

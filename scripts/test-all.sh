@@ -64,7 +64,7 @@ echo "==> C native_query host + mock D-Bus tests"
 KINDLE_NQ_TEST_CLI="$TMP_BIN/test_native_query_cli" \
     python3 -m unittest "$ROOT/c/native_query/tests/test_native_query.py" -v
 
-echo "==> Rust workspace tests (kindle-fonts + kindle-hot-pages + kindle-hw + kindle-imaging + kindle-ime + kindle-ui-harness + slint-backend-kindle + kindle-ui-check)"
+echo "==> Rust workspace tests (kindle-fonts + kindle-hot-pages + kindle-hw + kindle-imaging + kindle-ime + kindle-text-layout + kindle-ui-harness + slint-backend-kindle + kindle-ui-check)"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --workspace --manifest-path "$ROOT/Cargo.toml"
 
 if command -v zig >/dev/null 2>&1; then
