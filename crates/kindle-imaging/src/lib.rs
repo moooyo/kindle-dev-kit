@@ -1,0 +1,45 @@
+//! Zero-dependency Kindle E-ink imaging primitives shared across
+//! `aidokuForKindle`, `weread`, and `bilicomics`:
+//! - [`grayscale`]: integer Rec.709 RGB/RGBA/LumaA to Gray8 conversion with
+//!   white-paper alpha compositing and periodic cancellation checks.
+//! - [`resize`]: memory-bounded separable row-by-row `Triangle` and `Lanczos3`
+//!   grayscale resizers matching `image` 0.25 sampling without allocating a
+//!   full-frame float buffer.
+//! - [`spatial_dither`]: versioned 16-level E-ink quantization (`Off`,
+//!   `Bayer8`, serpentine Q8 `FloydSteinberg`) plus ARMv7 NEON-vectorizable
+//!   16-lane row quantization.
+
+pub mod grayscale;
+pub mod resize;
+pub mod spatial_dither;
+
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImagingError {
+    Cancelled,
+    DimensionOverflow,
+    InvalidBuffer,
+}
+
+impl fmt::Display for ImagingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Cancelled => "imaging operation cancelled",
+            Self::DimensionOverflow => "image dimensions overflow addressable buffer size",
+            Self::InvalidBuffer => "image buffer length does not match declared dimensions",
+        })
+    }
+}
+
+impl std::error::Error for ImagingError {}
+
+pub use grayscale::{
+    composite_on_white, luma_a8_row_to_gray, luma_a8_to_gray_with_cancel, rgb_to_luma,
+    rgb8_row_to_gray, rgb8_to_gray_with_cancel, rgba8_row_to_gray, rgba8_to_gray_with_cancel,
+};
+pub use resize::{ResizeFilter, resize_gray, resize_gray_with_cancel};
+pub use spatial_dither::{
+    BAYER8_TABLES, BAYER8_THRESHOLDS, OFF_TABLE, SpatialDither, apply_spatial_dither,
+    apply_spatial_dither_with_cancel, quantize_row_with_thresholds,
+};

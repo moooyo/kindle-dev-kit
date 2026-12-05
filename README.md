@@ -41,6 +41,11 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   sysfs-first `evdev` discovery (KPW6 zero-evdev early exit),
   hardware Y4 / Bayer dithering, sleep presentation tokens, RTC suspend, and
   non-blocking wake pipe + `poll(0)` touch preemption guard.
+- `crates/kindle-imaging/` — Zero-dependency E-ink imaging pipeline: Rec.709
+  grayscale + white-paper alpha compositing, memory-bounded row-by-row
+  `Triangle` / `Lanczos3` grayscale resizers, and versioned 16-level spatial
+  dithering (`Off`, `Bayer8`, serpentine Q8 `FloydSteinberg`, plus ARMv7
+  NEON-vectorizable 16-lane row quantization).
 - `crates/kindle-ime/` — Zero-dependency offline Pinyin IME and soft-keyboard
   state machine (`Dictionary::from_tsv`, 12-wide beam search, prefix
   completion, partial-prefix commit, configurable page size, optional atomic

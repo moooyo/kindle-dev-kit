@@ -1,0 +1,9 @@
+[package]
+name = "kindle-imaging"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Zero-dependency Kindle E-ink grayscale conversion, memory-bounded CPU resizers, and spatial dithering"
+
+[dependencies]

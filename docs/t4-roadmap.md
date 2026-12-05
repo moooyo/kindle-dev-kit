@@ -27,10 +27,13 @@ UI kit), T4 extracts the remaining high-duplication modules shared across
      `cmap` Unicode range extractor (`extract_otf_cmap_ranges`) in
      `kindle-fonts::otf`.
 
-3. **T4-C: Shared E-Ink Imaging Pipeline (`crates/kindle-imaging`)**
-   - Grayscale conversion, CPU row resizers, Bayer8 / Floyd-Steinberg spatial
-     dithering, and optional `libjpeg-turbo` decode wrapper shared between
-     Aidoku, BiliComics, and WeRead cover/article rasterization.
+3. **T4-C (done): Shared E-Ink Imaging Pipeline (`crates/kindle-imaging`)**
+   - Zero-dependency integer Rec.709 RGB/RGBA/LumaA grayscale conversion with
+     white-paper alpha compositing (`grayscale`), memory-bounded separable
+     row-by-row `Triangle` & `Lanczos3` grayscale resizers (`resize`), and
+     versioned 16-level spatial dithering (`Off`, `Bayer8`, serpentine Q8
+     `FloydSteinberg`) with ARMv7 NEON-vectorizable 16-lane row quantization
+     (`spatial_dither`).
 
 4. **T4-D: Shared Native Launcher & `launch.sh` Shell Library + Headless UI Harness**
    - Parameterized C launcher core + shared POSIX shell library for
