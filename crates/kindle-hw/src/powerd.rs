@@ -13,6 +13,7 @@ pub const MAX_RECORD_BYTES: usize = 512;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PowerdEvent {
     GoingToScreenSaver,
+    ExitingScreenSaver,
     OutOfScreenSaver,
     ReadyToSuspend,
     Suspending,
@@ -20,6 +21,7 @@ pub enum PowerdEvent {
     Resumed,
     T1TimerReset,
     UserShutdown,
+    UsbConfigured,
 }
 
 impl PowerdEvent {
@@ -27,6 +29,7 @@ impl PowerdEvent {
     pub fn from_signal_name(name: &str) -> Option<Self> {
         match name {
             "goingToScreenSaver" => Some(Self::GoingToScreenSaver),
+            "exitingScreenSaver" => Some(Self::ExitingScreenSaver),
             "outOfScreenSaver" => Some(Self::OutOfScreenSaver),
             "readyToSuspend" => Some(Self::ReadyToSuspend),
             "suspending" => Some(Self::Suspending),
@@ -34,6 +37,7 @@ impl PowerdEvent {
             "resuming" | "resumed" => Some(Self::Resumed),
             "t1TimerReset" => Some(Self::T1TimerReset),
             "userShutdown" => Some(Self::UserShutdown),
+            "usbConfigured" => Some(Self::UsbConfigured),
             _ => None,
         }
     }
@@ -48,7 +52,10 @@ impl PowerdEvent {
     pub const fn is_wake_exit(self) -> bool {
         matches!(
             self,
-            Self::OutOfScreenSaver | Self::WakeupFromSuspend | Self::Resumed
+            Self::ExitingScreenSaver
+                | Self::OutOfScreenSaver
+                | Self::WakeupFromSuspend
+                | Self::Resumed
         )
     }
 }

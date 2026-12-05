@@ -69,6 +69,85 @@ impl PowerdObserver {
         self.stream.as_raw_fd()
     }
 
+    /// Non-blocking drain of one immediately available `com.lab126.powerd`
+    /// signal (`poll(0)`), returning `Ok(None)` if no frame is readable.
+    pub fn poll_signal_nonblocking(&mut self) -> io::Result<Option<PowerdSignal>> {
+        if let Some(sig) = self.queued.pop_front() {
+            return Ok(Some(sig));
+        }
+        let mut pfd = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is valid stack storage.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        let frame = self.read_frame(Instant::now() + Duration::from_secs(1))?;
+        if frame.msg_type == 4 {
+            return Ok(Some(PowerdSignal {
+                event: (frame.interface == "com.lab126.powerd")
+                    .then(|| PowerdEvent::from_signal_name(&frame.member))
+                    .flatten(),
+                interface: frame.interface,
+                member: frame.member,
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Execute a read-only LIPC `get<Property>Str` query on this same D-Bus
+    /// connection, queueing any interleaved signals that arrive before the
+    /// reply so zero power events are ever lost.
+    pub fn lipc_get_string(
+        &mut self,
+        service: &str,
+        property: &str,
+        timeout: Duration,
+    ) -> io::Result<String> {
+        let deadline = Instant::now() + timeout;
+        let serial = self.alloc_serial();
+        let member = format!("get{property}Str");
+        let msg = build_method_call(serial, "/default", service, &member, service, None);
+        self.stream.write_all(&msg)?;
+        loop {
+            let frame = self.read_frame(deadline)?;
+            if frame.msg_type == 4 {
+                self.queued.push_back(PowerdSignal {
+                    event: (frame.interface == "com.lab126.powerd")
+                        .then(|| PowerdEvent::from_signal_name(&frame.member))
+                        .flatten(),
+                    interface: frame.interface,
+                    member: frame.member,
+                });
+                continue;
+            }
+            if frame.reply_serial == Some(serial) {
+                if frame.msg_type == 2 {
+                    return frame.lipc_string.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("LIPC reply for {service}.{property} lacked string payload"),
+                        )
+                    });
+                }
+                return Err(io::Error::other(format!(
+                    "LIPC {service}.{property} rejected (type={}, error={})",
+                    frame.msg_type, frame.error_name
+                )));
+            }
+        }
+    }
+
     /// Poll for the next `com.lab126.powerd` signal up to `timeout`.
     /// Returns `Ok(None)` on timeout, `Ok(Some(sig))` on signal, or `Err` on EOF/error.
     pub fn poll_signal(&mut self, timeout: Duration) -> io::Result<Option<PowerdSignal>> {
@@ -296,11 +375,26 @@ impl PowerdObserver {
         if !fields.is_empty() {
             self.read_exact_deadline(&mut fields, deadline)?;
         }
+        let mut body = vec![0u8; body_len];
         if body_len > 0 {
-            let mut body = vec![0u8; body_len];
             self.read_exact_deadline(&mut body, deadline)?;
         }
-        parse_header_fields(msg_type, &fields[..fields_len], big_endian)
+        let mut parsed = parse_header_fields(msg_type, &fields[..fields_len], big_endian)?;
+        if parsed.body_sig == "us" && body.len() >= 8 {
+            let status = read_u32(&body[0..4], big_endian);
+            let slen = read_u32(&body[4..8], big_endian) as usize;
+            if status == 0 && 8 + slen <= body.len() {
+                parsed.lipc_string =
+                    Some(String::from_utf8_lossy(&body[8..8 + slen]).into_owned());
+            }
+        } else if parsed.body_sig == "s" && body.len() >= 4 {
+            let slen = read_u32(&body[0..4], big_endian) as usize;
+            if 4 + slen <= body.len() {
+                parsed.lipc_string =
+                    Some(String::from_utf8_lossy(&body[4..4 + slen]).into_owned());
+            }
+        }
+        Ok(parsed)
     }
 }
 
@@ -310,6 +404,8 @@ struct ParsedFrame {
     interface: String,
     member: String,
     error_name: String,
+    body_sig: String,
+    lipc_string: Option<String>,
 }
 
 fn read_u32(bytes: &[u8], big_endian: bool) -> u32 {
@@ -332,6 +428,8 @@ fn parse_header_fields(
         interface: String::new(),
         member: String::new(),
         error_name: String::new(),
+        body_sig: String::new(),
+        lipc_string: None,
     };
     let mut pos = 0usize;
     while pos < fields.len() {
@@ -376,10 +474,14 @@ fn parse_header_fields(
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated D-Bus g len"));
                 }
                 let slen = fields[pos] as usize;
-                pos += 1 + slen + 1;
-                if pos > fields.len() {
+                if pos + 1 + slen + 1 > fields.len() {
                     return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated D-Bus g"));
                 }
+                if code == 8 {
+                    out.body_sig =
+                        String::from_utf8_lossy(&fields[pos + 1..pos + 1 + slen]).into_owned();
+                }
+                pos += 1 + slen + 1;
             }
             b"u" => {
                 pos = (pos + 3) & !3;
@@ -528,6 +630,7 @@ mod tests {
         let _ = std::fs::remove_file(&sock_path);
         let listener = UnixListener::bind(&sock_path).expect("bind mock D-Bus socket");
 
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let server = thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             let mut b = [0u8; 1];
@@ -555,24 +658,53 @@ mod tests {
             conn.write_all(&build_signal(11, "com.lab126.powerd", "goingToScreenSaver"))
                 .unwrap();
             conn.write_all(&build_reply(12, match_serial)).unwrap();
-            conn.write_all(&build_signal(13, "com.lab126.powerd", "outOfScreenSaver"))
+
+            // Answer an interleaved LIPC string property query while delivering a signal first.
+            let lipc_serial = read_one_request_serial(&mut conn);
+            conn.write_all(&build_signal(13, "com.lab126.powerd", "exitingScreenSaver"))
                 .unwrap();
+            let mut fields = Vec::new();
+            align_vec(&mut fields, 8);
+            fields.extend_from_slice(&[5, 1, b'u', 0]);
+            align_vec(&mut fields, 4);
+            fields.extend_from_slice(&lipc_serial.to_le_bytes());
+            push_header_sig(&mut fields, 8, "us");
+            let mut body = Vec::new();
+            body.extend_from_slice(&0u32.to_le_bytes());
+            push_dbus_str(&mut body, "Active");
+            let mut reply = Vec::new();
+            reply.extend_from_slice(&[b'l', 2, 0, 1]);
+            reply.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            reply.extend_from_slice(&14u32.to_le_bytes());
+            reply.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            reply.extend_from_slice(&fields);
+            align_vec(&mut reply, 8);
+            reply.extend_from_slice(&body);
+            conn.write_all(&reply).unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(2));
         });
 
         let mut obs =
             PowerdObserver::connect(Some(&sock_path), Duration::from_secs(2)).expect("connect");
+        let state = obs
+            .lipc_get_string("com.lab126.powerd", "state", Duration::from_secs(2))
+            .expect("lipc_get_string");
+        assert_eq!(state, "Active");
+
         let first = obs
-            .poll_signal(Duration::from_secs(2))
+            .poll_signal_nonblocking()
             .expect("poll first")
             .expect("first signal");
         assert_eq!(first.event, Some(PowerdEvent::GoingToScreenSaver));
 
         let second = obs
-            .poll_signal(Duration::from_secs(2))
+            .poll_signal_nonblocking()
             .expect("poll second")
             .expect("second signal");
-        assert_eq!(second.event, Some(PowerdEvent::OutOfScreenSaver));
+        assert_eq!(second.event, Some(PowerdEvent::ExitingScreenSaver));
+        assert!(obs.poll_signal_nonblocking().unwrap().is_none());
 
+        let _ = done_tx.send(());
         server.join().unwrap();
         let _ = std::fs::remove_file(&sock_path);
     }

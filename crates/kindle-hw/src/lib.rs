@@ -20,6 +20,7 @@ pub mod profile;
 pub mod refresh;
 pub mod refresh_policy;
 pub mod sleep_presentation;
+pub mod sleep_runtime;
 pub mod system;
 pub mod wake_guard;
 pub mod wake_pipe;
@@ -59,6 +60,10 @@ pub use refresh_policy::{
     RefreshReason, RefreshScheduler,
 };
 pub use sleep_presentation::SleepPresentationControl;
+pub use sleep_runtime::{
+    CoverProgress, DEFAULT_COVER_PRESENTATION_TIMEOUT, DEFAULT_RESUME_TIMEOUT,
+    DEFAULT_SUSPEND_TIMEOUT, ManagedSleepCoordinator, SleepCoverRuntime, SleepPhase,
+};
 pub use system::{
     abort_own_outbound_tcp, abort_tcp_descriptors, bounded_command, filesystem_free_bytes,
     format_local_hhmm,

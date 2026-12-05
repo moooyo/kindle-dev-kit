@@ -24,9 +24,11 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
 - `crates/kindle-fonts/` — Shared two-stage startup/deferred font loading and
   OTF build helpers (`libc`-only): Unicode coverage range gates, read-only
   `O_NOFOLLOW` `mmap` font backing (`MappedFont`), zero-read metadata-checked
-  default font staging, bitmask-tracked `DeferredFontPlan`, `.rodata` section
-  embedding macros, fast-startup OTF table repacker (`repack_otf_for_fast_startup`),
-  and `cmap` Unicode range extraction (`extract_otf_cmap_ranges`).
+  default font staging, bitmask-tracked `DeferredFontPlan`, two-stage
+  startup/deferred font orchestrator (`bootstrap::FontBootstrap`), `.rodata`
+  section embedding macros, fast-startup OTF table repacker
+  (`repack_otf_for_fast_startup`), and `cmap` Unicode range extraction
+  (`extract_otf_cmap_ranges`).
 - `crates/kindle-hot-pages/` — Zero-bloat Rust (`libc`-only) `KHOT0001` encoder,
   decoder, and `mincore(2)` cold-start recorder with `r-xp` (`.text`) priority,
   cold-start residency gate, and flag-bitmask upgrade semantics.
@@ -39,7 +41,10 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   (`gestures`), canonical Kindle `DeviceProfile` (`profile`), `powerd`
   lifecycle signals & pinned private sleep-cover protocol records (`powerd`),
   local clock / `statvfs` free-space / bounded device command / pre-sleep
-  outbound TCP abort helpers (`system`), RAII keep-awake worker (`wake_guard`),
+  outbound TCP abort helpers (`system`), RAII keep-awake worker with timed
+  shutdown (`wake_guard`), unified sleep-cover runtime & managed-sleep
+  coordinator (`sleep_runtime`), pure-Rust direct Unix-socket D-Bus `powerd`
+  observer with non-blocking drain & interleaved LIPC queries (`dbus_powerd`),
   sysfs-first `evdev` discovery (KPW6 zero-evdev early exit),
   hardware Y4 / Bayer dithering, sleep presentation tokens, RTC suspend, and
   non-blocking wake pipe + `poll(0)` touch preemption guard.
@@ -75,11 +80,14 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   dialogs, and startup splash; see `docs/t5-roadmap.md`), all compile- and
   software-render verified across KSC/KPW6 light/dark profiles by
   `crates/kindle-ui-check`.
-- `c/launcher/` — Static C11 native launcher primitives (`kindle_launcher.h`):
+- `c/launcher/` — Static C11 native launcher primitives (`kindle_launcher.h`)
+  and parameterized supervisor lifecycle core (`kindle_supervisor.h`):
   `/proc/<pid>/stat` kernel snapshots, PID-reuse-safe child signaling, WM
   (`awesome` / `KPPMainApp`) `SIGSTOP`/`SIGCONT` tracking, `/mnt/base-us`
-  read-only VFAT probes, `prettyversion.txt` + allowlist parsing, and atomic
-  `0700` lock-directory acquisition/release.
+  read-only VFAT probes, `prettyversion.txt` + allowlist parsing, atomic
+  `0700` lock-directory acquisition/release, ext3 mirror + `KHOT0001` prefetch,
+  and cooperative `SIGUSR1`/`SIGUSR2` sleep-cycle timeout tracking (see
+  `docs/t6-roadmap.md`).
 - `sh/kindle-launcher-lib.sh` — BusyBox `ash`-compatible POSIX shell library
   mirroring the `/proc` snapshot, allowlist, record, and native-launcher exec
   helpers for app `launch.sh` scripts.

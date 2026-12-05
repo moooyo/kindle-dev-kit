@@ -92,6 +92,30 @@ impl WakeGuard {
     pub fn failure(&self) -> Option<String> {
         self.error.lock().ok()?.clone()
     }
+
+    /// Signal the worker to stop and wait up to `timeout` for it to exit.
+    /// Returns `true` if the worker finished and was joined before `timeout`,
+    /// or `false` if still running (retaining the handle without blocking).
+    pub fn shutdown(&mut self, timeout: Duration) -> bool {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        let Some(worker) = self.worker.as_ref() else {
+            return true;
+        };
+        let deadline = std::time::Instant::now() + timeout;
+        while !worker.is_finished() {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            thread::sleep((deadline - now).min(Duration::from_millis(5)));
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        true
+    }
 }
 
 impl Drop for WakeGuard {
@@ -155,5 +179,30 @@ mod tests {
 
         thread::sleep(Duration::from_millis(25));
         assert_eq!(guard.failure().as_deref(), Some("powerd unavailable"));
+    }
+
+    #[test]
+    fn wake_guard_shutdown_respects_timeout_and_retains_handle_when_busy() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let mut guard = WakeGuard::spawn(
+            WakeGuardConfig {
+                interval: Duration::from_secs(60),
+                reset_on_start: true,
+                join_on_drop: false,
+                ..Default::default()
+            },
+            move || {
+                let _ = entered_tx.send(());
+                thread::sleep(Duration::from_millis(80));
+                Ok(())
+            },
+        )
+        .expect("spawn slow wake guard");
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("worker entered reset_idle_timer");
+        assert!(!guard.shutdown(Duration::from_millis(15)));
+        assert!(guard.shutdown(Duration::from_millis(250)));
     }
 }

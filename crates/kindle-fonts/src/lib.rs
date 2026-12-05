@@ -20,8 +20,10 @@ use std::{
     sync::Arc,
 };
 
+pub mod bootstrap;
 pub mod otf;
 
+pub use bootstrap::{FontBootstrap, FontFaceRole, FontFaceSpec};
 pub use otf::{OtfError, extract_otf_cmap_ranges, repack_otf_for_fast_startup, sfnt_table_checksum};
 
 /// Unified immutable font payload handle usable for both embedded static slices
