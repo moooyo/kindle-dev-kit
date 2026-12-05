@@ -42,6 +42,12 @@ impl DirectGrayFrame {
             generation,
         }
     }
+
+    /// Returns `true` iff every pixel in this direct frame is strictly `0x00`
+    /// or `0xFF`, verifying it is safe for non-flashing binary DU updates.
+    pub fn is_all_binary(&self) -> bool {
+        kindle_hw::all_binary_bytes((*self.pixels).as_ref())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

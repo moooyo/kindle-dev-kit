@@ -27,8 +27,8 @@ pub use dithering::{
 pub use epdc::night_mode::{ModeIo, ModeSnapshot, NightModeApplied, NightModeConfig, NightModeState};
 pub use epdc::{
     EpdcAbi, FrameRenderSpec, FramebufferLayout, GrayMode, NativeFramebufferObservation,
-    PreRenderedGrayFrame, UpdateMarkers, convert_rgb_scanline_to_gray, encode_native_gray,
-    probe_native_framebuffer,
+    PreRenderedGrayFrame, UpdateMarkers, all_binary_bytes, convert_rgb_scanline_to_gray,
+    encode_native_gray, probe_native_framebuffer, probe_native_framebuffer_checked,
 };
 pub use frontlight::{
     FRONTLIGHT_MAX_LEVEL, LightBackend, LightCapabilities, LightKind, LightReply, LightRequest,

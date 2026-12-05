@@ -47,7 +47,8 @@ pub use frame_observer::{
 pub use framebuffer::{NativeFramebufferObservation, probe_native_framebuffer};
 pub use kindle_hw;
 pub use kindle_hw::epdc::{
-    FrameRenderSpec, PreRenderedGrayFrame, convert_rgb_scanline_to_gray,
+    FrameRenderSpec, PreRenderedGrayFrame, all_binary_bytes, convert_rgb_scanline_to_gray,
+    probe_native_framebuffer_checked,
 };
 pub use kindle_hw::epdc::night_mode::NightModeConfig;
 pub use kindle_hw::refresh_policy::{
@@ -67,11 +68,34 @@ pub use refresh::{
 pub use render_control::{DirectGrayFrame, RenderError, RenderHandle};
 pub use splash::{StartupImage, StartupImages, StartupSplash};
 
-/// Unified lightweight frame-lifecycle observer trait so individual Kindle
-/// applications can keep startup/reader trace sinks in their own crates.
+/// Split render + accepted EPDC `SEND` timestamps reported to [`FrameObserver`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameSubmissionEvent {
+    pub sequence: u64,
+    pub rendered_monotonic_ns: u64,
+    pub submitted_monotonic_ns: u64,
+    pub update_marker: u32,
+    pub is_full_refresh: bool,
+}
+
+/// Optional `MXCFB_WAIT_FOR_UPDATE_COMPLETE` completion timestamp reported only
+/// when [`FrameObserver::wants_completion_wait`] returns `true`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrameCompletionEvent {
+    pub sequence: u64,
+    pub update_marker: u32,
+    pub completed_monotonic_ns: u64,
+}
+
+/// Unified zero-overhead frame-lifecycle observer trait. By default
+/// `wants_completion_wait` is `false` so production frames never block on
+/// `MXCFB_WAIT_FOR_UPDATE_COMPLETE`.
 pub trait FrameObserver: Send {
-    fn on_frame_submitted(&mut self, _sequence: u64) {}
-    fn on_frame_completed(&mut self, _sequence: u64) {}
+    fn wants_completion_wait(&self) -> bool {
+        false
+    }
+    fn on_frame_submitted(&mut self, _event: FrameSubmissionEvent) {}
+    fn on_frame_completed(&mut self, _event: FrameCompletionEvent) {}
 }
 
 /// Startup frame admission state matching WeRead's deferred first-frame handshake.

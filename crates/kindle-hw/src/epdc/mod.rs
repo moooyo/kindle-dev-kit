@@ -217,11 +217,30 @@ pub const fn gray8_is_inverted(variable: &FbVarScreeninfo) -> bool {
 
 /// Read-only probe of `/dev/fb0` confirming layout stability across two reads.
 pub fn probe_native_framebuffer() -> io::Result<NativeFramebufferObservation> {
+    probe_native_framebuffer_checked(None)
+}
+
+/// Read-only probe of `/dev/fb0` optionally verifying that the observed
+/// `(xres, yres)` matches an expected device profile geometry (in either
+/// portrait or rotated orientation).
+pub fn probe_native_framebuffer_checked(
+    expected_geometry: Option<(u32, u32)>,
+) -> io::Result<NativeFramebufferObservation> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open("/dev/fb0")?;
-    read_native_framebuffer(file.as_raw_fd())
+    let obs = read_native_framebuffer(file.as_raw_fd())?;
+    if let Some((ew, eh)) = expected_geometry {
+        let matches_direct = obs.xres == ew && obs.yres == eh;
+        let matches_rotated = obs.xres == eh && obs.yres == ew;
+        if !matches_direct && !matches_rotated {
+            return Err(invalid_layout(
+                "native framebuffer dimensions do not match expected profile geometry",
+            ));
+        }
+    }
+    Ok(obs)
 }
 
 fn read_native_information(fd: libc::c_int) -> io::Result<(FbVarScreeninfo, FbFixScreeninfo)> {
@@ -422,6 +441,26 @@ pub fn encode_native_gray_span(dst: &mut [u8], src: &[u8], inverted_gray8: bool)
     }
 }
 
+/// Return `true` iff every byte is strictly `0x00` or `0xFF` (binary-only DU
+/// safety guard: grayscale frames must never be routed to DU).
+///
+/// Uses an 8-byte SWAR check: all 8 bits of a byte are equal iff adjacent bit
+/// pairs match (`((b ^ (b >> 1)) & 0x7F) == 0`).
+#[inline]
+pub fn all_binary_bytes(bytes: &[u8]) -> bool {
+    const MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        if ((word ^ (word >> 1)) & MASK) != 0 {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&b| b == 0 || b == 255)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +534,18 @@ mod tests {
         assert_eq!(EpdcAbi::Mtk.resolve_waveform(RefreshWaveform::Gc16, true), WAVEFORM_MODE_GCK16);
         assert_eq!(EpdcAbi::Mtk.resolve_waveform(RefreshWaveform::Du, true), WAVEFORM_MODE_DUNM);
         assert_eq!(EpdcAbi::Mtk.resolve_waveform(RefreshWaveform::Gl16, true), WAVEFORM_MODE_GLKW16);
+    }
+
+    #[test]
+    fn all_binary_bytes_accepts_only_0x00_and_0xff_at_every_alignment() {
+        assert!(all_binary_bytes(&[]));
+        assert!(all_binary_bytes(&[0x00, 0xFF, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF]));
+        for pos in 0..17 {
+            for bad in 1u8..=254 {
+                let mut buf = vec![0xFFu8; 17];
+                buf[pos] = bad;
+                assert!(!all_binary_bytes(&buf), "failed to reject {bad:#x} at {pos}");
+            }
+        }
     }
 }
