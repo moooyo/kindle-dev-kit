@@ -21,6 +21,10 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
 - `c/hot_pages/` — Static C11 `KHOT0001` sequential `pread(2)` prefetcher,
   FAT32-tolerant ext3 mirror, Kindle `/mnt/us` FUSE `stat`-based executable
   check, `mincore(2)` cold filtering, and `ioprio` control.
+- `crates/kindle-fonts/` — Shared two-stage startup/deferred font loading
+  (`libc`-only): Unicode coverage range gates, read-only `O_NOFOLLOW` `mmap`
+  font backing (`MappedFont`), zero-read metadata-checked default font staging,
+  bitmask-tracked `DeferredFontPlan`, and `.rodata` section embedding macros.
 - `crates/kindle-hot-pages/` — Zero-bloat Rust (`libc`-only) `KHOT0001` encoder,
   decoder, and `mincore(2)` cold-start recorder with `r-xp` (`.text`) priority,
   cold-start residency gate, and flag-bitmask upgrade semantics.
@@ -28,9 +32,11 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   `log` only): EPDC ABI & layout probing, hardware/software `NightModeState`,
   branchless `GrayMode` / `Y8INV` transforms, update marker fences, unified
   refresh policy & scheduler (`RefreshPreset`, `ReaderSceneMode`,
-  `RefreshScheduler`), sysfs-first `evdev` discovery (KPW6 zero-evdev early
-  exit), hardware Y4 / Bayer dithering, sleep presentation tokens, RTC suspend,
-  and non-blocking wake pipe + `poll(0)` touch preemption guard.
+  `RefreshScheduler`), frontlight brightness/warmth coalescing controller &
+  async worker (`frontlight`), pointer-swipe pagination & tap-zone engine
+  (`gestures`), sysfs-first `evdev` discovery (KPW6 zero-evdev early exit),
+  hardware Y4 / Bayer dithering, sleep presentation tokens, RTC suspend, and
+  non-blocking wake pipe + `poll(0)` touch preemption guard.
 - `crates/slint-backend-kindle/` — Unified Slint 1.17.1 Kindle platform backend
   built on `kindle-hw` (direct Gray8 reader frames, frame-first event-loop
   scheduling, `poll(0)` touch preemption, optional `fontdb-stage` /

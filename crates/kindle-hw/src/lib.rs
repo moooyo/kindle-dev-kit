@@ -9,6 +9,8 @@
 pub mod clipboard;
 pub mod dithering;
 pub mod epdc;
+pub mod frontlight;
+pub mod gestures;
 pub mod input_discovery;
 pub mod orientation;
 pub mod power;
@@ -27,6 +29,14 @@ pub use epdc::{
     EpdcAbi, FrameRenderSpec, FramebufferLayout, GrayMode, NativeFramebufferObservation,
     PreRenderedGrayFrame, UpdateMarkers, convert_rgb_scanline_to_gray, encode_native_gray,
     probe_native_framebuffer,
+};
+pub use frontlight::{
+    FRONTLIGHT_MAX_LEVEL, LightBackend, LightCapabilities, LightKind, LightReply, LightRequest,
+    LightResult, LightState, LightWorker, clamp_level,
+};
+pub use gestures::{
+    MAX_SWIPE_DURATION, PaginationDecision, PointerPagination, ReadingDirection, SWIPE_DISTANCE,
+    TapAction, TapZonePreset, resolve_swipe_turn, resolve_tap_zone,
 };
 pub use input_discovery::{EventCandidate, EventSnapshot, MetadataKind, open_event};
 pub use orientation::{NativePortraitOrientation, decode_portrait_pressure};

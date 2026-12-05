@@ -1,0 +1,9 @@
+[package]
+name = "kindle-fonts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Shared two-stage Kindle startup/deferred font loading, Unicode coverage gates, read-only mmap, and .rodata section helpers"
+
+[dependencies]
+libc = "0.2"
