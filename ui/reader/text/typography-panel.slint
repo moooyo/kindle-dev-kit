@@ -1,0 +1,552 @@
+// Layer 3b (@kindle-ui/reader/text): Plain-text typography settings panel,
+// font picker, subtool navigation links, and tap-zone presets built on
+// @kindle-ui/base and @kindle-ui/reader/common.
+
+import { KindleTheme } from "../../base/theme.slint";
+import {
+    KindleText,
+    KindleCaption,
+    KindleActionButton,
+    KindleToggleRow,
+    KindleSegmentedOption,
+} from "../../base/widgets.slint";
+import {
+    KindleSettingSectionLabel,
+    KindleSettingRow,
+    KindleSubsheetHeader,
+    KindleScaleRow,
+} from "../common/settings-primitives.slint";
+import { KindleRefreshPolicyPanel } from "../common/panels.slint";
+
+export struct TextFontOption {
+    id: string,
+    label: string,
+    short-label: string,
+    family: string,
+    available: bool,
+}
+
+export component TextSubtoolLink inherits Rectangle {
+    in property <string> label;
+    in property <string> value: "";
+    callback clicked();
+
+    height: KindleTheme.scribe ? 56px : 52px;
+    border-width: KindleTheme.rule-width;
+    border-color: KindleTheme.ink;
+    background: touch.pressed ? KindleTheme.ink : KindleTheme.paper;
+    accessible-role: button;
+    accessible-label: root.label + (root.value != "" ? " " + root.value : "");
+    accessible-action-default => { root.clicked(); }
+
+    if KindleTheme.scribe: HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 8px;
+        KindleText {
+            text: root.label;
+            font-size: 16px;
+            font-weight: 700;
+            color: touch.pressed ? KindleTheme.paper : KindleTheme.ink;
+            horizontal-stretch: 1;
+        }
+        KindleCaption {
+            text: root.value + " ›";
+            font-size: 14px;
+            color: touch.pressed ? KindleTheme.paper : KindleTheme.secondary;
+        }
+    }
+
+    if !KindleTheme.scribe: VerticalLayout {
+        padding: 4px;
+        alignment: center;
+        spacing: 1px;
+        KindleText {
+            text: root.label + " ›";
+            font-size: 15px;
+            font-weight: 700;
+            color: touch.pressed ? KindleTheme.paper : KindleTheme.ink;
+            horizontal-alignment: center;
+        }
+        KindleCaption {
+            text: root.value;
+            font-size: 13px;
+            color: touch.pressed ? KindleTheme.paper : KindleTheme.secondary;
+            horizontal-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down { KindleTheme.refresh("press"); }
+            if event.kind == PointerEventKind.up { KindleTheme.refresh("release"); }
+        }
+        clicked => { root.clicked(); }
+    }
+}
+
+export component TextFontPicker inherits VerticalLayout {
+    in property <[TextFontOption]> fonts;
+    in property <string> current: "";
+    in property <string> sample-text: "The quick brown fox · 墨水屏阅读示例";
+    in property <string> previous-label: "Previous";
+    in property <string> next-label: "Next";
+    callback selected(string);
+
+    property <int> page: 0;
+    property <int> per-page: 3;
+    property <int> page-count: max(1, ceil(root.fonts.length / root.per-page));
+
+    spacing: 12px;
+
+    Rectangle {
+        height: KindleTheme.scribe ? 96px : min(root.fonts.length, root.per-page) * 72px;
+        clip: true;
+
+        for option[index] in root.fonts: font-card := Rectangle {
+            property <int> slot: index - root.page * root.per-page;
+            property <bool> is-current: option.id == root.current;
+            property <bool> pressed: font-touch.pressed && option.available;
+            x: KindleTheme.scribe ? self.slot * ((parent.width - 28px) / 3 + 14px) : 0px;
+            y: KindleTheme.scribe ? 0px : self.slot * 72px;
+            width: KindleTheme.scribe ? max(0px, (parent.width - 28px) / 3) : parent.width;
+            height: KindleTheme.scribe ? 96px : 72px;
+            visible: self.slot >= 0 && self.slot < root.per-page;
+            background: self.pressed ? KindleTheme.ink : KindleTheme.paper;
+            border-width: KindleTheme.scribe ? (self.is-current ? KindleTheme.popup-border : KindleTheme.rule-width) : 0px;
+            border-color: self.is-current ? KindleTheme.ink : KindleTheme.line;
+            accessible-role: button;
+            accessible-label: option.label;
+            accessible-enabled: option.available;
+            accessible-checkable: true;
+            accessible-checked: self.is-current;
+            accessible-action-default => {
+                if option.available { root.selected(option.id); }
+            }
+
+            VerticalLayout {
+                padding-left: KindleTheme.scribe ? 14px : 0px;
+                padding-right: KindleTheme.scribe ? 14px : 0px;
+                padding-top: 10px;
+                padding-bottom: 10px;
+                spacing: 4px;
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: option.label;
+                        font-family: option.family;
+                        font-size: KindleTheme.scribe ? 20px : 18px;
+                        font-weight: 600;
+                        color: !option.available ? KindleTheme.disabled : font-card.pressed ? KindleTheme.paper : KindleTheme.ink;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    if font-card.is-current: KindleText {
+                        text: "✓";
+                        font-size: 18px;
+                        font-weight: 700;
+                        color: font-card.pressed ? KindleTheme.paper : KindleTheme.ink;
+                    }
+                }
+
+                Text {
+                    text: root.sample-text;
+                    font-family: option.family;
+                    font-size: KindleTheme.scribe ? 16px : 14px;
+                    color: !option.available ? KindleTheme.disabled : font-card.pressed ? KindleTheme.paper : KindleTheme.secondary;
+                    overflow: elide;
+                }
+            }
+
+            if !KindleTheme.scribe: Rectangle {
+                x: 0px;
+                y: parent.height - KindleTheme.rule-width;
+                width: parent.width;
+                height: KindleTheme.rule-width;
+                background: KindleTheme.line;
+            }
+
+            font-touch := TouchArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                enabled: option.available && parent.slot >= 0 && parent.slot < root.per-page;
+                clicked => { root.selected(option.id); }
+            }
+        }
+    }
+
+    if root.page-count > 1: HorizontalLayout {
+        height: KindleTheme.touch;
+        KindleActionButton {
+            text: "‹ " + root.previous-label;
+            quiet: true;
+            enabled: root.page > 0;
+            clicked => { root.page -= 1; }
+        }
+        KindleText {
+            text: (root.page + 1) + " / " + root.page-count;
+            font-family: KindleTheme.numeric-font;
+            font-size: KindleTheme.caption-size;
+            horizontal-alignment: center;
+            horizontal-stretch: 1;
+        }
+        KindleActionButton {
+            text: root.next-label + " ›";
+            quiet: true;
+            enabled: root.page + 1 < root.page-count;
+            clicked => { root.page += 1; }
+        }
+    }
+}
+
+component TapPresetCard inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked();
+
+    property <bool> inverted: root.selected || card-touch.pressed;
+    height: KindleTheme.touch;
+    border-width: root.selected ? KindleTheme.popup-border : KindleTheme.rule-width;
+    border-color: root.selected ? KindleTheme.ink : KindleTheme.line;
+    background: root.inverted ? KindleTheme.ink : KindleTheme.paper;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    accessible-action-default => { root.clicked(); }
+
+    KindleText {
+        x: 12px;
+        y: 0px;
+        width: max(0px, parent.width - 24px);
+        height: parent.height;
+        text: root.label;
+        font-size: KindleTheme.scribe ? 16px : 15px;
+        font-weight: root.selected ? 700 : 400;
+        color: root.inverted ? KindleTheme.paper : KindleTheme.ink;
+        horizontal-alignment: KindleTheme.scribe ? center : left;
+    }
+
+    card-touch := TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.clicked(); }
+    }
+}
+
+export component TextTapZonePicker inherits Rectangle {
+    in property <string> value: "default";
+    in property <[KindleSegmentedOption]> options: [
+        { id: "default", label: "Left prev · Center menu · Right next" },
+        { id: "reversed", label: "Reversed" },
+        { id: "swipe-only", label: "Swipe only" },
+    ];
+    callback selected(string);
+
+    height: KindleTheme.scribe ? KindleTheme.touch : root.options.length * KindleTheme.touch + max(0, root.options.length - 1) * 8px;
+
+    if KindleTheme.scribe: HorizontalLayout {
+        spacing: 12px;
+        for option in root.options: TapPresetCard {
+            label: option.label;
+            selected: root.value == option.id;
+            clicked => { root.selected(option.id); }
+        }
+    }
+
+    if !KindleTheme.scribe: VerticalLayout {
+        spacing: 8px;
+        for option in root.options: TapPresetCard {
+            label: option.label;
+            selected: root.value == option.id;
+            clicked => { root.selected(option.id); }
+        }
+    }
+}
+
+// Complete plain-text typography drawer with built-in subsheets ("", "font",
+// "indent", "turn") adapting cleanly between KSC and KPW6.
+export component TextTypographyPanel inherits VerticalLayout {
+    // Subsheet routing: "", "font", "indent", "turn".
+    in property <string> subtool: "";
+
+    in property <int> font-size: 22;
+    in property <int> font-size-min: KindleTheme.scribe ? 18 : 16;
+    in property <int> font-size-max: KindleTheme.scribe ? 38 : 32;
+    in property <bool> show-book-only: true;
+    in property <bool> book-only: true;
+
+    in property <[TextFontOption]> fonts;
+    in property <string> font-choice: "song";
+    in property <string> font-label: "Serif";
+    in property <string> weight-choice: "400";
+    in property <string> margin-choice: "mid";
+    in property <string> line-choice: "mid";
+    in property <string> indent-choice: "2";
+    in property <string> gap-choice: "none";
+    in property <bool> justify: true;
+    in property <string> tap-mode: "default";
+    in property <string> refresh-choice: "6";
+    in property <int> input-epoch: 0;
+
+    // Localized labels.
+    in property <string> typography-label: "Typography";
+    in property <string> font-size-label: "Font size";
+    in property <string> book-only-label: "This book only";
+    in property <string> font-label-title: "Font";
+    in property <string> more-fonts-label: "More fonts";
+    in property <string> font-weight-label: "Weight";
+    in property <string> margin-label: "Margins";
+    in property <string> line-spacing-label: "Line spacing";
+    in property <string> indent-subtool-label: "Indent & spacing";
+    in property <string> turn-subtool-label: "Turn & refresh";
+    in property <string> indent-label: "First-line indent";
+    in property <string> paragraph-gap-label: "Paragraph gap";
+    in property <string> justify-label: "Justify text";
+    in property <string> tap-zones-label: "Tap zones";
+    in property <string> refresh-label: "Full refresh";
+    in property <string> refresh-now-label: "Refresh now";
+
+    in property <[KindleSegmentedOption]> weight-options: [
+        { id: "300", label: "Thin" },
+        { id: "400", label: "Regular" },
+        { id: "500", label: "Medium" },
+        { id: "700", label: "Bold" },
+    ];
+    in property <[KindleSegmentedOption]> margin-options: [
+        { id: "narrow", label: "Narrow" },
+        { id: "mid", label: "Normal" },
+        { id: "wide", label: "Wide" },
+    ];
+    in property <[KindleSegmentedOption]> line-options: [
+        { id: "tight", label: "Tight" },
+        { id: "mid", label: "Normal" },
+        { id: "loose", label: "Loose" },
+    ];
+    in property <[KindleSegmentedOption]> indent-options: [
+        { id: "0", label: "None" },
+        { id: "1", label: "1 char" },
+        { id: "2", label: "2 chars" },
+    ];
+    in property <[KindleSegmentedOption]> gap-options: [
+        { id: "none", label: "None" },
+        { id: "small", label: "Small" },
+        { id: "big", label: "Large" },
+    ];
+    in property <[KindleSegmentedOption]> tap-options: [
+        { id: "default", label: "Left prev · Center menu · Right next" },
+        { id: "reversed", label: "Reversed" },
+        { id: "swipe-only", label: "Swipe only" },
+    ];
+    in property <[KindleSegmentedOption]> refresh-options: [
+        { id: "1", label: "Every page" },
+        { id: "6", label: "6 pages" },
+        { id: "12", label: "12 pages" },
+        { id: "0", label: "Never" },
+    ];
+    in property <string> indent-summary: root.indent-choice == "0" ? "None" : root.indent-choice == "1" ? "1 char" : "2 chars";
+    in property <string> refresh-summary: root.refresh-choice == "1" ? "Every page" : root.refresh-choice == "6" ? "6 pages" : root.refresh-choice == "12" ? "12 pages" : "Never";
+
+    callback subtool-changed(string);
+    callback font-size-committed(int);
+    callback book-only-toggled(bool);
+    callback font-selected(string);
+    callback weight-selected(string);
+    callback margin-selected(string);
+    callback line-selected(string);
+    callback indent-selected(string);
+    callback gap-selected(string);
+    callback justify-toggled(bool);
+    callback tap-mode-selected(string);
+    callback refresh-selected(string);
+    callback refresh-now();
+
+    spacing: KindleTheme.scribe ? 12px : 10px;
+
+    if root.subtool == "": VerticalLayout {
+        spacing: KindleTheme.scribe ? 12px : 8px;
+
+        if root.show-book-only: KindleToggleRow {
+            text: root.book-only-label;
+            checked: root.book-only;
+            separator: true;
+            toggled(next) => { root.book-only-toggled(next); }
+        }
+
+        KindleScaleRow {
+            label: root.font-size-label;
+            value: root.font-size;
+            minimum: root.font-size-min;
+            maximum: root.font-size-max;
+            input-epoch: root.input-epoch;
+            committed(v) => { root.font-size-committed(v); }
+        }
+
+        KindleSettingRow {
+            label: root.font-weight-label;
+            value: root.weight-choice;
+            options: root.weight-options;
+            selected(v) => { root.weight-selected(v); }
+        }
+
+        if KindleTheme.scribe: HorizontalLayout {
+            spacing: 24px;
+            KindleSettingRow {
+                horizontal-stretch: 1;
+                label: root.margin-label;
+                value: root.margin-choice;
+                options: root.margin-options;
+                selected(v) => { root.margin-selected(v); }
+            }
+            KindleSettingRow {
+                horizontal-stretch: 1;
+                label: root.line-spacing-label;
+                value: root.line-choice;
+                options: root.line-options;
+                selected(v) => { root.line-selected(v); }
+            }
+        }
+
+        if !KindleTheme.scribe: VerticalLayout {
+            spacing: 8px;
+            KindleSettingRow {
+                label: root.margin-label;
+                value: root.margin-choice;
+                options: root.margin-options;
+                selected(v) => { root.margin-selected(v); }
+            }
+            KindleSettingRow {
+                label: root.line-spacing-label;
+                value: root.line-choice;
+                options: root.line-options;
+                selected(v) => { root.line-selected(v); }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: KindleTheme.scribe ? 14px : 10px;
+            TextSubtoolLink {
+                horizontal-stretch: 1;
+                label: KindleTheme.scribe ? root.more-fonts-label : root.font-label-title;
+                value: root.font-label;
+                clicked => { root.subtool-changed("font"); }
+            }
+            TextSubtoolLink {
+                horizontal-stretch: 1;
+                label: root.indent-subtool-label;
+                value: root.indent-summary;
+                clicked => { root.subtool-changed("indent"); }
+            }
+            TextSubtoolLink {
+                horizontal-stretch: 1;
+                label: root.turn-subtool-label;
+                value: root.refresh-summary;
+                clicked => { root.subtool-changed("turn"); }
+            }
+        }
+    }
+
+    // Extra app-specific controls shown on the root typography view.
+    Rectangle {
+        visible: root.subtool == "";
+        height: root.subtool == "" ? extra-slot.preferred-height : 0px;
+        clip: true;
+        extra-slot := VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            @children
+        }
+    }
+
+    if root.subtool != "": VerticalLayout {
+        spacing: 14px;
+
+        KindleSubsheetHeader {
+            back-title: root.typography-label;
+            title: root.subtool == "font" ? root.font-label-title : root.subtool == "indent" ? root.indent-subtool-label : root.turn-subtool-label;
+            back => { root.subtool-changed(""); }
+        }
+
+        if root.subtool == "font": TextFontPicker {
+            fonts: root.fonts;
+            current: root.font-choice;
+            selected(id) => { root.font-selected(id); }
+        }
+
+        if root.subtool == "indent" && KindleTheme.scribe: HorizontalLayout {
+            spacing: 24px;
+            KindleSettingRow {
+                horizontal-stretch: 1;
+                label: root.indent-label;
+                value: root.indent-choice;
+                options: root.indent-options;
+                selected(v) => { root.indent-selected(v); }
+            }
+            KindleSettingRow {
+                horizontal-stretch: 1;
+                label: root.paragraph-gap-label;
+                value: root.gap-choice;
+                options: root.gap-options;
+                selected(v) => { root.gap-selected(v); }
+            }
+            VerticalLayout {
+                alignment: end;
+                KindleToggleRow {
+                    text: root.justify-label;
+                    checked: root.justify;
+                    toggled(next) => { root.justify-toggled(next); }
+                }
+            }
+        }
+
+        if root.subtool == "indent" && !KindleTheme.scribe: VerticalLayout {
+            spacing: 8px;
+            KindleSettingRow {
+                label: root.indent-label;
+                value: root.indent-choice;
+                options: root.indent-options;
+                selected(v) => { root.indent-selected(v); }
+            }
+            KindleSettingRow {
+                label: root.paragraph-gap-label;
+                value: root.gap-choice;
+                options: root.gap-options;
+                selected(v) => { root.gap-selected(v); }
+            }
+            KindleToggleRow {
+                text: root.justify-label;
+                checked: root.justify;
+                toggled(next) => { root.justify-toggled(next); }
+            }
+        }
+
+        if root.subtool == "turn": VerticalLayout {
+            spacing: 12px;
+            KindleSettingSectionLabel { text: root.tap-zones-label; }
+            TextTapZonePicker {
+                value: root.tap-mode;
+                options: root.tap-options;
+                selected(id) => { root.tap-mode-selected(id); }
+            }
+            KindleRefreshPolicyPanel {
+                interval-label: root.refresh-label;
+                refresh-now-label: root.refresh-now-label;
+                interval-options: root.refresh-options;
+                interval-value: root.refresh-choice;
+                show-display-mode: false;
+                interval-selected(v) => { root.refresh-selected(v); }
+                refresh-now => { root.refresh-now(); }
+            }
+        }
+    }
+}

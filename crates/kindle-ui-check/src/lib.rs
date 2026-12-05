@@ -1,4 +1,4 @@
-//! Compile-and-render smoke verification crate for `@kindle-ui` (T3-A).
+//! Compile-and-render smoke verification crate for `@kindle-ui` (T3-A + T3-B).
 //!
 //! Consuming applications do not depend on this crate; they point `slint-build`
 //! directly at `third_party/kindle-dev-kit/ui` via `with_library_paths`.
@@ -29,7 +29,7 @@ mod tests {
     }
 
     #[test]
-    fn all_t3a_scenes_render_on_ksc_and_kpw6_light_and_dark() {
+    fn all_four_ui_kit_layers_render_on_ksc_and_kpw6_light_and_dark() {
         let last_window: Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>> =
             Rc::new(RefCell::new(None));
         slint::platform::set_platform(Box::new(SmokePlatform {
@@ -53,14 +53,23 @@ mod tests {
             (false, false, 618u32, 824u32),  // KPW6 light
             (false, true, 618u32, 824u32),   // KPW6 software dark
         ];
-        let scenes = [
-            ("reader", "frontlight"),
-            ("reader", "progress"),
-            ("reader", "refresh"),
-            ("reader", "subsheet"),
-            ("catalog", "frontlight"),
-            ("overlay", "frontlight"),
-            ("sleep", "frontlight"),
+        // (scene, panel, text_subtool, comic_tab, text_tab)
+        let states = [
+            ("reader", "frontlight", "", "all", "toc"),
+            ("reader", "progress", "", "all", "toc"),
+            ("reader", "comic-reading", "", "all", "toc"),
+            ("reader", "comic-picture", "", "all", "toc"),
+            ("reader", "text-type", "", "all", "toc"),
+            ("reader", "text-type", "font", "all", "toc"),
+            ("reader", "text-type", "indent", "all", "toc"),
+            ("reader", "text-type", "turn", "all", "toc"),
+            ("comic-catalog", "frontlight", "", "all", "toc"),
+            ("comic-catalog", "frontlight", "", "thumbnails", "toc"),
+            ("text-catalog", "frontlight", "", "all", "toc"),
+            ("text-catalog", "frontlight", "", "all", "marks"),
+            ("text-catalog", "frontlight", "", "all", "notes"),
+            ("overlay", "frontlight", "", "all", "toc"),
+            ("sleep", "frontlight", "", "all", "toc"),
         ];
 
         for (scribe, dark, width, height) in profiles {
@@ -70,9 +79,12 @@ mod tests {
             adapter.set_size(PhysicalSize::new(width, height));
 
             let mut buffer = vec![Rgb565Pixel(0); (width * height) as usize];
-            for (scene, panel) in scenes {
+            for (scene, panel, subtool, comic_tab, text_tab) in states {
                 ui.set_active_scene(scene.into());
                 ui.set_active_panel(panel.into());
+                ui.set_text_subtool(subtool.into());
+                ui.set_comic_catalog_tab(comic_tab.into());
+                ui.set_text_catalog_tab(text_tab.into());
                 adapter.request_redraw();
                 slint::platform::update_timers_and_animations();
                 let drew = adapter.draw_if_needed(|renderer| {
@@ -80,13 +92,12 @@ mod tests {
                 });
                 assert!(
                     drew,
-                    "Expected draw for profile scribe={scribe} dark={dark} scene={scene}/{panel}"
+                    "Expected draw for scribe={scribe} dark={dark} state={scene}/{panel}/{subtool}/{comic_tab}/{text_tab}"
                 );
-                // Every scene draws both ink and paper pixels (never blank solid black/white).
                 let first = buffer[0];
                 assert!(
                     buffer.iter().any(|&px| px != first),
-                    "Expected visible contrast in scribe={scribe} dark={dark} scene={scene}/{panel}"
+                    "Expected visible contrast in scribe={scribe} dark={dark} state={scene}/{panel}/{subtool}/{comic_tab}/{text_tab}"
                 );
             }
         }

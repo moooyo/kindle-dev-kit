@@ -1,5 +1,6 @@
 // Compile-and-render smoke harness exercising every exported Layer 1
-// (@kindle-ui/base) and Layer 2 (@kindle-ui/reader/common) component.
+// (@kindle-ui/base), Layer 2 (@kindle-ui/reader/common), Layer 3a
+// (@kindle-ui/reader/comic), and Layer 3b (@kindle-ui/reader/text) component.
 
 import {
     KindleTheme,
@@ -44,11 +45,34 @@ import {
     KindleReaderDialogCard,
 } from "@kindle-ui/reader/common/index.slint";
 
+import {
+    ComicReadingPanel,
+    ComicPicturePanel,
+    ComicChapterItem,
+    ComicThumbnailItem,
+    ComicThumbnailGrid,
+    ComicChapterCatalog,
+} from "@kindle-ui/reader/comic/index.slint";
+
+import {
+    TextFontOption,
+    TextSubtoolLink,
+    TextFontPicker,
+    TextTapZonePicker,
+    TextTypographyPanel,
+    TextChapterItem,
+    TextNoteEntry,
+    TextContentsOverlay,
+} from "@kindle-ui/reader/text/index.slint";
+
 export { KindleTheme, KindleSleepModel }
 
 export component KindleUiSmokeWindow inherits Window {
     in-out property <string> active-scene: "reader";
     in-out property <string> active-panel: "frontlight";
+    in-out property <string> text-subtool: "";
+    in-out property <string> comic-catalog-tab: "all";
+    in-out property <string> text-catalog-tab: "toc";
     in-out property <int> brightness: 12;
     in-out property <int> warmth: 6;
     in-out property <int> page: 3;
@@ -56,7 +80,6 @@ export component KindleUiSmokeWindow inherits Window {
     in-out property <string> refresh-interval: "6";
     in-out property <string> display-mode: "normal";
     in-out property <bool> night-mode: false;
-    in-out property <string> active-catalog-tab: "toc";
     in-out property <string> last-action: "";
 
     width: KindleTheme.scribe ? 930px : 618px;
@@ -131,55 +154,80 @@ export component KindleUiSmokeWindow inherits Window {
             }
         }
 
-        if root.active-panel == "refresh": KindleReaderBottomSheet {
+        if root.active-panel == "comic-reading": KindleReaderBottomSheet {
             x: 0px;
             y: parent.height - KindleTheme.toolbar-height - self.height;
             width: parent.width;
 
-            KindleRefreshPolicyPanel {
-                interval-value: root.refresh-interval;
-                show-display-mode: true;
-                display-mode-value: root.display-mode;
-                interval-selected(v) => { root.refresh-interval = v; root.last-action = "interval:" + v; }
-                display-mode-selected(v) => { root.display-mode = v; root.last-action = "mode:" + v; }
-                refresh-now => { root.last-action = "refresh-now"; }
-
-                KindleSettingRow {
-                    label: "Direction";
-                    value: "rtl";
-                    options: [
-                        { id: "ltr", label: "LTR" },
-                        { id: "rtl", label: "RTL" },
-                    ];
-                    selected(v) => { root.last-action = "dir:" + v; }
-                }
+            ComicReadingPanel {
+                show-mode: true;
+                mode: "page";
+                direction: "rtl";
+                fit: "page";
+                show-crop-borders: true;
+                crop-borders: true;
+                show-spread: true;
+                spread: true;
+                show-cover-alone: true;
+                cover-alone: true;
+                direction-selected(v) => { root.last-action = "dir:" + v; }
+                mode-selected(v) => { root.last-action = "mode:" + v; }
+                fit-selected(v) => { root.last-action = "fit:" + v; }
+                crop-borders-toggled(v) => { root.last-action = v ? "crop:on" : "crop:off"; }
+                spread-toggled(v) => { root.last-action = v ? "spread:on" : "spread:off"; }
+                cover-alone-toggled(v) => { root.last-action = v ? "cover:on" : "cover:off"; }
             }
         }
 
-        if root.active-panel == "subsheet": KindleReaderBottomSheet {
+        if root.active-panel == "comic-picture": KindleReaderBottomSheet {
             x: 0px;
             y: parent.height - KindleTheme.toolbar-height - self.height;
             width: parent.width;
 
-            VerticalLayout {
-                spacing: 12px;
-                KindleSubsheetHeader {
-                    back-title: "Typography";
-                    title: "Indent";
-                    back => { root.active-panel = "frontlight"; }
-                }
-                KindleSettingSectionLabel { text: "Layout"; }
-                KindleSettingRow {
-                    label: "Indent";
-                    value: "2";
-                    paused: true;
-                    options: [
-                        { id: "0", label: "None" },
-                        { id: "2", label: "2 chars" },
-                    ];
-                    selected(v) => { root.last-action = "indent:" + v; }
-                }
-                KindleProgressTrack { value: 0.4; }
+            ComicPicturePanel {
+                interval-value: root.refresh-interval;
+                display-mode-value: root.display-mode;
+                show-dither: true;
+                dither-value: "bayer8";
+                show-contrast: true;
+                contrast: 1;
+                interval-selected(v) => { root.refresh-interval = v; root.last-action = "interval:" + v; }
+                display-mode-selected(v) => { root.display-mode = v; root.last-action = "mode:" + v; }
+                refresh-now => { root.last-action = "refresh-now"; }
+                dither-selected(v) => { root.last-action = "dither:" + v; }
+                contrast-committed(v) => { root.last-action = "contrast:" + v; }
+            }
+        }
+
+        if root.active-panel == "text-type": KindleReaderBottomSheet {
+            x: 0px;
+            y: parent.height - KindleTheme.toolbar-height - self.height;
+            width: parent.width;
+
+            TextTypographyPanel {
+                subtool: root.text-subtool;
+                font-size: 22;
+                book-only: true;
+                fonts: [
+                    { id: "song", label: "Noto Serif", short-label: "Serif", family: KindleTheme.serif-font, available: true },
+                    { id: "hei", label: "Noto Sans", short-label: "Sans", family: KindleTheme.sans-font, available: true },
+                    { id: "kai", label: "Kai", short-label: "Kai", family: KindleTheme.serif-font, available: false },
+                ];
+                font-choice: "song";
+                font-label: "Serif";
+                subtool-changed(next) => { root.text-subtool = next; }
+                font-size-committed(v) => { root.last-action = "font-size:" + v; }
+                book-only-toggled(v) => { root.last-action = v ? "book-only:on" : "book-only:off"; }
+                font-selected(v) => { root.last-action = "font:" + v; }
+                weight-selected(v) => { root.last-action = "weight:" + v; }
+                margin-selected(v) => { root.last-action = "margin:" + v; }
+                line-selected(v) => { root.last-action = "line:" + v; }
+                indent-selected(v) => { root.last-action = "indent:" + v; }
+                gap-selected(v) => { root.last-action = "gap:" + v; }
+                justify-toggled(v) => { root.last-action = v ? "justify:on" : "justify:off"; }
+                tap-mode-selected(v) => { root.last-action = "tap:" + v; }
+                refresh-selected(v) => { root.last-action = "refresh:" + v; }
+                refresh-now => { root.last-action = "refresh-now"; }
             }
         }
 
@@ -198,57 +246,78 @@ export component KindleUiSmokeWindow inherits Window {
             items: [
                 { id: "toc", label: "Contents", icon: "toc", checkable: false },
                 { id: "progress", label: "Progress", icon: "progress", checkable: true },
-                { id: "refresh", label: "Picture", icon: "picture", checkable: true },
+                { id: "comic-reading", label: "Reading", icon: "mode", checkable: true },
+                { id: "comic-picture", label: "Picture", icon: "picture", checkable: true },
                 { id: "frontlight", label: "Light", icon: "light", checkable: true },
             ];
             selected(id) => {
-                if id == "toc" { root.active-scene = "catalog"; }
+                if id == "toc" { root.active-scene = "comic-catalog"; }
                 else { root.active-panel = id; }
                 root.last-action = "tool:" + id;
             }
         }
     }
 
-    if root.active-scene == "catalog": KindleCatalogShell {
+    if root.active-scene == "comic-catalog": ComicChapterCatalog {
         width: parent.width;
         height: parent.height;
-        book-title: "Sample Book";
+        book-title: "Sample Manga";
         book-subtitle: "42 chapters";
         clock: "12:34";
         network: "Wi-Fi";
         battery: "88%";
         page: 1;
         total-pages: 3;
-        secondary-action-label: "Reverse";
-        tabs: [
-            { id: "toc", label: "Chapters" },
-            { id: "marks", label: "Bookmarks" },
-            { id: "notes", label: "Notes" },
+        show-thumbnails-tab: true;
+        active-tab: root.comic-catalog-tab;
+        chapters: [
+            { id: "1", order: "01", title: "Episode 1", meta: "24 pages", badge: "Downloaded", current: true, read: false, downloaded: true, locked: false, readable: true },
+            { id: "2", order: "02", title: "Episode 2", meta: "28 pages", badge: "Locked", current: false, read: false, downloaded: false, locked: true, readable: false },
         ];
-        active-tab: root.active-catalog-tab;
+        thumbnails: [
+            { page: 1, label: "1", cached: true, current: true },
+            { page: 2, label: "2", cached: true, current: false },
+            { page: 3, label: "3", cached: false, current: false },
+        ];
         close => { root.active-scene = "reader"; }
         locate-current => { root.last-action = "locate"; }
-        secondary-action => { root.last-action = "reverse"; }
+        toggle-sort => { root.last-action = "sort"; }
         page-step(d) => { root.last-action = "catalog-step:" + d; }
         page-jump => { root.last-action = "catalog-jump"; }
-        tab-selected(t) => { root.active-catalog-tab = t; }
+        tab-selected(t) => { root.comic-catalog-tab = t; }
+        chapter-selected(id) => { root.last-action = "open-comic-ch:" + id; }
+        thumbnail-selected(p) => { root.last-action = "open-thumb:" + p; }
+    }
 
-        VerticalLayout {
-            KindleCatalogRow {
-                title: "Chapter 1";
-                subtitle: "24 pages";
-                badge: "Downloaded";
-                current: true;
-                activated => { root.last-action = "open-ch-1"; }
-            }
-            KindleCatalogRow {
-                title: "Chapter 2";
-                badge: "Read";
-                read: true;
-                separator: false;
-                activated => { root.last-action = "open-ch-2"; }
-            }
-        }
+    if root.active-scene == "text-catalog": TextContentsOverlay {
+        width: parent.width;
+        height: parent.height;
+        book-title: "Sample Novel";
+        book-subtitle: "18 chapters";
+        clock: "12:34";
+        network: "Wi-Fi";
+        battery: "88%";
+        page: 1;
+        total-pages: 2;
+        active-tab: root.text-catalog-tab;
+        chapter-count: 18;
+        bookmark-count: 2;
+        note-count: 3;
+        chapters: [
+            { id: "c1", title: "Chapter 1: Departure", meta: "12%", badge: "Cached", current: true },
+            { id: "c2", title: "Chapter 2: Arrival", meta: "25%", badge: "", current: false },
+        ];
+        entries: [
+            { id: "e1", kind: "bookmark", title: "At the dawn of winter...", chapter: "Chapter 1", page-label: "p. 14", date: "12-06", body: "" },
+            { id: "e2", kind: "note", title: "A notable passage underlined by the reader.", chapter: "Chapter 2", page-label: "p. 28", date: "12-06", body: "Key theme recurring from chapter 1." },
+        ];
+        close => { root.active-scene = "reader"; }
+        locate-current => { root.last-action = "locate"; }
+        page-step(d) => { root.last-action = "text-step:" + d; }
+        page-jump => { root.last-action = "text-jump"; }
+        tab-selected(t) => { root.text-catalog-tab = t; }
+        chapter-selected(id) => { root.last-action = "open-text-ch:" + id; }
+        entry-selected(id) => { root.last-action = "open-entry:" + id; }
     }
 
     if root.active-scene == "overlay": Rectangle {
@@ -271,6 +340,7 @@ export component KindleUiSmokeWindow inherits Window {
             close => { root.active-scene = "reader"; }
             KindleText { text: "Dialog content"; }
             KindleInlineAction { text: "Secondary"; clicked => { root.last-action = "dialog-sec"; } }
+            KindleProgressTrack { value: 0.5; }
             KindleDashedOutline { height: 24px; }
         }
     }

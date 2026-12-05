@@ -45,9 +45,13 @@ kindle-dev-kit/ui/
       panels.slint                # FrontlightPanel (0..24 + night + @children slot), RefreshPolicyPanel
       overlays.slint              # ReaderToast, ReaderStateOverlay (loading/error), ReaderDialogCard
     comic/                        # Layer 3a (T3-B): Manga/comic-only settings & chapter/thumbnail catalog
-      ...
+      index.slint
+      reading-panel.slint         # ComicReadingPanel (direction/mode/fit/crop/spread/cover-alone) & ComicPicturePanel (refresh/dither/contrast)
+      catalog.slint               # ComicChapterCatalog (sort/filter/badges) & ComicThumbnailGrid
     text/                         # Layer 3b (T3-B): Plain-text typography & TOC/bookmarks/notes catalog
-      ...
+      index.slint
+      typography-panel.slint      # TextTypographyPanel (root + font/indent/turn subsheets), TextFontPicker, TextTapZonePicker
+      catalog.slint               # TextContentsOverlay (TOC / Bookmarks / My Notes 3-tab catalog)
 ```
 
 ### Layer 1: `@kindle-ui/base` (T3-A)
@@ -125,24 +129,30 @@ readers without coupling to either content canvas:
     and `KindleReaderDialogCard` (centered confirmation/choice card with
     `@children` body).
 
-### Layer 3a & 3b: Mode-Specific Reader Suites (T3-B, Planned)
+### Layer 3a & 3b: Mode-Specific Reader Suites (T3-B)
 
 - **`@kindle-ui/reader/comic`** (used by Aidoku and BiliComics):
-  - `ComicReadingPanel`: direction (LTR/RTL/vertical), fit mode
-    (original/screen/height/width), spread & cover-alone (with vertical-mode
-    `paused` mutex), capability-gated `show-crop-borders` and `show-dither`
-    controls, plus `@children` for app-specific switches (e.g., BiliComics strip
-    overlap).
-  - `ComicChapterCatalog`: built on `KindleCatalogShell`, adding sort direction
-    toggle, all/downloaded filter tabs, chapter storage/access badges, and an
-    optional thumbnail-grid mode.
+  - `ComicReadingPanel`: direction (LTR/RTL/vertical), optional reading mode
+    (page/panel/strip), fit mode (original/screen/height/width), spread &
+    cover-alone (automatically disabled in vertical/strip mode),
+    capability-gated `show-crop-borders`, plus `@children` for app-specific
+    switches (e.g., BiliComics strip overlap).
+  - `ComicPicturePanel`: composes `KindleRefreshPolicyPanel` with
+    capability-gated `show-dither` (automatically paused in fast mode) and
+    `show-contrast` (`-2..+2`).
+  - `ComicChapterCatalog` & `ComicThumbnailGrid`: built on `KindleCatalogShell`,
+    adding sort direction toggle, all/downloaded/pages tabs, chapter
+    order/storage/lock badges, and a responsive 4-col (KSC) / 3-col (KPW6)
+    thumbnail grid view.
 - **`@kindle-ui/reader/text`** (used by WeRead and future text readers):
-  - `TextTypographyPanel`: built on `KindleSettingRow`/`KindleScaleRow`/
-    `KindleSubsheetHeader` for font size scale, book-only toggle, font family
-    picker, font weight, margins, line spacing, indentation, paragraph gap, and
-    justification.
+  - `TextTypographyPanel`, `TextFontPicker`, `TextTapZonePicker`,
+    `TextSubtoolLink`: built on `KindleSettingRow` / `KindleScaleRow` /
+    `KindleSubsheetHeader` / `KindleRefreshPolicyPanel` for font size scale,
+    book-only toggle, paginated font family picker, font weight, margins, line
+    spacing, indentation, paragraph gap, justification, and tap-zone/refresh
+    subsheets.
   - `TextContentsOverlay`: built on `KindleCatalogShell` with TOC / Bookmarks /
-    My Notes tabs and note-entry rows.
+    My Notes tabs and bookmark/underlined-note rows.
 
 ### What Stays in Each App
 
@@ -184,13 +194,13 @@ import {
 
 ## Verification & Rollout Plan
 
-1. **T3-A (current)**: Land `docs/t3-ui-kit-spec.md`, `ui/base/`,
-   `ui/reader/common/`, and the `crates/kindle-ui-check` compile + software
-   render smoke test in `kindle-dev-kit` (`scripts/test-all.sh`).
-2. **T3-B**: Land `ui/reader/comic/` and `ui/reader/text/` with full KSC/KPW6
-   smoke coverage.
-3. **T3-C**: Adopt `@kindle-ui` in `aidokuForKindle`, capture fresh KSC and KPW6
-   UI/UX baselines under a new dated baseline directory, and verify zero startup
-   or page-turn regression on Kindle Scribe.
+1. **T3-A (done)**: `docs/t3-ui-kit-spec.md`, `ui/base/`, `ui/reader/common/`,
+   and `crates/kindle-ui-check` in `scripts/test-all.sh`.
+2. **T3-B (done)**: `ui/reader/comic/` and `ui/reader/text/` with full
+   KSC/KPW6 light/dark compile + software-render smoke coverage (60 profile ×
+   state combinations).
+3. **T3-C (next)**: Adopt `@kindle-ui` in `aidokuForKindle`, capture fresh KSC
+   and KPW6 UI/UX baselines under a new dated baseline directory, and verify
+   zero startup or page-turn regression on Kindle Scribe.
 4. **T3-D**: Adopt `@kindle-ui` in `weread` (`common` + `text`) and `bilicomics`
    (`common` + `comic`) after T2-D completion.
