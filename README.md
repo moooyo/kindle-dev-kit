@@ -30,6 +30,11 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   zero-evdev early exit), hardware Y4 / Bayer dithering, refresh queue, sleep
   presentation tokens, RTC suspend, and non-blocking wake pipe + `poll(0)`
   touch preemption guard.
+- `crates/slint-backend-kindle/` — Unified Slint 1.17.1 Kindle platform backend
+  built on `kindle-hw` (direct Gray8 reader frames, frame-first event-loop
+  scheduling, `poll(0)` touch preemption, optional `fontdb-stage` /
+  `startup-draw-diagnostics` / `static-default-font` / orientation features,
+  and `FrameObserver` trait).
 - `c/dbus_lipc/` — Static C11 direct Unix-socket D-Bus 1.0 client (`AUTH
   EXTERNAL`, pipelined `BEGIN + Hello`, out-of-order `reply_serial` batch LIPC
   queries, and `AddMatch` signal polling with interleaved-signal queueing).

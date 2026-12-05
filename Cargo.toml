@@ -3,4 +3,5 @@ resolver = "3"
 members = [
     "crates/kindle-hot-pages",
     "crates/kindle-hw",
+    "crates/slint-backend-kindle",
 ]

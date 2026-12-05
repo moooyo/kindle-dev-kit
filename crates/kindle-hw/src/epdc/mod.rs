@@ -238,6 +238,10 @@ impl UpdateMarkers {
         self.last_submitted.get()
     }
 
+    pub fn submit(&self, send: impl FnOnce(u32) -> io::Result<()>) -> io::Result<()> {
+        self.submit_checked(send).map(|_| ())
+    }
+
     pub fn submit_checked(
         &self,
         send: impl FnOnce(u32) -> io::Result<()>,

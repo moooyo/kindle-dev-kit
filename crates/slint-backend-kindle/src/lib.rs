@@ -1,0 +1,488 @@
+//! Slint platform backend for Kindles.
+//!
+//! # Usage
+//!
+//! ```ignore
+//! slint::include_modules!();
+//!
+//! static DEFAULT_FONT: &[u8] = include_bytes!("../ui/MyFont.ttf");
+//! static SERIF_FONT: &[u8] = include_bytes!("../ui/MySerif.ttf");
+//!
+//! fn main() {
+//!     let backend = slint_backend_kindle::install(DEFAULT_FONT)
+//!         .expect("failed to install Kindle backend");
+//!     let app = AppWindow::new().expect("failed to create window");
+//!     backend.register_font_from_memory(SERIF_FONT).expect("failed to register font");
+//!     app.run().expect("event loop error");
+//! }
+//! ```
+
+mod clipboard;
+mod dithering;
+#[cfg(feature = "startup-draw-diagnostics")]
+pub mod draw_diagnostics;
+mod frame_observer;
+mod framebuffer;
+mod gray_target;
+mod input_discovery;
+mod lifecycle;
+mod platform;
+mod portrait;
+mod portrait_events;
+mod portrait_pose;
+mod portrait_runtime;
+mod power;
+mod refresh;
+mod render_control;
+mod sleep_presentation;
+mod splash;
+mod touch;
+mod wakeup;
+
+pub use dithering::{DitheringHandle, RawImageRegion};
+pub use frame_observer::{
+    NativeCheckpointPhase, NativeFrameCheckpoint, NativeFrameObservation, NativeFramePhase,
+    NativeFrameUnavailable,
+};
+pub use framebuffer::{NativeFramebufferObservation, probe_native_framebuffer};
+pub use kindle_hw;
+pub use lifecycle::{LifecycleError, LifecycleHandle, LifecycleStatus};
+pub use portrait::NativePortraitOrientation;
+pub use portrait_pose::{
+    NativePortraitSensorHandle, NativePortraitSensorObservation, observe_native_portrait_sensor,
+    observe_native_portrait_sensor_retained, read_native_portrait_pose,
+};
+pub use refresh::{
+    PhysicalRect, RefreshArea, RefreshError, RefreshHandle, RefreshRequest, RefreshWaveform,
+    SwipeDirection,
+};
+pub use render_control::{DirectGrayFrame, RenderError, RenderHandle};
+pub use splash::{StartupImage, StartupImages, StartupSplash};
+
+/// Unified lightweight frame-lifecycle observer trait so individual Kindle
+/// applications can keep startup/reader trace sinks in their own crates.
+pub trait FrameObserver: Send {
+    fn on_frame_submitted(&mut self, _sequence: u64) {}
+    fn on_frame_completed(&mut self, _sequence: u64) {}
+}
+
+/// Fast sysfs-first check for whether a Kindle accelerometer is present without
+/// opening `/dev/input/event0..31` on devices without one (e.g. KPW6).
+pub fn native_accelerometer_available() -> std::io::Result<bool> {
+    if let Some(present) = kindle_hw::orientation::sysfs_accelerometer_present(31) {
+        return Ok(present);
+    }
+    Ok(observe_native_portrait_sensor()?.is_some())
+}
+
+use platform::KindlePlatform;
+use slint::platform::WindowAdapter;
+use slint::platform::software_renderer::MinimalSoftwareWindow;
+use std::cell::RefCell;
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub(crate) type OnWakeCallback = Rc<RefCell<Option<Box<dyn FnMut()>>>>;
+pub(crate) type InputObserver =
+    Rc<RefCell<Option<Box<dyn FnMut(&slint::platform::WindowEvent) -> bool>>>>;
+pub(crate) type ControlCallback = Rc<RefCell<Option<Box<dyn FnMut()>>>>;
+
+/// How often to wake from suspend-to-RAM and how long to stay awake afterwards.
+///
+/// Pass to [`KindleBackend::set_wake_schedule`] to opt in. Without it, the
+/// backend never suspends the SoC — the event loop just blocks in `poll(2)`,
+/// which is fine for plugged-in use but burns battery.
+///
+/// Touch activity during the awake window resets `stay_awake`, exactly like
+/// the device's normal idle timer.
+#[derive(Debug, Clone, Copy)]
+pub struct WakeSchedule {
+    /// Time between scheduled wakes from suspend.
+    pub wake_interval: Duration,
+    /// How long to stay awake after a wake or the last touch.
+    pub stay_awake: Duration,
+}
+
+/// Typestate markers
+pub struct NoSchedule;
+pub struct Scheduled;
+
+/// Returned by [`install`]. Use it to add more fonts and configure power.
+///
+/// A new backend is [`NoSchedule`]. Calling
+/// [`set_wake_schedule`](KindleBackend::set_wake_schedule) turns it into a
+/// [`Scheduled`] one, and only that form has
+/// [`on_wake`](KindleBackend::on_wake) — so you can't set a wake callback
+/// without first setting up a wake schedule.
+pub struct KindleBackend<State = NoSchedule> {
+    window: Rc<MinimalSoftwareWindow>,
+    wake_schedule: Arc<Mutex<Option<WakeSchedule>>>,
+    on_wake: OnWakeCallback,
+    input_observer: InputObserver,
+    control_callback: ControlCallback,
+    frame_observer: Rc<frame_observer::FrameObserverState>,
+    black_and_white: Arc<AtomicBool>,
+    rotation: Arc<AtomicU32>,
+    refresh_handle: RefreshHandle,
+    render_handle: RenderHandle,
+    dithering_handle: DitheringHandle,
+    lifecycle_handle: LifecycleHandle,
+    _state: PhantomData<State>,
+}
+
+impl<State> KindleBackend<State> {
+    /// Observe accepted startup output without altering completion or input gates.
+    /// The UI-thread callback must not change UI models or render recursively.
+    pub fn set_checkpoint_observer(
+        &self,
+        observer: impl Fn(NativeFrameCheckpoint) + 'static,
+        timing: bool,
+    ) {
+        self.frame_observer
+            .set_checkpoint_observer(observer, timing);
+    }
+
+    /// Observe one armed Reader output without changing rendering or refreshes.
+    /// The callback runs on the UI thread after a write or accepted SEND. It
+    /// must not mutate UI models or render recursively. No callback borrow or
+    /// mutex remains held during invocation; observation performs no file I/O.
+    pub fn set_frame_observer(&self, observer: impl Fn(NativeFrameObservation) + 'static) {
+        self.frame_observer.set_observer(observer);
+    }
+
+    /// Arm the next output for an accepted Reader image. Returns an unconsumed
+    /// replaced token. The application must cancel on navigation or overlays.
+    pub fn arm_reader_frame(&self, token: u64) -> Option<u64> {
+        self.frame_observer.arm(token)
+    }
+
+    /// Retire an unconsumed token and invalidate any active observation attempt.
+    pub fn cancel_reader_frame(&self) -> Option<u64> {
+        self.frame_observer.cancel()
+    }
+
+    /// Receive signal-pipe/control notifications even while the normal UI is parked.
+    pub fn set_control_callback(&self, callback: impl FnMut() + 'static) {
+        *self.control_callback.borrow_mut() = Some(Box::new(callback));
+    }
+
+    pub fn lifecycle_handle(&self) -> LifecycleHandle {
+        self.lifecycle_handle.clone()
+    }
+
+    /// Observe native logical pointer events before Slint dispatches to children.
+    /// Return true to consume an event. The callback runs on the UI thread;
+    /// direct Window::try_dispatch_event calls do not pass through this hook.
+    pub fn set_input_observer(
+        &self,
+        observer: impl FnMut(&slint::platform::WindowEvent) -> bool + 'static,
+    ) {
+        *self.input_observer.borrow_mut() = Some(Box::new(observer));
+    }
+
+    /// Queue display requests for execution after the current frame is drawn.
+    pub fn refresh_handle(&self) -> RefreshHandle {
+        self.refresh_handle.clone()
+    }
+
+    /// Control application rendering without changing system display preferences.
+    pub fn render_handle(&self) -> RenderHandle {
+        self.render_handle.clone()
+    }
+
+    /// Bind hardware processing to the Gray8 image already in the scene.
+    pub fn dithering_handle(&self) -> DitheringHandle {
+        self.dithering_handle.clone()
+    }
+
+    /// Add an extra font (TTF/OTF) from bytes.
+    ///
+    /// Call this **after** you've created your window (e.g. `AppWindow::new()`).
+    /// Fonts can't be added before then because Slint hasn't set up its font
+    /// system yet.
+    pub fn register_font_from_memory(
+        &self,
+        data: &'static [u8],
+    ) -> Result<(), slint::PlatformError> {
+        self.window
+            .renderer()
+            .register_font_from_memory(data)
+            .map_err(|e| slint::PlatformError::Other(format!("{e}")))
+    }
+
+    /// Non-blocking `poll(0)` check on the active touch evdev descriptor so
+    /// post-frame background maintenance and prefetch can yield immediately
+    /// when a rapid follow-up tap is already queued.
+    pub fn has_pending_touch_input(&self) -> bool {
+        let encoded = self
+            .lifecycle_handle
+            .state
+            .active_touch_fd_plus_one
+            .load(Ordering::Acquire);
+        if encoded <= 0 {
+            return false;
+        }
+        let mut pfd = libc::pollfd {
+            fd: encoded - 1,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one initialized `pollfd` with zero timeout.
+        unsafe { libc::poll(&mut pfd, 1, 0) > 0 && (pfd.revents & libc::POLLIN) != 0 }
+    }
+
+    /// Render in **pure black and white** (bilevel) mode: force every pixel to
+    /// pure black or white, with no grey levels at all. Useful on devices where
+    /// greyscale rendering causes a flicker through black to be displayed.
+    ///
+    /// Off by default. A change takes effect on the next render, so set it
+    /// before your first window draw, toggling it later only affects pixels
+    /// redrawn after that.
+    pub fn set_black_and_white(&self, enabled: bool) {
+        self.black_and_white.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Rotate the UI by 0, 90, 180 or 270 degrees relative to the starting orientation.
+    pub fn set_rotation(&self, degrees: u32) {
+        assert!(
+            degrees.is_multiple_of(90),
+            "rotation must be a multiple of 90 degrees, got {degrees}"
+        );
+        self.rotation.store(degrees % 360, Ordering::Relaxed);
+        crate::wakeup::poke(&self.lifecycle_handle.wake);
+    }
+
+    /// Render one off-screen baseline frame into the preallocated retained scene
+    /// buffer before entering the event loop (no `/dev/fb0` or EPDC writes).
+    /// Faults in Slint's software renderer and glyph shaping pipeline while
+    /// background preparation runs, and lets Frame #1 reuse unchanged static
+    /// chrome when physical geometry and scanout rotation match.
+    pub fn prewarm_startup_scene(
+        &self,
+        panel_width: u32,
+        panel_height: u32,
+        allow_gray8: bool,
+    ) -> bool {
+        let pixel_count = (panel_width as usize).saturating_mul(panel_height as usize);
+        if pixel_count == 0 || self.render_handle.quit.load(Ordering::SeqCst) {
+            return false;
+        }
+        let app_rotation = self.rotation.load(Ordering::Relaxed);
+        let portrait_offset = self
+            .lifecycle_handle
+            .state
+            .portrait_calibration
+            .lock()
+            .expect("portrait calibration poisoned")
+            .map_or(0, |binding| {
+                (binding.calibration.holding.offset() + 360 - binding.calibration.scanout.offset())
+                    % 360
+            });
+        let render_rotation = (app_rotation + portrait_offset) % 360;
+
+        let mut scene = self
+            .render_handle
+            .preallocated_scene
+            .lock()
+            .expect("preallocated scene lock poisoned")
+            .take()
+            .map(|entry| entry.scene)
+            .filter(|scene| scene.matches(pixel_count, allow_gray8))
+            .unwrap_or_else(|| gray_target::RetainedScene::new_prefaulted(pixel_count, allow_gray8));
+
+        let mut did_draw = false;
+        self.window.request_redraw();
+        self.window.draw_if_needed(|renderer| {
+            use slint::platform::software_renderer::{RenderingRotation, RepaintBufferType};
+            did_draw = true;
+            let previous = renderer.rendering_rotation();
+            renderer.set_rendering_rotation(match render_rotation {
+                90 => RenderingRotation::Rotate90,
+                180 => RenderingRotation::Rotate180,
+                270 => RenderingRotation::Rotate270,
+                _ => RenderingRotation::NoRotation,
+            });
+            renderer.set_repaint_buffer_type(RepaintBufferType::NewBuffer);
+            let _ = scene.render(renderer, panel_width as usize);
+            renderer.set_repaint_buffer_type(RepaintBufferType::ReusedBuffer);
+            renderer.set_rendering_rotation(previous);
+        });
+
+        *self
+            .render_handle
+            .preallocated_scene
+            .lock()
+            .expect("preallocated scene lock poisoned") = Some(render_control::PreallocatedScene {
+            scene,
+            prewarmed_render_rotation: did_draw.then_some((
+                panel_width,
+                panel_height,
+                render_rotation,
+            )),
+        });
+        did_draw
+    }
+
+    /// Switch state, keeping the same internals.
+    fn into_state<Next>(self) -> KindleBackend<Next> {
+        KindleBackend {
+            window: self.window,
+            wake_schedule: self.wake_schedule,
+            on_wake: self.on_wake,
+            input_observer: self.input_observer,
+            control_callback: self.control_callback,
+            frame_observer: self.frame_observer,
+            black_and_white: self.black_and_white,
+            rotation: self.rotation,
+            refresh_handle: self.refresh_handle,
+            render_handle: self.render_handle,
+            dithering_handle: self.dithering_handle,
+            lifecycle_handle: self.lifecycle_handle,
+            _state: PhantomData,
+        }
+    }
+}
+
+impl KindleBackend<NoSchedule> {
+    /// Turn on the wake-from-suspend cycle.
+    ///
+    /// The device sleeps once your app has been idle for `stay_awake`, then
+    /// wakes every `wake_interval` (or earlier, e.g. on a button press) so it
+    /// can refresh.
+    ///
+    /// Returns a [`Scheduled`] backend that lets you set
+    /// [`on_wake`](KindleBackend::on_wake).
+    pub fn set_wake_schedule(self, schedule: WakeSchedule) -> KindleBackend<Scheduled> {
+        *self.wake_schedule.lock().expect("wake schedule poisoned") = Some(schedule);
+        self.into_state()
+    }
+}
+
+impl KindleBackend<Scheduled> {
+    /// Change the wake schedule.
+    ///
+    /// The new schedule takes effect the next time the device is awake (it
+    /// can't be reached while asleep).
+    pub fn set_wake_schedule(&self, schedule: WakeSchedule) {
+        *self.wake_schedule.lock().expect("wake schedule poisoned") = Some(schedule);
+    }
+
+    /// Turn the wake cycle back off.
+    ///
+    /// Forgets the [`on_wake`](KindleBackend::on_wake) callback, since it can't
+    /// fire anymore. Takes effect the next time the device is awake.
+    pub fn clear_wake_schedule(self) -> KindleBackend<NoSchedule> {
+        *self.wake_schedule.lock().expect("wake schedule poisoned") = None;
+        *self.on_wake.borrow_mut() = None;
+        self.into_state()
+    }
+
+    /// Run `callback` once each time the device wakes from a scheduled suspend.
+    ///
+    /// Fires on the event-loop (UI) thread, after resume but before the next
+    /// render. The right place to refresh state that should be current when
+    /// the screen redraws after waking up, like polling an HTTP API, reading a sensor, etc.
+    /// Don't rely on a `slint::Timer` to align with `wake_interval`; Slint timers
+    /// run on their own schedule and may fire before or after the wake.
+    ///
+    /// Replaces any previously-set callback. Not invoked on the initial start of the app.
+    pub fn on_wake<F: FnMut() + 'static>(&self, callback: F) {
+        *self.on_wake.borrow_mut() = Some(Box::new(callback));
+    }
+}
+
+/// Set up the Kindle backend and use `font_data` as the default font.
+///
+/// You **must** pass a font. The Kindle doesn't ship any usable system fonts,
+/// so without one Slint will crash the first time it tries to draw text.
+/// We write the font to a temp file and point Slint at it through an
+/// environment variable so it gets used everywhere a font is needed.
+///
+/// Call this once at startup, before creating any windows. Use the returned
+/// [`KindleBackend`] to add more fonts later.
+///
+/// # Errors
+///
+/// Fails if the temp file can't be written, or if Slint already has a
+/// platform set up.
+/// Stage the fallback default font file and configure `SLINT_DEFAULT_FONT`
+/// while the process is still single-threaded. Call [`install_with_staged_font`]
+/// afterward once any background startup workers have been launched.
+pub fn stage_default_font(font_data: &[u8]) -> Result<(), slint::PlatformError> {
+    let path = std::env::temp_dir().join("slint-kindle-default.ttf");
+    let exe_modified = std::fs::metadata("/proc/self/exe")
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    let already_staged = std::fs::metadata(&path).ok().is_some_and(|meta| {
+        meta.is_file()
+            && meta.len() == font_data.len() as u64
+            && match (exe_modified, meta.modified().ok()) {
+                (Some(exe_t), Some(font_t)) => font_t >= exe_t,
+                _ => true,
+            }
+    });
+    if !already_staged {
+        std::fs::write(&path, font_data).map_err(|e| {
+            slint::PlatformError::Other(format!("failed to stage default font: {e}"))
+        })?;
+    }
+
+    // SAFETY: stage_default_font() runs once at startup while no other threads
+    // are alive, so nothing else can read this environment variable concurrently.
+    unsafe {
+        std::env::set_var("SLINT_DEFAULT_FONT", &path);
+    }
+    Ok(())
+}
+
+/// Install the Kindle Slint backend after [`stage_default_font`] has already
+/// configured `SLINT_DEFAULT_FONT`.
+pub fn install_with_staged_font() -> Result<KindleBackend, slint::PlatformError> {
+    let wake_schedule = Arc::new(Mutex::new(None));
+    let on_wake: OnWakeCallback = Rc::new(RefCell::new(None));
+    let input_observer: InputObserver = Rc::new(RefCell::new(None));
+    let control_callback: ControlCallback = Rc::new(RefCell::new(None));
+    let frame_observer = Rc::new(frame_observer::FrameObserverState::default());
+    let black_and_white = Arc::new(AtomicBool::new(false));
+    let rotation = Arc::new(AtomicU32::new(0));
+    let platform = KindlePlatform::new(
+        wake_schedule.clone(),
+        on_wake.clone(),
+        black_and_white.clone(),
+        rotation.clone(),
+        input_observer.clone(),
+        control_callback.clone(),
+        frame_observer.clone(),
+    )
+    .map_err(|e| slint::PlatformError::Other(format!("failed to init Kindle platform: {e}")))?;
+    let window = platform.window.clone();
+    let refresh_handle = platform.refresh_handle();
+    let render_handle = platform.render_handle();
+    let dithering_handle = platform.dithering_handle();
+    let lifecycle_handle = platform.lifecycle_handle();
+    slint::platform::set_platform(Box::new(platform))
+        .map_err(|e| slint::PlatformError::Other(format!("{e}")))?;
+    Ok(KindleBackend {
+        window,
+        wake_schedule,
+        on_wake,
+        input_observer,
+        control_callback,
+        frame_observer,
+        black_and_white,
+        rotation,
+        refresh_handle,
+        render_handle,
+        dithering_handle,
+        lifecycle_handle,
+        _state: PhantomData,
+    })
+}
+
+pub fn install(font_data: &[u8]) -> Result<KindleBackend, slint::PlatformError> {
+    stage_default_font(font_data)?;
+    install_with_staged_font()
+}
