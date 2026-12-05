@@ -8,7 +8,7 @@
 // - KindleTapZoneOverlay: dashed tap-zone guidance aligned with kindle-hw::gestures
 
 import { KindleTheme } from "../../base/theme.slint";
-import { KindleText, KindleCaption, KindleChevron, KindleIconButton, KindleDashedRule } from "../../base/widgets.slint";
+import { KindleText, KindleCaption, KindleChevron, KindleIconButton, KindleDashedRule, KindleStatusBar } from "../../base/widgets.slint";
 import { KindleSlider } from "../../base/slider.slint";
 
 export component KindleReaderHeader inherits Rectangle {
@@ -17,11 +17,16 @@ export component KindleReaderHeader inherits Rectangle {
     in property <string> back-label: "Back";
     in property <length> trailing-width: KindleTheme.touch;
     in property <bool> centered-title: false;
+    in property <bool> show-status-bar: false;
+    in property <string> clock: "--:--";
+    in property <string> network: "";
+    in property <string> battery: "";
     callback back();
 
     property <length> inset: KindleTheme.scribe ? 20px : 10px;
-    property <length> content-height: max(0px, self.height - KindleTheme.control-border);
-    height: KindleTheme.header-height;
+    property <length> status-offset: root.show-status-bar ? KindleTheme.status-height : 0px;
+    property <length> content-height: max(0px, self.height - root.status-offset - KindleTheme.control-border);
+    height: root.status-offset + KindleTheme.header-height;
     background: KindleTheme.paper;
 
     TouchArea {
@@ -31,9 +36,18 @@ export component KindleReaderHeader inherits Rectangle {
         height: parent.height;
     }
 
+    if root.show-status-bar: KindleStatusBar {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        clock: root.clock;
+        network: root.network;
+        battery: root.battery;
+    }
+
     KindleIconButton {
         x: root.inset;
-        y: (root.content-height - self.height) / 2;
+        y: root.status-offset + (root.content-height - self.height) / 2;
         width: KindleTheme.touch;
         icon: "back";
         label: root.back-label;
@@ -45,7 +59,7 @@ export component KindleReaderHeader inherits Rectangle {
         property <length> right-edge: root.inset + root.trailing-width + 8px;
         property <length> symmetric-edge: max(self.left-edge, self.right-edge);
         x: root.centered-title ? self.symmetric-edge : self.left-edge;
-        y: (root.content-height - self.height) / 2;
+        y: root.status-offset + (root.content-height - self.height) / 2;
         width: max(0px, parent.width - (root.centered-title ? self.symmetric-edge * 2 : self.left-edge + self.right-edge));
         height: book-title.height + (root.subtitle != "" ? 2px + chapter-title.height : 0px);
 
@@ -77,7 +91,7 @@ export component KindleReaderHeader inherits Rectangle {
 
     Rectangle {
         x: parent.width - root.inset - root.trailing-width;
-        y: (root.content-height - self.height) / 2;
+        y: root.status-offset + (root.content-height - self.height) / 2;
         width: root.trailing-width;
         height: KindleTheme.touch;
         @children

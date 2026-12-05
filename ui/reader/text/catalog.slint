@@ -10,6 +10,7 @@ export struct TextChapterItem {
     title: string,
     meta: string,
     badge: string,
+    cached: bool,
     current: bool,
 }
 
@@ -18,10 +19,13 @@ export struct TextNoteEntry {
     // "bookmark" or "note"
     kind: string,
     title: string,
+    // Optional underlined source passage excerpt (falls back to `title` when empty).
+    quote: string,
     chapter: string,
     page-label: string,
     date: string,
     body: string,
+    cached: bool,
 }
 
 component TextEntryRow inherits Rectangle {
@@ -31,6 +35,7 @@ component TextEntryRow inherits Rectangle {
 
     property <bool> openable: root.entry.id != "";
     property <bool> pressed: row-touch.pressed && root.openable;
+    property <string> excerpt: root.entry.quote != "" ? root.entry.quote : root.entry.title;
     property <string> location: root.entry.page-label != "" ? root.entry.page-label : root.entry.chapter;
     property <string> subtitle-line: root.location != "" && root.entry.date != "" ? root.location + " · " + root.entry.date : root.location != "" ? root.location : root.entry.date;
     height: root.entry.kind == "note" ? (KindleTheme.scribe ? 132px : 122px) : 80px;
@@ -107,7 +112,7 @@ component TextEntryRow inherits Rectangle {
                 y: 0px;
                 width: parent.width;
                 height: 26px;
-                text: root.entry.title;
+                text: root.excerpt;
                 font-family: KindleTheme.serif-font;
                 font-size: KindleTheme.scribe ? 19px : 17px;
                 color: root.pressed ? KindleTheme.paper : KindleTheme.ink;
@@ -171,6 +176,7 @@ export component TextContentsOverlay inherits Rectangle {
     in property <string> toc-tab-label: "Contents";
     in property <string> marks-tab-label: "Bookmarks";
     in property <string> notes-tab-label: "Notes";
+    in property <string> cached-badge-label: "Cached";
     in property <string> empty-marks-label: "No bookmarks yet";
     in property <string> empty-notes-label: "No notes yet";
 
@@ -231,7 +237,7 @@ export component TextContentsOverlay inherits Rectangle {
                     for chapter[index] in root.chapters: KindleCatalogRow {
                         title: chapter.title;
                         subtitle: chapter.meta;
-                        badge: chapter.badge;
+                        badge: chapter.badge != "" ? chapter.badge : (chapter.cached ? root.cached-badge-label : "");
                         current: chapter.current;
                         separator: index + 1 < root.chapters.length;
                         activated => { root.chapter-selected(chapter.id); }
