@@ -65,6 +65,8 @@ import {
     TextContentsOverlay,
 } from "@kindle-ui/reader/text/index.slint";
 
+import { KindleTouchKeyboard } from "@kindle-ui/keyboard/index.slint";
+
 export { KindleTheme, KindleSleepModel }
 
 export component KindleUiSmokeWindow inherits Window {
@@ -73,6 +75,7 @@ export component KindleUiSmokeWindow inherits Window {
     in-out property <string> text-subtool: "";
     in-out property <string> comic-catalog-tab: "all";
     in-out property <string> text-catalog-tab: "toc";
+    in-out property <string> keyboard-mode: "pinyin";
     in-out property <int> brightness: 12;
     in-out property <int> warmth: 6;
     in-out property <int> page: 3;
@@ -347,6 +350,32 @@ export component KindleUiSmokeWindow inherits Window {
             KindleInlineAction { text: "Secondary"; clicked => { root.last-action = "dialog-sec"; } }
             KindleProgressTrack { value: 0.5; }
             KindleDashedOutline { height: 24px; }
+        }
+    }
+
+    if root.active-scene == "keyboard": Rectangle {
+        width: parent.width;
+        height: parent.height;
+        KindleTouchKeyboard {
+            x: 0px;
+            y: parent.height - self.height;
+            width: parent.width;
+            mode: root.keyboard-mode;
+            show-input: true;
+            input-title: "Search";
+            text: "Kindle ";
+            composition: root.keyboard-mode == "pinyin" ? "zhongguo" : "";
+            candidates: root.keyboard-mode == "pinyin" ? ["中国", "中", "众"] : [];
+            candidate-page: 1;
+            candidate-page-count: root.keyboard-mode == "pinyin" ? 2 : 1;
+            key-pressed(k) => { root.last-action = "key:" + k; }
+            backspace => { root.last-action = "backspace"; }
+            space => { root.last-action = "space"; }
+            submit => { root.last-action = "submit"; }
+            cancelled => { root.active-scene = "reader"; }
+            candidate-picked(c) => { root.last-action = "cand:" + c; }
+            candidate-page-step(d) => { root.last-action = "cand-page:" + d; }
+            mode-switched(m) => { root.keyboard-mode = m; }
         }
     }
 

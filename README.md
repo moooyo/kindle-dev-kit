@@ -37,6 +37,10 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   (`gestures`), sysfs-first `evdev` discovery (KPW6 zero-evdev early exit),
   hardware Y4 / Bayer dithering, sleep presentation tokens, RTC suspend, and
   non-blocking wake pipe + `poll(0)` touch preemption guard.
+- `crates/kindle-ime/` — Zero-dependency offline Pinyin IME and soft-keyboard
+  state machine (`Dictionary::from_tsv`, 12-wide beam search, prefix
+  completion, partial-prefix commit, configurable page size, optional atomic
+  Unicode scalar limits; see `docs/t4-roadmap.md`).
 - `crates/slint-backend-kindle/` — Unified Slint 1.17.1 Kindle platform backend
   built on `kindle-hw` (direct Gray8 reader frames, frame-first event-loop
   scheduling, `poll(0)` touch preemption, optional `fontdb-stage` /
@@ -49,8 +53,9 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   primitives, `KindleFrontlightPanel`, `KindleRefreshPolicyPanel`,
   `KindleCatalogShell`, overlays), Layer 3a `ui/reader/comic/`
   (`ComicReadingPanel`, `ComicPicturePanel`, `ComicChapterCatalog`,
-  `ComicThumbnailGrid`), and Layer 3b `ui/reader/text/` (`TextTypographyPanel`,
-  `TextFontPicker`, `TextTapZonePicker`, `TextContentsOverlay`), all compile-
+  `ComicThumbnailGrid`), Layer 3b `ui/reader/text/` (`TextTypographyPanel`,
+  `TextFontPicker`, `TextTapZonePicker`, `TextContentsOverlay`), and
+  `ui/keyboard/` (`KindleTouchKeyboard` paired with `kindle-ime`), all compile-
   and software-render verified across KSC/KPW6 light/dark profiles by
   `crates/kindle-ui-check`.
 - `c/dbus_lipc/` — Static C11 direct Unix-socket D-Bus 1.0 client (`AUTH

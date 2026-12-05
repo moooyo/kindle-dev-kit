@@ -1,0 +1,905 @@
+//! Zero-dependency offline Pinyin IME and soft-keyboard input state machine
+//! shared across `aidokuForKindle`, `weread`, and `bilicomics`.
+//!
+//! Callers supply their own dictionary TSV bytes (for example embedded in
+//! `.rodata.cold_deferred` via `kindle_fonts::cold_deferred_bytes!` or lazily
+//! decompressed from `.tsv.gz`) so startup page faults stay zero until the user
+//! actually types ASCII Pinyin letters.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+
+pub const DEFAULT_PAGE_SIZE: usize = 8;
+pub const MAX_COMPOSITION: usize = 64;
+pub const MAX_CANDIDATES: usize = 128;
+const BEAM_WIDTH: usize = 12;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputLanguage {
+    #[default]
+    Chinese,
+    English,
+    Numeric,
+}
+
+impl InputLanguage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chinese => "zh",
+            Self::English => "en",
+            Self::Numeric => "numeric",
+        }
+    }
+
+    pub fn from_mode(mode: &str) -> Self {
+        match mode {
+            "english" | "en" => Self::English,
+            "numbers" | "numeric" => Self::Numeric,
+            _ => Self::Chinese,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputIntent {
+    None,
+    Changed,
+    Submit,
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputLimitError {
+    pub maximum_scalars: usize,
+}
+
+impl fmt::Display for InputLimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "the input exceeds its allowance of {} Unicode scalars",
+            self.maximum_scalars
+        )
+    }
+}
+
+impl std::error::Error for InputLimitError {}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    pub text: String,
+    /// Number of original ASCII composition characters consumed by this choice.
+    pub consumed: usize,
+    pub spelling: String,
+}
+
+#[derive(Clone, Copy)]
+struct Entry {
+    text: &'static str,
+    rank: u32,
+}
+
+/// Offline TSV Pinyin dictionary (`pinyin\ttext\trank` per line).
+pub struct Dictionary {
+    exact: HashMap<&'static str, Vec<Entry>>,
+    keys: Vec<&'static str>,
+    max_key_length: usize,
+}
+
+impl Dictionary {
+    /// Parse a static UTF-8 TSV dictionary (`key\ttext\trank`).
+    /// Invalid or non-ASCII-lowercase lines are skipped safely.
+    pub fn from_tsv(tsv: &'static str) -> Self {
+        let mut exact: HashMap<&'static str, Vec<Entry>> = HashMap::new();
+        let mut max_key_length = 1;
+        for line in tsv.lines() {
+            let mut fields = line.split('\t');
+            let (Some(key), Some(text), Some(rank)) = (fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            if key.is_empty() || text.is_empty() || !key.bytes().all(|c| c.is_ascii_lowercase()) {
+                continue;
+            }
+            let Ok(rank) = rank.parse::<u32>() else {
+                continue;
+            };
+            max_key_length = max_key_length.max(key.len());
+            exact.entry(key).or_default().push(Entry { text, rank });
+        }
+        for entries in exact.values_mut() {
+            entries.sort_by_key(|entry| entry.rank);
+            entries.dedup_by_key(|entry| entry.text);
+        }
+        let mut keys: Vec<_> = exact.keys().copied().collect();
+        keys.sort_unstable();
+        Self {
+            exact,
+            keys,
+            max_key_length,
+        }
+    }
+
+    /// Number of distinct Pinyin keys loaded in this dictionary.
+    pub fn key_count(&self) -> usize {
+        self.exact.len()
+    }
+
+    /// Compute ranked offline candidates using exact lookup, 12-wide beam-search
+    /// multi-word segmentation, prefix completion, leading partial-prefix
+    /// commits, and raw ASCII fallback.
+    pub fn suggestions(&self, composition: &str) -> Vec<Candidate> {
+        let normalized: String = composition
+            .chars()
+            .filter(char::is_ascii_alphabetic)
+            .map(|character| character.to_ascii_lowercase())
+            .collect();
+        if normalized.is_empty() {
+            return Vec::new();
+        }
+        let mut results: Vec<RankedCandidate> = Vec::new();
+        if let Some(entries) = self.exact.get(normalized.as_str()) {
+            for entry in entries.iter().take(MAX_CANDIDATES) {
+                results.push(RankedCandidate::new(
+                    entry.text.to_owned(),
+                    normalized.len(),
+                    0,
+                    u64::from(entry.rank),
+                ));
+            }
+        }
+
+        // Beam search composes multi-syllable phrases from dictionary words.
+        let mut beams: Vec<Vec<Segment>> = vec![Vec::new(); normalized.len() + 1];
+        beams[0].push(Segment {
+            text: String::new(),
+            score: 0,
+            words: 0,
+        });
+        for start in 0..normalized.len() {
+            if beams[start].is_empty() {
+                continue;
+            }
+            let previous = beams[start].clone();
+            for end in start + 1..=(start + self.max_key_length).min(normalized.len()) {
+                let Some(entries) = self.exact.get(&normalized[start..end]) else {
+                    continue;
+                };
+                for prefix in &previous {
+                    for entry in entries.iter().take(4) {
+                        if prefix.words == 0 && end == normalized.len() {
+                            continue;
+                        }
+                        let score =
+                            prefix.score + ((entry.rank as f64 + 1.0).log2() * 100.0) as u64 + 800;
+                        let mut text = prefix.text.clone();
+                        text.push_str(entry.text);
+                        beams[end].push(Segment {
+                            text,
+                            score,
+                            words: prefix.words + 1,
+                        });
+                    }
+                }
+                retain_best(&mut beams[end]);
+            }
+        }
+        for segment in &beams[normalized.len()] {
+            results.push(RankedCandidate::new(
+                segment.text.clone(),
+                normalized.len(),
+                1,
+                segment.score,
+            ));
+        }
+
+        // Prefix completion handles an unfinished final syllable offline.
+        let first = self.keys.partition_point(|key| *key < normalized.as_str());
+        let mut completions: Vec<(&str, Entry)> = self
+            .keys
+            .iter()
+            .skip(first)
+            .take_while(|key| key.starts_with(&normalized))
+            .flat_map(|key| {
+                self.exact[*key]
+                    .iter()
+                    .take(3)
+                    .map(move |entry| (*key, *entry))
+            })
+            .collect();
+        completions.sort_by_key(|(_, entry)| entry.rank);
+        for (key, entry) in completions.into_iter().take(24) {
+            if key != normalized {
+                results.push(RankedCandidate::new(
+                    entry.text.to_owned(),
+                    normalized.len(),
+                    1,
+                    u64::from(entry.rank) + 10_000,
+                ));
+            }
+        }
+
+        // Leading words can be committed while the unconverted suffix stays editable.
+        for end in (1..normalized.len()).rev() {
+            if let Some(entries) = self.exact.get(&normalized[..end]) {
+                for entry in entries.iter().take(8) {
+                    results.push(RankedCandidate::new(
+                        entry.text.to_owned(),
+                        end,
+                        2,
+                        ((normalized.len() - end) as u64) * 100_000 + u64::from(entry.rank),
+                    ));
+                }
+            }
+        }
+        results.push(RankedCandidate::new(
+            normalized.clone(),
+            normalized.len(),
+            3,
+            0,
+        ));
+        results.sort_by(|left, right| {
+            (left.priority, left.score, &left.text).cmp(&(right.priority, right.score, &right.text))
+        });
+        let mut seen = HashSet::new();
+        results
+            .into_iter()
+            .filter(|candidate| seen.insert(candidate.text.clone()))
+            .take(MAX_CANDIDATES)
+            .map(|candidate| Candidate {
+                text: candidate.text,
+                consumed: original_consumed(composition, candidate.consumed),
+                spelling: normalized.chars().take(candidate.consumed).collect(),
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+struct Segment {
+    text: String,
+    score: u64,
+    words: usize,
+}
+
+fn retain_best(segments: &mut Vec<Segment>) {
+    if segments.len() <= BEAM_WIDTH {
+        return;
+    }
+    segments.sort_by(|left, right| (left.score, &left.text).cmp(&(right.score, &right.text)));
+    segments.dedup_by(|left, right| left.text == right.text);
+    segments.truncate(BEAM_WIDTH);
+}
+
+struct RankedCandidate {
+    text: String,
+    consumed: usize,
+    priority: u8,
+    score: u64,
+}
+
+impl RankedCandidate {
+    fn new(text: String, consumed: usize, priority: u8, score: u64) -> Self {
+        Self {
+            text,
+            consumed,
+            priority,
+            score,
+        }
+    }
+}
+
+fn original_consumed(composition: &str, normalized_count: usize) -> usize {
+    let mut letters = 0;
+    for (index, character) in composition.chars().enumerate() {
+        if character.is_ascii_alphabetic() {
+            letters += 1;
+        }
+        if letters == normalized_count {
+            return index + 1;
+        }
+    }
+    composition.chars().count()
+}
+
+fn checked_scalar_count(text: &str, maximum: usize) -> Option<usize> {
+    let mut count = 0usize;
+    for _ in text.chars() {
+        count += 1;
+        if count > maximum {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+struct CompositionCommit {
+    first: Option<Candidate>,
+    suffix_start: usize,
+    scalars: usize,
+}
+
+/// Core offline Pinyin input state machine supporting configurable candidate
+/// page sizes and optional atomic Unicode scalar limits.
+#[derive(Clone, Debug)]
+pub struct PinyinInput {
+    pub query: String,
+    pub composition: String,
+    pub language: InputLanguage,
+    pub caps: bool,
+    pub candidate_page: usize,
+    previous_language: InputLanguage,
+    page_size: usize,
+    scalar_limit: Option<usize>,
+    query_revision: u64,
+    initialization_rejected: bool,
+}
+
+impl Default for PinyinInput {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            composition: String::new(),
+            language: InputLanguage::default(),
+            caps: false,
+            candidate_page: 0,
+            previous_language: InputLanguage::default(),
+            page_size: DEFAULT_PAGE_SIZE,
+            scalar_limit: None,
+            query_revision: 0,
+            initialization_rejected: false,
+        }
+    }
+}
+
+impl PinyinInput {
+    pub fn new(query: impl Into<String>) -> Self {
+        Self {
+            query: query.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn with_page_size(mut self, page_size: usize) -> Self {
+        self.page_size = page_size.max(1);
+        self
+    }
+
+    pub fn with_scalar_limit(mut self, limit: Option<usize>) -> Result<Self, InputLimitError> {
+        if let Some(max) = limit
+            && checked_scalar_count(&self.query, max).is_none()
+        {
+            return Err(InputLimitError {
+                maximum_scalars: max,
+            });
+        }
+        self.scalar_limit = limit;
+        self.initialization_rejected = false;
+        Ok(self)
+    }
+
+    pub fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    pub fn set_page_size(&mut self, page_size: usize) {
+        self.page_size = page_size.max(1);
+        self.candidate_page = 0;
+    }
+
+    pub fn scalar_limit(&self) -> Option<usize> {
+        self.scalar_limit
+    }
+
+    pub fn set_scalar_limit(&mut self, limit: Option<usize>) -> bool {
+        if self.initialization_rejected {
+            return false;
+        }
+        if let Some(max) = limit
+            && checked_scalar_count(&self.query, max).is_none()
+        {
+            return false;
+        }
+        self.scalar_limit = limit;
+        true
+    }
+
+    pub fn is_admitted(&self) -> bool {
+        if self.initialization_rejected {
+            return false;
+        }
+        self.scalar_limit
+            .is_none_or(|max| checked_scalar_count(&self.query, max).is_some())
+    }
+
+    pub fn query_revision(&self) -> u64 {
+        self.query_revision
+    }
+
+    /// Replace committed text, clearing any pending composition and page index.
+    /// Returns `false` without mutating state if `value` exceeds `scalar_limit`.
+    pub fn set_query(&mut self, value: impl AsRef<str>) -> bool {
+        let value = value.as_ref();
+        if let Some(max) = self.scalar_limit
+            && checked_scalar_count(value, max).is_none()
+        {
+            return false;
+        }
+        if self.query != value {
+            self.query = value.to_owned();
+            self.query_revision = self.query_revision.wrapping_add(1);
+        }
+        self.composition.clear();
+        self.candidate_page = 0;
+        self.initialization_rejected = false;
+        true
+    }
+
+    pub fn clear(&mut self) {
+        if !self.query.is_empty() {
+            self.query_revision = self.query_revision.wrapping_add(1);
+        }
+        self.query.clear();
+        self.composition.clear();
+        self.candidate_page = 0;
+        self.initialization_rejected = false;
+    }
+
+    /// Lookup candidates through a caller-provided lookup function.
+    /// Empty, overlong, or punctuation-only compositions return empty without
+    /// ever invoking `lookup` (preventing dictionary initialization on cold boot).
+    pub fn lookup_candidates(
+        &self,
+        lookup: impl FnOnce(&str) -> Vec<Candidate>,
+    ) -> Vec<Candidate> {
+        if self.composition.is_empty()
+            || self.composition.len() > MAX_COMPOSITION
+            || !self
+                .composition
+                .bytes()
+                .any(|byte| byte.is_ascii_alphabetic())
+        {
+            return Vec::new();
+        }
+        lookup(&self.composition)
+    }
+
+    pub fn all_candidates(&self, dictionary: &Dictionary) -> Vec<Candidate> {
+        self.lookup_candidates(|comp| dictionary.suggestions(comp))
+    }
+
+    pub fn candidates_with(&self, lookup: impl FnOnce(&str) -> Vec<Candidate>) -> Vec<String> {
+        self.lookup_candidates(lookup)
+            .into_iter()
+            .skip(self.candidate_page * self.page_size)
+            .take(self.page_size)
+            .map(|candidate| candidate.text)
+            .collect()
+    }
+
+    pub fn candidates(&self, dictionary: &Dictionary) -> Vec<String> {
+        self.candidates_with(|comp| dictionary.suggestions(comp))
+    }
+
+    pub fn candidate_page_count_with(&self, lookup: impl FnOnce(&str) -> Vec<Candidate>) -> usize {
+        self.lookup_candidates(lookup)
+            .len()
+            .div_ceil(self.page_size)
+            .max(1)
+    }
+
+    pub fn candidate_page_count(&self, dictionary: &Dictionary) -> usize {
+        self.candidate_page_count_with(|comp| dictionary.suggestions(comp))
+    }
+
+    /// Returns a 1-based `(current_page, total_pages)` pair.
+    pub fn candidate_pagination(&self, dictionary: &Dictionary) -> (usize, usize) {
+        let count = self.candidate_page_count(dictionary);
+        (self.candidate_page.min(count - 1) + 1, count)
+    }
+
+    /// Step candidate pagination by a signed delta, clamped to `[0, last]`.
+    pub fn step_candidate_page(&mut self, delta: i32, dictionary: &Dictionary) {
+        let last = self.candidate_page_count(dictionary).saturating_sub(1);
+        self.candidate_page = self
+            .candidate_page
+            .saturating_add_signed(delta as isize)
+            .min(last);
+    }
+
+    pub fn choose(&mut self, text: &str, dictionary: &Dictionary) -> bool {
+        self.choose_with(text, |comp| dictionary.suggestions(comp))
+    }
+
+    pub fn choose_with(
+        &mut self,
+        text: &str,
+        lookup: impl FnOnce(&str) -> Vec<Candidate>,
+    ) -> bool {
+        let Some(candidate) = self
+            .lookup_candidates(lookup)
+            .into_iter()
+            .find(|candidate| candidate.text == text)
+        else {
+            return false;
+        };
+        if !self.can_append(candidate.text.chars().count()) {
+            return false;
+        }
+        self.query.push_str(&candidate.text);
+        self.query_revision = self.query_revision.wrapping_add(1);
+        self.composition = self.composition.chars().skip(candidate.consumed).collect();
+        while self.composition.starts_with('\'') {
+            self.composition.remove(0);
+        }
+        self.candidate_page = 0;
+        true
+    }
+
+    pub fn commit_first(&mut self, dictionary: &Dictionary) -> bool {
+        self.commit_with_character(None, false, |comp| dictionary.suggestions(comp))
+    }
+
+    pub fn set_mode(&mut self, mode: &str, dictionary: &Dictionary) -> bool {
+        let language = InputLanguage::from_mode(mode);
+        if self.language == language {
+            return true;
+        }
+        if !self.commit_first(dictionary) {
+            return false;
+        }
+        self.language = language;
+        self.caps = false;
+        true
+    }
+
+    pub fn press(&mut self, key: &str, dictionary: &Dictionary) -> InputIntent {
+        self.press_with(key, |comp| dictionary.suggestions(comp))
+    }
+
+    pub fn press_with(
+        &mut self,
+        key: &str,
+        lookup: impl FnOnce(&str) -> Vec<Candidate>,
+    ) -> InputIntent {
+        match key {
+            "backspace" | "delete" => {
+                if !self.composition.is_empty() {
+                    self.composition.pop();
+                } else if self.query.pop().is_some() {
+                    self.query_revision = self.query_revision.wrapping_add(1);
+                }
+                self.candidate_page = 0;
+            }
+            "shift" => {
+                self.caps = !self.caps;
+            }
+            "language" => {
+                if !self.commit_with_character(None, false, lookup) {
+                    return InputIntent::Rejected;
+                }
+                self.language = if self.language == InputLanguage::English {
+                    InputLanguage::Chinese
+                } else {
+                    InputLanguage::English
+                };
+                self.caps = false;
+            }
+            "numeric" | "numbers" => {
+                if !self.commit_with_character(None, false, lookup) {
+                    return InputIntent::Rejected;
+                }
+                if self.language == InputLanguage::Numeric {
+                    self.language = self.previous_language;
+                } else {
+                    self.previous_language = self.language;
+                    self.language = InputLanguage::Numeric;
+                }
+                self.caps = false;
+            }
+            "space" | " " => {
+                if self.composition.is_empty() {
+                    if !self.can_append(1) {
+                        return InputIntent::Rejected;
+                    }
+                    self.query.push(' ');
+                    self.query_revision = self.query_revision.wrapping_add(1);
+                } else {
+                    let candidates = self.lookup_candidates(lookup);
+                    if let Some(first) = candidates
+                        .into_iter()
+                        .skip(self.candidate_page * self.page_size)
+                        .next()
+                    {
+                        if !self.can_append(first.text.chars().count()) {
+                            return InputIntent::Rejected;
+                        }
+                        self.query.push_str(&first.text);
+                        self.query_revision = self.query_revision.wrapping_add(1);
+                        self.composition = self.composition.chars().skip(first.consumed).collect();
+                        while self.composition.starts_with('\'') {
+                            self.composition.remove(0);
+                        }
+                        self.candidate_page = 0;
+                    }
+                }
+            }
+            "period" => {
+                let ch = if self.language == InputLanguage::Chinese {
+                    '\u{3002}'
+                } else {
+                    '.'
+                };
+                if !self.commit_with_character(Some(ch), false, lookup) {
+                    return InputIntent::Rejected;
+                }
+            }
+            "submit" | "enter" | "search" | "done" => {
+                if !self.commit_with_character(None, false, lookup) {
+                    return InputIntent::Rejected;
+                }
+                return InputIntent::Submit;
+            }
+            "candidate-next" | "next_candidates" => {
+                if self.candidate_page + 1 < self.candidate_page_count_with(lookup) {
+                    self.candidate_page += 1;
+                }
+            }
+            "candidate-prev" | "previous_candidates" => {
+                self.candidate_page = self.candidate_page.saturating_sub(1);
+            }
+            "clear" => self.clear(),
+            _ => {
+                let mut characters = key.chars();
+                let Some(character) = characters.next() else {
+                    return InputIntent::None;
+                };
+                if characters.next().is_some() {
+                    return InputIntent::None;
+                }
+                if self.language == InputLanguage::Chinese
+                    && !self.caps
+                    && (character.is_ascii_alphabetic()
+                        || character == '\''
+                        || character == '\u{00fc}')
+                {
+                    if self.composition.len() < MAX_COMPOSITION {
+                        self.composition.push(if character == '\u{00fc}' {
+                            'v'
+                        } else {
+                            character.to_ascii_lowercase()
+                        });
+                    }
+                } else if !self.commit_with_character(Some(character), self.caps, lookup) {
+                    return InputIntent::Rejected;
+                }
+                self.candidate_page = 0;
+            }
+        }
+        InputIntent::Changed
+    }
+
+    fn can_append(&self, scalars: usize) -> bool {
+        if self.initialization_rejected {
+            return false;
+        }
+        let Some(max) = self.scalar_limit else {
+            return true;
+        };
+        checked_scalar_count(&self.query, max)
+            .and_then(|current| current.checked_add(scalars))
+            .is_some_and(|total| total <= max)
+    }
+
+    fn composition_commit(
+        &self,
+        lookup: impl FnOnce(&str) -> Vec<Candidate>,
+    ) -> Option<CompositionCommit> {
+        if self.composition.len() > MAX_COMPOSITION {
+            return None;
+        }
+        if self.composition.is_empty() {
+            return Some(CompositionCommit {
+                first: None,
+                suffix_start: 0,
+                scalars: 0,
+            });
+        }
+        let first = self.lookup_candidates(lookup).into_iter().next();
+        let consumed = first.as_ref().map_or(0, |first| first.consumed);
+        let suffix_start = self
+            .composition
+            .char_indices()
+            .nth(consumed)
+            .map_or(self.composition.len(), |(byte, _)| byte);
+        let scalars = first
+            .as_ref()
+            .map_or(0, |first| first.text.chars().count())
+            .checked_add(self.composition[suffix_start..].chars().count())?;
+        Some(CompositionCommit {
+            first,
+            suffix_start,
+            scalars,
+        })
+    }
+
+    /// Atomically price pending composition + unconverted suffix + optional
+    /// trailing character before mutating `query` or `composition`.
+    fn commit_with_character(
+        &mut self,
+        character: Option<char>,
+        uppercase: bool,
+        lookup: impl FnOnce(&str) -> Vec<Candidate>,
+    ) -> bool {
+        let Some(commit) = self.composition_commit(lookup) else {
+            return false;
+        };
+        let added = character.map_or(0, |ch| {
+            if uppercase {
+                ch.to_uppercase().count()
+            } else {
+                1
+            }
+        });
+        let Some(scalars) = commit.scalars.checked_add(added) else {
+            return false;
+        };
+        if !self.can_append(scalars) {
+            return false;
+        }
+        let mut mutated = false;
+        if let Some(first) = commit.first {
+            self.query.push_str(&first.text);
+            mutated = true;
+        }
+        if commit.suffix_start < self.composition.len() {
+            self.query.push_str(&self.composition[commit.suffix_start..]);
+            mutated = true;
+        }
+        if !self.composition.is_empty() {
+            self.composition.clear();
+            self.candidate_page = 0;
+        }
+        if let Some(ch) = character {
+            if uppercase {
+                self.query.extend(ch.to_uppercase());
+            } else {
+                self.query.push(ch);
+            }
+            mutated = true;
+        }
+        if mutated {
+            self.query_revision = self.query_revision.wrapping_add(1);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_TSV: &str = "\
+ni\t你\t1
+ni\t泥\t20
+hao\t好\t2
+nihao\t你好\t1
+zhong\t中\t1
+guo\t国\t2
+zhongguo\t中国\t1
+zhongguoren\t中国人\t5
+lv\t绿\t3
+shu\t书\t1
+shujia\t书架\t2
+";
+
+    fn dict() -> Dictionary {
+        Dictionary::from_tsv(SAMPLE_TSV)
+    }
+
+    #[test]
+    fn empty_or_punctuation_compositions_never_access_dictionary() {
+        for comp in ["", "'", "123", " -", "中文"] {
+            let input = PinyinInput {
+                composition: comp.into(),
+                ..PinyinInput::default()
+            };
+            assert!(
+                input
+                    .lookup_candidates(|_| panic!("dictionary accessed unnecessarily"))
+                    .is_empty()
+            );
+            assert_eq!(input.candidate_page_count_with(|_| panic!("accessed")), 1);
+        }
+    }
+
+    #[test]
+    fn exact_beam_prefix_and_partial_commit_preserve_unconverted_suffix() {
+        let d = dict();
+        let mut input = PinyinInput::default();
+        for ch in "zhongguoxyz".chars() {
+            assert_eq!(input.press(&ch.to_string(), &d), InputIntent::Changed);
+        }
+        let candidates = input.all_candidates(&d);
+        let leading = candidates
+            .iter()
+            .find(|c| c.text == "中国" && c.consumed == 8)
+            .expect("Leading phrase candidate");
+        assert!(input.choose(&leading.text, &d));
+        assert_eq!(input.query, "中国");
+        assert_eq!(input.composition, "xyz");
+
+        // Submit commits remaining unconverted suffix without dropping it.
+        assert_eq!(input.press("submit", &d), InputIntent::Submit);
+        assert_eq!(input.query, "中国xyz");
+        assert!(input.composition.is_empty());
+    }
+
+    #[test]
+    fn umlaut_maps_to_v_and_backspace_pops_composition_before_query() {
+        let d = dict();
+        let mut input = PinyinInput::new("书");
+        input.press("l", &d);
+        input.press("\u{00fc}", &d);
+        assert_eq!(input.composition, "lv");
+        assert!(input.candidates(&d).iter().any(|c| c == "绿"));
+        input.press("backspace", &d);
+        assert_eq!(input.composition, "l");
+        input.press("backspace", &d);
+        assert!(input.composition.is_empty());
+        assert_eq!(input.query, "书");
+        input.press("backspace", &d);
+        assert!(input.query.is_empty());
+    }
+
+    #[test]
+    fn english_numeric_caps_and_period_modes_work() {
+        let d = dict();
+        let mut input = PinyinInput::default();
+        input.press("period", &d);
+        assert_eq!(input.query, "。");
+        input.press("language", &d);
+        input.press("shift", &d);
+        input.press("a", &d);
+        input.press("period", &d);
+        input.press("numeric", &d);
+        input.press("9", &d);
+        input.press("numeric", &d);
+        assert_eq!(input.language, InputLanguage::English);
+        assert_eq!(input.query, "。A.9");
+    }
+
+    #[test]
+    fn scalar_limit_rejects_atomically_without_partial_mutation() {
+        let d = dict();
+        let mut input = PinyinInput::new("ab")
+            .with_page_size(5)
+            .with_scalar_limit(Some(3))
+            .unwrap();
+        input.press("n", &d);
+        input.press("i", &d);
+        input.press("h", &d);
+        input.press("a", &d);
+        input.press("o", &d);
+        // "ab" (2) + "你好" (2) = 4 > limit 3 -> rejected atomically!
+        let rev_before = input.query_revision();
+        assert_eq!(input.press("submit", &d), InputIntent::Rejected);
+        assert_eq!(input.query, "ab");
+        assert_eq!(input.composition, "nihao");
+        assert_eq!(input.query_revision(), rev_before);
+    }
+
+    #[test]
+    fn candidate_pagination_clamps_cleanly_for_custom_page_sizes() {
+        let d = dict();
+        let mut input = PinyinInput::default().with_page_size(2);
+        input.press("z", &d);
+        let (page, total) = input.candidate_pagination(&d);
+        assert_eq!(page, 1);
+        assert!(total >= 2);
+        input.step_candidate_page(99, &d);
+        assert_eq!(input.candidate_pagination(&d), (total, total));
+        input.step_candidate_page(-99, &d);
+        assert_eq!(input.candidate_pagination(&d), (1, total));
+    }
+}

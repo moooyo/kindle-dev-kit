@@ -1,0 +1,35 @@
+# T4 Roadmap: Shared IME, Device/Power Policies, Imaging, and Launcher Infrastructure
+
+Following T1 (lock/packaging/hot-pages/D-Bus/linker), T2 (unified `kindle-hw`,
+`kindle-fonts`, `slint-backend-kindle`), and T3 (`@kindle-ui` four-layer E-ink
+UI kit), T4 extracts the remaining high-duplication modules shared across
+`aidokuForKindle`, `weread`, and `bilicomics`.
+
+## Priority Order
+
+1. **T4-A (done): Offline Pinyin IME & Touch Keyboard (`crates/kindle-ime` + `@kindle-ui/keyboard`)**
+   - Zero-dependency Rust Pinyin engine (`Dictionary::from_tsv`, 12-wide beam
+     search, prefix completion, partial-prefix commit, configurable page size,
+     optional atomic Unicode scalar limits).
+   - Shared Slint `KindleTouchKeyboard` (KSC/KPW6 responsive, 0 px sharp E-ink
+     keys, optional modal input preview, Pinyin/English/Numeric/Symbols,
+     candidate bar with pagination, vector Shift/Backspace icons).
+   - Eliminates ~2,900 lines of duplicated `src/input.rs` and keyboard `.slint`
+     code across all three apps.
+
+2. **T4-B (next): Device Profiles, `powerd` Lifecycle/Sleep Cover Protocol & Font Repack Tooling**
+   - Canonical KSC / KPW6 / PW5 device profiles & capability tables in `kindle-hw`.
+   - Shared `powerd` suspend/wake D-Bus observer and sleep-cover protocol helpers.
+   - Build-time OTF fast-startup repacker (moves `CFF ` last and strips unused
+     vertical tables to eliminate cold-boot 128 KiB readahead pollution) plus
+     `cmap` Unicode range extractor.
+
+3. **T4-C: Shared E-Ink Imaging Pipeline (`crates/kindle-imaging`)**
+   - Grayscale conversion, CPU row resizers, Bayer8 / Floyd-Steinberg spatial
+     dithering, and optional `libjpeg-turbo` decode wrapper shared between
+     Aidoku, BiliComics, and WeRead cover/article rasterization.
+
+4. **T4-D: Shared Native Launcher & `launch.sh` Shell Library + Headless UI Harness**
+   - Parameterized C launcher core + shared POSIX shell library for
+     `KPPMainApp` / `awesome` / `statusbar` lifecycle handoff and locking.
+   - Reusable KSC/KPW6 headless Slint replay & screenshot capture harness.

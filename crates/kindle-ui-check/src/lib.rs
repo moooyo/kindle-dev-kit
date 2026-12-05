@@ -53,23 +53,25 @@ mod tests {
             (false, false, 618u32, 824u32),  // KPW6 light
             (false, true, 618u32, 824u32),   // KPW6 software dark
         ];
-        // (scene, panel, text_subtool, comic_tab, text_tab)
+        // (scene, panel, text_subtool, comic_tab, text_tab, keyboard_mode)
         let states = [
-            ("reader", "frontlight", "", "all", "toc"),
-            ("reader", "progress", "", "all", "toc"),
-            ("reader", "comic-reading", "", "all", "toc"),
-            ("reader", "comic-picture", "", "all", "toc"),
-            ("reader", "text-type", "", "all", "toc"),
-            ("reader", "text-type", "font", "all", "toc"),
-            ("reader", "text-type", "indent", "all", "toc"),
-            ("reader", "text-type", "turn", "all", "toc"),
-            ("comic-catalog", "frontlight", "", "all", "toc"),
-            ("comic-catalog", "frontlight", "", "thumbnails", "toc"),
-            ("text-catalog", "frontlight", "", "all", "toc"),
-            ("text-catalog", "frontlight", "", "all", "marks"),
-            ("text-catalog", "frontlight", "", "all", "notes"),
-            ("overlay", "frontlight", "", "all", "toc"),
-            ("sleep", "frontlight", "", "all", "toc"),
+            ("reader", "frontlight", "", "all", "toc", "pinyin"),
+            ("reader", "progress", "", "all", "toc", "pinyin"),
+            ("reader", "comic-reading", "", "all", "toc", "pinyin"),
+            ("reader", "comic-picture", "", "all", "toc", "pinyin"),
+            ("reader", "text-type", "", "all", "toc", "pinyin"),
+            ("reader", "text-type", "font", "all", "toc", "pinyin"),
+            ("reader", "text-type", "indent", "all", "toc", "pinyin"),
+            ("reader", "text-type", "turn", "all", "toc", "pinyin"),
+            ("comic-catalog", "frontlight", "", "all", "toc", "pinyin"),
+            ("comic-catalog", "frontlight", "", "thumbnails", "toc", "pinyin"),
+            ("text-catalog", "frontlight", "", "all", "toc", "pinyin"),
+            ("text-catalog", "frontlight", "", "all", "marks", "pinyin"),
+            ("text-catalog", "frontlight", "", "all", "notes", "pinyin"),
+            ("overlay", "frontlight", "", "all", "toc", "pinyin"),
+            ("keyboard", "frontlight", "", "all", "toc", "pinyin"),
+            ("keyboard", "frontlight", "", "all", "toc", "numbers"),
+            ("sleep", "frontlight", "", "all", "toc", "pinyin"),
         ];
 
         for (scribe, dark, width, height) in profiles {
@@ -79,12 +81,13 @@ mod tests {
             adapter.set_size(PhysicalSize::new(width, height));
 
             let mut buffer = vec![Rgb565Pixel(0); (width * height) as usize];
-            for (scene, panel, subtool, comic_tab, text_tab) in states {
+            for (scene, panel, subtool, comic_tab, text_tab, kb_mode) in states {
                 ui.set_active_scene(scene.into());
                 ui.set_active_panel(panel.into());
                 ui.set_text_subtool(subtool.into());
                 ui.set_comic_catalog_tab(comic_tab.into());
                 ui.set_text_catalog_tab(text_tab.into());
+                ui.set_keyboard_mode(kb_mode.into());
                 adapter.request_redraw();
                 slint::platform::update_timers_and_animations();
                 let drew = adapter.draw_if_needed(|renderer| {

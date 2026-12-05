@@ -1,0 +1,9 @@
+[package]
+name = "kindle-ime"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Zero-dependency offline Pinyin IME and soft-keyboard state machine for Kindle apps"
+
+[dependencies]

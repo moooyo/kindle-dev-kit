@@ -4,6 +4,7 @@ members = [
     "crates/kindle-fonts",
     "crates/kindle-hot-pages",
     "crates/kindle-hw",
+    "crates/kindle-ime",
     "crates/kindle-ui-check",
     "crates/slint-backend-kindle",
 ]
