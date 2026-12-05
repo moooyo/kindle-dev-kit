@@ -262,7 +262,7 @@ impl EventLoopProxy for HarnessProxy {
 
 struct HarnessPlatform {
     last_window: Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>>,
-    events: EventQueue,
+    events: Option<EventQueue>,
     started: Instant,
     buffer_type: RepaintBufferType,
 }
@@ -279,26 +279,32 @@ impl Platform for HarnessPlatform {
     }
 
     fn new_event_loop_proxy(&self) -> Option<Box<dyn EventLoopProxy>> {
-        Some(Box::new(HarnessProxy(self.events.clone())))
+        self.events
+            .as_ref()
+            .map(|q| Box::new(HarnessProxy(q.clone())) as Box<dyn EventLoopProxy>)
     }
 }
 
-/// Process-local headless Slint platform driver for screenshot, event-loop
-/// draining, and pointer replay.
+/// Process-local or thread-local headless Slint platform driver for screenshot,
+/// event-loop draining, and pointer replay.
 pub struct HeadlessHarness {
     last_window: Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>>,
-    events: EventQueue,
+    events: Option<EventQueue>,
 }
 
 impl HeadlessHarness {
-    /// Install the software headless platform with `RepaintBufferType::NewBuffer`.
-    /// Must be called once per test binary (or isolated thread) before
-    /// instantiating any Slint component.
+    /// Install the software headless platform with `RepaintBufferType::NewBuffer`
+    /// and a synchronous `EventLoopProxy` queue (`drain_events()`).
+    ///
+    /// Note: Because Slint registers platforms with an `EventLoopProxy` globally,
+    /// call this in single-platform integration test binaries; use
+    /// [`Self::install_thread_local`] inside parallel `--lib` unit test threads.
     pub fn install() -> Result<Self, slint::platform::SetPlatformError> {
         Self::install_with_buffer_type(RepaintBufferType::NewBuffer)
     }
 
-    /// Install the software headless platform with an explicit [`RepaintBufferType`].
+    /// Install the software headless platform with an explicit [`RepaintBufferType`]
+    /// and a synchronous `EventLoopProxy` queue.
     pub fn install_with_buffer_type(
         buffer_type: RepaintBufferType,
     ) -> Result<Self, slint::platform::SetPlatformError> {
@@ -307,22 +313,45 @@ impl HeadlessHarness {
         let events: EventQueue = Arc::new(Mutex::new(VecDeque::new()));
         slint::platform::set_platform(Box::new(HarnessPlatform {
             last_window: last_window.clone(),
-            events: events.clone(),
+            events: Some(events.clone()),
             started: Instant::now(),
             buffer_type,
         }))?;
         Ok(Self {
             last_window,
-            events,
+            events: Some(events),
+        })
+    }
+
+    /// Install a strictly thread-local software headless platform (without a
+    /// global `EventLoopProxy`), safe to call independently from parallel
+    /// `#[test]` threads within the same test binary.
+    pub fn install_thread_local(
+        buffer_type: RepaintBufferType,
+    ) -> Result<Self, slint::platform::SetPlatformError> {
+        let last_window: Rc<RefCell<Option<Rc<MinimalSoftwareWindow>>>> =
+            Rc::new(RefCell::new(None));
+        slint::platform::set_platform(Box::new(HarnessPlatform {
+            last_window: last_window.clone(),
+            events: None,
+            started: Instant::now(),
+            buffer_type,
+        }))?;
+        Ok(Self {
+            last_window,
+            events: None,
         })
     }
 
     /// Synchronously run all queued `slint::invoke_from_event_loop` callbacks
     /// (up to `max_events`, returning how many ran).
     pub fn drain_events(&self, max_events: usize) -> usize {
+        let Some(events) = self.events.as_ref() else {
+            return 0;
+        };
         let mut ran = 0usize;
         while ran < max_events {
-            let next = self.events.lock().expect("harness queue poisoned").pop_front();
+            let next = events.lock().expect("harness queue poisoned").pop_front();
             let Some(callback) = next else {
                 break;
             };
