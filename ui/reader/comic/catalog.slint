@@ -302,16 +302,16 @@ export component ComicChapterCatalog inherits Rectangle {
         tab-selected(id) => { root.tab-selected(id); }
 
         if root.active-tab == "thumbnails": ComicThumbnailGrid {
-            width: parent.width;
-            height: parent.height;
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
             thumbnails: root.thumbnails;
             loading: root.thumbnails-loading;
             picked(p) => { root.thumbnail-selected(p); }
         }
 
         if root.active-tab != "thumbnails": Flickable {
-            width: parent.width;
-            height: parent.height;
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
             viewport-width: self.width;
             viewport-height: max(self.height, chapter-list.preferred-height);
 

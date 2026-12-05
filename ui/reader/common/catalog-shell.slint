@@ -73,10 +73,13 @@ export component KindleCatalogShell inherits Rectangle {
                 padding-left: KindleTheme.margin - 8px;
                 padding-right: KindleTheme.margin;
                 spacing: 8px;
-                KindleIconButton {
-                    icon: "back";
-                    text: root.back-label;
-                    clicked => { root.close(); }
+                VerticalLayout {
+                    alignment: center;
+                    KindleIconButton {
+                        icon: "back";
+                        text: root.back-label;
+                        clicked => { root.close(); }
+                    }
                 }
                 KindleText {
                     text: root.catalog-title;
@@ -85,10 +88,13 @@ export component KindleCatalogShell inherits Rectangle {
                     horizontal-alignment: center;
                     horizontal-stretch: 1;
                 }
-                if root.secondary-action-label != "": KindleActionButton {
-                    text: root.secondary-action-label;
-                    quiet: true;
-                    clicked => { root.secondary-action(); }
+                if root.secondary-action-label != "": VerticalLayout {
+                    alignment: center;
+                    KindleActionButton {
+                        text: root.secondary-action-label;
+                        quiet: true;
+                        clicked => { root.secondary-action(); }
+                    }
                 }
             }
             Rectangle {
@@ -122,16 +128,22 @@ export component KindleCatalogShell inherits Rectangle {
                         font-size: KindleTheme.meta-size;
                     }
                 }
-                if root.show-locate: KindleActionButton {
-                    text: root.locate-label;
-                    quiet: true;
-                    clicked => { root.locate-current(); }
+                if root.show-locate: VerticalLayout {
+                    alignment: center;
+                    KindleActionButton {
+                        text: root.locate-label;
+                        quiet: true;
+                        clicked => { root.locate-current(); }
+                    }
                 }
-                KindleHeaderPager {
-                    current: root.page;
-                    total: root.total-pages;
-                    step(delta) => { root.page-step(delta); }
-                    jump => { root.page-jump(); }
+                VerticalLayout {
+                    alignment: center;
+                    KindleHeaderPager {
+                        current: root.page;
+                        total: root.total-pages;
+                        step(delta) => { root.page-step(delta); }
+                        jump => { root.page-jump(); }
+                    }
                 }
             }
             Rectangle {
@@ -198,7 +210,14 @@ export component KindleCatalogShell inherits Rectangle {
         Rectangle {
             vertical-stretch: 1;
             clip: true;
-            @children
+            VerticalLayout {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                spacing: 0px;
+                @children
+            }
         }
     }
 }

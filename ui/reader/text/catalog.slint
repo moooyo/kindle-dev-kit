@@ -219,8 +219,8 @@ export component TextContentsOverlay inherits Rectangle {
         tab-selected(id) => { root.tab-selected(id); }
 
         Flickable {
-            width: parent.width;
-            height: parent.height;
+            horizontal-stretch: 1;
+            vertical-stretch: 1;
             viewport-width: self.width;
             viewport-height: max(self.height, body-list.preferred-height);
 
