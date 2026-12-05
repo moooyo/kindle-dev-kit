@@ -29,8 +29,8 @@ echo "==> C dbus_lipc host + mock D-Bus tests"
 KINDLE_DBUS_TEST_CLI="$TMP_BIN/test_dbus_cli" \
     python3 -m unittest "$ROOT/c/dbus_lipc/tests/test_dbus_lipc.py" -v
 
-echo "==> Rust kindle-hot-pages tests"
-CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --manifest-path "$ROOT/Cargo.toml"
+echo "==> Rust workspace tests (kindle-hot-pages + kindle-hw)"
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --workspace --manifest-path "$ROOT/Cargo.toml"
 
 if command -v zig >/dev/null 2>&1; then
     echo "==> ARMv7 musl static cross-compile check (C libraries)"

@@ -11,6 +11,11 @@ applications (`aidokuForKindle`, `weread`, `bilicomics`).
 - `crates/kindle-hot-pages/` depends only on `libc = "0.2"` (MIT OR Apache-2.0),
   which is already present in each consuming application's offline Cargo vendor
   tree.
+- `crates/kindle-hw/` depends only on `libc = "0.2"` and `log = "0.4"` (MIT OR
+  Apache-2.0), both already present in each consuming application's offline
+  Cargo vendor tree. Its EPDC kernel ABI definitions and hardware primitives
+  consolidate code originally adapted from `slint-backend-kindle` (MIT OR
+  Apache-2.0) and reviewed against KOReader / FBInk public references.
 
 ## Provenance
 

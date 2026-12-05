@@ -24,6 +24,12 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
 - `crates/kindle-hot-pages/` — Zero-bloat Rust (`libc`-only) `KHOT0001` encoder,
   decoder, and `mincore(2)` cold-start recorder with `r-xp` (`.text`) priority,
   cold-start residency gate, and flag-bitmask upgrade semantics.
+- `crates/kindle-hw/` — Slint-independent Kindle hardware primitives (`libc` +
+  `log` only): EPDC ABI & layout probing, branchless `GrayMode` / `Y8INV`
+  transforms, update marker fences, sysfs-first `evdev` discovery (KPW6
+  zero-evdev early exit), hardware Y4 / Bayer dithering, refresh queue, sleep
+  presentation tokens, RTC suspend, and non-blocking wake pipe + `poll(0)`
+  touch preemption guard.
 - `c/dbus_lipc/` — Static C11 direct Unix-socket D-Bus 1.0 client (`AUTH
   EXTERNAL`, pipelined `BEGIN + Hello`, out-of-order `reply_serial` batch LIPC
   queries, and `AddMatch` signal polling with interleaved-signal queueing).
