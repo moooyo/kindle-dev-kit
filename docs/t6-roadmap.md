@@ -40,3 +40,11 @@ coordination layers and pure-text reading infrastructure.
    - Lightweight new-app starter template under `templates/new-kindle-app/`
      (`Cargo.toml.example`, `build.rs.example`, `scripts/kindle_device_lock.py`,
      KUAL `menu.json`/`config.xml`, and setup README).
+
+4. **T6-D (done): Additional `@kindle-ui/shell` Universal App Controls**
+   - `ui/shell/extras.slint`: `KindleSearchBar`, `KindleTabStrip`
+     (`KindleTabItem`), `KindleBookListRow`, `KindleDownloadRow`,
+     `KindleWaitingIndicator`, `KindleActionSheet` (`KindleActionSheetItem`),
+     `KindleBanner`, and app-level `KindleToast`, all compile- and
+     software-render verified across KSC/KPW6 light/dark profiles (96 total
+     smoke render states).
