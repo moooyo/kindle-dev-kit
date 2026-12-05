@@ -5,6 +5,8 @@
 //! - [`resize`]: memory-bounded separable row-by-row `Triangle` and `Lanczos3`
 //!   grayscale resizers matching `image` 0.25 sampling without allocating a
 //!   full-frame float buffer.
+//! - [`triangle_q15`]: fast exact-sum Q15 fixed-point separable Triangle
+//!   grayscale resizer with optional crop and row-fused L1-cache streaming.
 //! - [`spatial_dither`]: versioned 16-level E-ink quantization (`Off`,
 //!   `Bayer8`, serpentine Q8 `FloydSteinberg`) plus ARMv7 NEON-vectorizable
 //!   16-lane row quantization.
@@ -12,6 +14,7 @@
 pub mod grayscale;
 pub mod resize;
 pub mod spatial_dither;
+pub mod triangle_q15;
 
 use std::fmt;
 
@@ -43,3 +46,4 @@ pub use spatial_dither::{
     BAYER8_TABLES, BAYER8_THRESHOLDS, OFF_TABLE, SpatialDither, apply_spatial_dither,
     apply_spatial_dither_with_cancel, quantize_row_with_thresholds,
 };
+pub use triangle_q15::{SourceRect, resize_gray_triangle_q15, resize_gray_triangle_q15_fused};

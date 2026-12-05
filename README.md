@@ -45,9 +45,13 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   non-blocking wake pipe + `poll(0)` touch preemption guard.
 - `crates/kindle-imaging/` — Zero-dependency E-ink imaging pipeline: Rec.709
   grayscale + white-paper alpha compositing, memory-bounded row-by-row
-  `Triangle` / `Lanczos3` grayscale resizers, and versioned 16-level spatial
-  dithering (`Off`, `Bayer8`, serpentine Q8 `FloydSteinberg`, plus ARMv7
-  NEON-vectorizable 16-lane row quantization).
+  `Triangle` / `Lanczos3` grayscale resizers, fast exact-sum Q15 fixed-point
+  Triangle resizer with crop & L1 row-fused streaming (`triangle_q15`), and
+  versioned 16-level spatial dithering (`Off`, `Bayer8`, serpentine Q8
+  `FloydSteinberg`, plus ARMv7 NEON-vectorizable 16-lane row quantization).
+- `c/imaging_neon/` — C11 ARMv7 NEON imaging kernels (`kindle_imaging_neon.h`,
+  with bit-identical scalar fallback) for Rec.709 / exact RGB8 luma, strided
+  f32 & Q8 row accumulation, margin-crop scanning, and Gray8->RGB8 expansion.
 - `crates/kindle-ime/` — Zero-dependency offline Pinyin IME and soft-keyboard
   state machine (`Dictionary::from_tsv`, 12-wide beam search, prefix
   completion, partial-prefix commit, configurable page size, optional atomic

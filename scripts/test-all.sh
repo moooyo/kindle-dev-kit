@@ -21,6 +21,13 @@ echo "==> C hot_pages host tests"
     -o "$TMP_BIN/test_hot_pages"
 "$TMP_BIN/test_hot_pages"
 
+echo "==> C imaging_neon host parity tests"
+"$CC_BIN" "${CFLAGS[@]}" \
+    "$ROOT/c/imaging_neon/kindle_imaging_neon.c" \
+    "$ROOT/c/imaging_neon/tests/test_imaging_neon.c" \
+    -lm -o "$TMP_BIN/test_imaging_neon"
+"$TMP_BIN/test_imaging_neon"
+
 echo "==> C launcher primitives host tests"
 "$CC_BIN" "${CFLAGS[@]}" \
     "$ROOT/c/launcher/kindle_launcher.c" \
@@ -55,6 +62,8 @@ if command -v zig >/dev/null 2>&1; then
     echo "==> ARMv7 musl static cross-compile check (C libraries)"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         -c "$ROOT/c/hot_pages/kindle_hot_pages.c" -o "$TMP_BIN/kindle_hot_pages.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -mfpu=neon -static "${CFLAGS[@]}" \
+        -c "$ROOT/c/imaging_neon/kindle_imaging_neon.c" -o "$TMP_BIN/kindle_imaging_neon.arm.o"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         -c "$ROOT/c/launcher/kindle_launcher.c" -o "$TMP_BIN/kindle_launcher.arm.o"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \

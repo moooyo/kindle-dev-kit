@@ -40,9 +40,15 @@ of cross-app duplication across `aidokuForKindle`, `weread`, and `bilicomics`.
      D-Bus 1.0 `PowerdObserver` (SASL EXTERNAL, `Hello`, `AddMatch`,
      interleaved signal queuing, `poll_signal`).
 
-4. **T5-D: Optional ARMv7 NEON Kernels & `libjpeg-turbo` Wrapper (`kindle-imaging`)**
-   - Feature-gated ARMv7 NEON cover/grayscale kernels, fast fixed-point
-     triangle resizer, and grayscale-direct JPEG decode wrapper.
+4. **T5-D (done): Optional ARMv7 NEON Kernels & Fast Q15 Triangle Resizer (`kindle-imaging` + `c/imaging_neon/`)**
+   - `kindle-imaging::triangle_q15`: zero-dependency exact-sum Q15 (`32768`)
+     fixed-point separable Triangle grayscale resizer with crop support,
+     cooperative cancellation, and L1-cache row-fused streaming (`<= 1 LSB` vs
+     `f32`, exact uniform-level invariance).
+   - `c/imaging_neon/kindle_imaging_neon.{h,c}`: C11 ARMv7 NEON kernels (with
+     bit-identical scalar fallback) for Rec.709 & exact `image` RGB8 luma,
+     strided f32 & Q8 vertical row accumulation, white-border margin scanning,
+     and Gray8->RGB8 expansion.
 
 5. **T5-E: Native Home Catalog Entry & App Tail Cleanups (`c/catalog_entry/`)**
    - Shared Kindle home-screen catalog entry hooks/dispatcher (`document-launcher.sh`,
