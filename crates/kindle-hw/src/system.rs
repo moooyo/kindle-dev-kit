@@ -16,7 +16,7 @@ const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
 /// Format the current local wall-clock time as `"HH:MM"` using `localtime_r`
 /// without pulling in any external date/time crate.
 pub fn format_local_hhmm() -> Option<String> {
-    let mut now: libc::time_t = 0;
+    let mut now = 0;
     // SAFETY: `now` is valid stack storage.
     if unsafe { libc::time(&mut now) } == -1 {
         return None;

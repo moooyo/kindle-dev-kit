@@ -7,6 +7,7 @@
 //! layer and standalone Kindle probes/utilities.
 
 pub mod clipboard;
+pub mod dbus_powerd;
 pub mod dithering;
 pub mod epdc;
 pub mod frontlight;
@@ -24,6 +25,7 @@ pub mod wake_guard;
 pub mod wake_pipe;
 
 pub use clipboard::{ClipboardKind, ClipboardStore};
+pub use dbus_powerd::{PowerdObserver, PowerdSignal, resolve_system_bus_socket};
 pub use dithering::{
     DitheringError, PhysicalImageRegion, RawImageRegion, read_supported_scribe, software_gray,
     supported_scribe,

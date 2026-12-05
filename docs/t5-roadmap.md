@@ -31,10 +31,14 @@ of cross-app duplication across `aidokuForKindle`, `weread`, and `bilicomics`.
    - `kindle-hw::wake_guard`: RAII periodic keep-awake worker (`WakeGuard`,
      `WakeGuardConfig`) shared by WeRead and BiliComics.
 
-3. **T5-C: Unified Native Query Helper & `powerd` Observer Core (`c/native_query/` + `kindle-hw`)**
-   - Consolidate the C11 LIPC/battery/Wi-Fi/frontlight/orientation batch query
-     workers (`native_query.c`, `startup_portrait.c`, `worker.c`) and direct
-     Unix-socket D-Bus `powerd` observer logic.
+3. **T5-C (done): Unified Native Query Helper & `powerd` Observer Core (`c/native_query/` + `kindle-hw::dbus_powerd`)**
+   - `c/native_query/kindle_native_query.{h,c}`: static C11 single-roundtrip
+     pipelined device status query (powerd state, Wi-Fi, battery, charging,
+     frontlight brightness/warmth, epdcMode), typed `com.lab126.powerd`
+     signal subscription/polling, and 160-byte `/dev/fb0` ABI probe.
+   - `kindle-hw::dbus_powerd`: zero-dependency pure-Rust direct Unix-socket
+     D-Bus 1.0 `PowerdObserver` (SASL EXTERNAL, `Hello`, `AddMatch`,
+     interleaved signal queuing, `poll_signal`).
 
 4. **T5-D: Optional ARMv7 NEON Kernels & `libjpeg-turbo` Wrapper (`kindle-imaging`)**
    - Feature-gated ARMv7 NEON cover/grayscale kernels, fast fixed-point
