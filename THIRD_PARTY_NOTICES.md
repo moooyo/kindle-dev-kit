@@ -25,8 +25,10 @@ applications (`aidokuForKindle`, `weread`, `bilicomics`).
   2009 The Android Open Source Project).
 - `assets/fonts/` — Canonical upstream SIL Open Font License 1.1 texts for Noto
   Sans CJK SC (`NotoSansCJK-LICENSE.txt`) and Noto Serif CJK SC
-  (`NotoSerifCJK-LICENSE.txt`). Large `.otf.gz` font binaries remain outside
-  this repository.
+  (`NotoSerifCJK-LICENSE.txt`), plus the shared 22 KB bootstrap face
+  `StartupSansSC.otf` (derived from Noto Sans CJK SC Regular under OFL-1.1 with
+  original Adobe copyright and license metadata preserved). Large `.otf.gz` font
+  binaries remain outside this repository.
 
 ## Provenance
 
