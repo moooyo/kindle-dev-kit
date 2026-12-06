@@ -15,6 +15,8 @@ pub mod admission;
 pub mod blend;
 pub mod fit;
 pub mod grayscale;
+#[cfg(feature = "jpeg-luma")]
+pub mod jpeg;
 mod parallel;
 pub mod qr;
 pub mod resize;
@@ -51,6 +53,8 @@ pub use grayscale::{
     composite_on_white, luma_a8_row_to_gray, luma_a8_to_gray_with_cancel, rgb_to_luma,
     rgb8_row_to_gray, rgb8_to_gray_with_cancel, rgba8_row_to_gray, rgba8_to_gray_with_cancel,
 };
+#[cfg(feature = "jpeg-luma")]
+pub use jpeg::{JpegDecodeError, decode_jpeg_direct_luma};
 pub use qr::render_qr_matrix_gray8;
 pub use resize::{ResizeFilter, resize_gray, resize_gray_with_cancel};
 pub use spatial_dither::{

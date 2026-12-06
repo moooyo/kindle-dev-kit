@@ -15,5 +15,10 @@ c-neon = []
 # Wire `triangle_q15` to the `kindle_neon_*` C symbols without compiling a
 # second copy of `kindle_imaging_neon.c` (for apps that already link it).
 c-neon-extern = []
+# Optional direct Y-plane (luma) JPEG decoding via `zune-jpeg` (with ARMv7 NEON IDCT
+# when patched to `vendor/zune-jpeg`).
+jpeg-luma = ["dep:zune-core", "dep:zune-jpeg"]
 
 [dependencies]
+zune-core = { version = "0.5", optional = true }
+zune-jpeg = { version = "0.5", optional = true }
