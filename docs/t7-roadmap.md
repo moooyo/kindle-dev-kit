@@ -53,14 +53,19 @@ UI baselines.
      property adapter (`PowerdLipcTransport` + `PowerdProps`) with caller-
      injected transport and strict hardware range validation.
 
-3. **T7-C (planned): List Row Extensions and Strict-Contract Native Primitives**
-   - `@kindle-ui/shell` & `@kindle-ui/reader/common`: extend
-     `KindleSearchBar` (IME preedit/underline/caret), `KindleCatalogRow`
-     (leading ordinal, multi-select, trailing action slot),
-     `KindleBookListRow` / `KindleDownloadRow` (optional cover, sizing,
-     trailing slot), `KindleModalDialog` (PW6 bottom-sheet placement,
-     confirm-enabled), and `KindleWaitingIndicator` (independent cell
-     width/height and true idle state).
-   - `kindle-hw`: extend `PrivateRecordDir` (non-blocking fd-relative read
-     and no-replace atomic publication) and `bounded_command` (opt-in
-     oversize rejection and descendant process cleanup).
+3. **T7-C (done): List Row Extensions and Strict-Contract Native Primitives**
+   - `@kindle-ui/shell` & `@kindle-ui/reader/common`: extended
+     `KindleSearchBar` (IME `composition` underline, `editing` caret/border,
+     and trailing action), `KindleCatalogRow` (`ordinal`, `selectable`/
+     `selected`, and `trailing-width` `@children` slot), `KindleBookListRow`
+     (`show-cover`, `cover-width`/`cover-height`, `placeholder-text`, and
+     `trailing-slot-width` `@children` slot), `KindleDownloadRow` (optional
+     cover thumbnail, `subtitle`, `show-progress`, and `selected`),
+     `KindleModalDialog` (`confirm-enabled`, `bottom-sheet`, and
+     `full-width-actions`), and `KindleWaitingIndicator` (`cell-width`/
+     `cell-height` and negative-`step` idle state).
+   - `kindle-hw`: extended `PrivateRecordDir` (`read_bounded_fd` non-blocking
+     `openat` + `write_atomic_no_replace` via `linkat`/`unlinkat` and
+     fd-relative `renameat` for `write_atomic`), `filesystem_free_bytes_checked`,
+     and `bounded_command_with_options` (`BoundedCommandOptions` with
+     `reject_on_overflow` and `kill_process_group` descendant cleanup).

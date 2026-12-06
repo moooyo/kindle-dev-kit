@@ -816,6 +816,101 @@ export component KindleUiSmokeWindow inherits Window {
         }
     }
 
+    if root.active-scene == "shell-t7c-rows": Rectangle {
+        width: parent.width;
+        height: parent.height;
+
+        VerticalLayout {
+            x: KindleTheme.margin;
+            y: KindleTheme.margin;
+            width: parent.width - KindleTheme.margin * 2;
+            spacing: KindleTheme.gap-sm;
+
+            KindleSearchBar {
+                query: "三体";
+                composition: "diqiu";
+                editing: true;
+                trailing-label: "Cancel";
+                focus-input => { root.last-action = "t7c:focus"; }
+                clear => { root.last-action = "t7c:clear"; }
+                submit => { root.last-action = "t7c:submit"; }
+                trailing-clicked => { root.last-action = "t7c:cancel"; }
+            }
+
+            KindleCatalogRow {
+                ordinal: "01";
+                title: "Chapter 1: Silent Spring";
+                subtitle: "24 pages · Cached";
+                badge: "HD";
+                selectable: true;
+                selected: true;
+                trailing-width: KindleTheme.touch;
+                activated => { root.last-action = "t7c:cat"; }
+                KindleIconButton {
+                    icon: "download";
+                    label: "Download";
+                    clicked => { root.last-action = "t7c:cat-dl"; }
+                }
+            }
+
+            KindleBookListRow {
+                cover-width: KindleTheme.scribe ? 56px : 46px;
+                cover-height: KindleTheme.scribe ? 78px : 64px;
+                placeholder-text: "Book";
+                title: "The Dark Forest";
+                subtitle: "Liu Cixin";
+                meta: "Reading · 62%";
+                trailing-slot-width: KindleTheme.touch;
+                clicked => { root.last-action = "t7c:book"; }
+                KindleIconButton {
+                    icon: "bookmark";
+                    label: "Saved";
+                    selected: true;
+                }
+            }
+
+            KindleDownloadRow {
+                show-cover: true;
+                title: "Volume 2";
+                subtitle: "Chapters 11–20";
+                status: "14 / 20";
+                progress: 0.7;
+                selected: true;
+                action-label: "Pause";
+                remove-label: "Remove";
+            }
+
+            HorizontalLayout {
+                spacing: KindleTheme.gap-md;
+                alignment: center;
+                KindleWaitingIndicator {
+                    step: -1;
+                    cell-width: KindleTheme.scribe ? 40px : 28px;
+                    cell-height: KindleTheme.scribe ? 18px : 14px;
+                }
+                KindleWaitingIndicator {
+                    step: 1;
+                    cell-width: KindleTheme.scribe ? 40px : 28px;
+                    cell-height: KindleTheme.scribe ? 18px : 14px;
+                }
+            }
+        }
+
+        KindleModalDialog {
+            width: parent.width;
+            height: parent.height;
+            bottom-sheet: !KindleTheme.scribe;
+            full-width-actions: true;
+            confirm-enabled: false;
+            title: "Remove Downloads";
+            message: "Confirm removal of selected cached chapters.";
+            cancel-label: "Cancel";
+            confirm-label: "Remove";
+            confirmed => { root.last-action = "t7c:confirm"; }
+            dismissed => { root.active-scene = "shell-library"; }
+        }
+    }
+
     if root.active-scene == "sleep": KindleSleepScreen {
         width: parent.width;
         height: parent.height;

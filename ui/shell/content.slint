@@ -238,6 +238,9 @@ export component KindleModalDialog inherits Rectangle {
     in property <string> confirm-label: "";
     in property <string> cancel-label: "";
     in property <bool> confirm-primary: true;
+    in property <bool> confirm-enabled: true;
+    in property <bool> bottom-sheet: false;
+    in property <bool> full-width-actions: false;
     in property <bool> dismiss-on-backdrop: true;
     callback confirmed();
     callback dismissed();
@@ -254,16 +257,24 @@ export component KindleModalDialog inherits Rectangle {
         }
     }
 
-    property <length> card-w: min(root.width - KindleTheme.margin * 2, KindleTheme.scribe ? 580px : 460px);
+    property <length> card-w: root.bottom-sheet ? root.width : min(root.width - KindleTheme.margin * 2, KindleTheme.scribe ? 580px : 460px);
 
     Rectangle {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
+        x: root.bottom-sheet ? 0px : (parent.width - self.width) / 2;
+        y: root.bottom-sheet ? parent.height - self.height : (parent.height - self.height) / 2;
         width: root.card-w;
-        height: min(parent.height - KindleTheme.margin * 2, content.preferred-height);
+        height: min(parent.height - (root.bottom-sheet ? 0px : KindleTheme.margin * 2), content.preferred-height);
         background: KindleTheme.paper;
-        border-width: KindleTheme.popup-border;
+        border-width: root.bottom-sheet ? 0px : KindleTheme.popup-border;
         border-color: KindleTheme.ink;
+
+        if root.bottom-sheet: Rectangle {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: KindleTheme.popup-border;
+            background: KindleTheme.ink;
+        }
 
         // Absorb taps inside the dialog card.
         TouchArea {
@@ -304,16 +315,19 @@ export component KindleModalDialog inherits Rectangle {
 
             if root.confirm-label != "" || root.cancel-label != "": HorizontalLayout {
                 spacing: 12px;
-                alignment: end;
+                alignment: root.full-width-actions ? stretch : end;
                 padding-top: 6px;
                 if root.cancel-label != "": KindleActionButton {
+                    horizontal-stretch: root.full-width-actions ? 1 : 0;
                     text: root.cancel-label;
                     primary: false;
                     clicked => { root.dismissed(); }
                 }
                 if root.confirm-label != "": KindleActionButton {
+                    horizontal-stretch: root.full-width-actions ? 1 : 0;
                     text: root.confirm-label;
                     primary: root.confirm-primary;
+                    enabled: root.confirm-enabled;
                     clicked => { root.confirmed(); }
                 }
             }

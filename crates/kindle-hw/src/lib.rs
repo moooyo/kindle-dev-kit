@@ -70,7 +70,8 @@ pub use sleep_runtime::{
     DEFAULT_SUSPEND_TIMEOUT, ManagedSleepCoordinator, SleepCoverRuntime, SleepPhase,
 };
 pub use system::{
-    abort_own_outbound_tcp, abort_tcp_descriptors, bounded_command, filesystem_free_bytes,
+    BoundedCommandOptions, abort_own_outbound_tcp, abort_tcp_descriptors, bounded_command,
+    bounded_command_with_options, filesystem_free_bytes, filesystem_free_bytes_checked,
     format_local_hhmm,
 };
 pub use wake_guard::{WakeGuard, WakeGuardConfig};

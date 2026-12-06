@@ -56,6 +56,7 @@ mod tests {
             ("shell-action-sheet", "frontlight", "", "all", "toc", "pinyin"),
             ("shell-splash", "frontlight", "", "all", "toc", "pinyin"),
             ("shell-t7a-controls", "frontlight", "", "all", "toc", "pinyin"),
+            ("shell-t7c-rows", "frontlight", "", "all", "toc", "pinyin"),
             ("sleep", "frontlight", "", "all", "toc", "pinyin"),
         ];
 

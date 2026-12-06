@@ -1,10 +1,13 @@
 //! Shared Kindle `powerd` D-Bus/LIPC lifecycle events and pinned private
 //! sleep-cover protocol records (`aidokuForKindle`, `weread`, `bilicomics`).
 
+use std::ffi::CString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum single-line record size for launcher/app sleep-cover handshakes.
 pub const MAX_RECORD_BYTES: usize = 512;
@@ -204,9 +207,11 @@ fn single_record(value: &str) -> Option<&str> {
 /// owned by current effective UID) for safe bounded IPC record reads/writes.
 pub struct PrivateRecordDir {
     path: PathBuf,
-    _dir: File,
+    dir: File,
     identity: (u64, u64),
 }
+
+static TMP_RECORD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 impl PrivateRecordDir {
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -225,7 +230,7 @@ impl PrivateRecordDir {
         let identity = (meta.dev(), meta.ino());
         let handle = Self {
             path: path.to_path_buf(),
-            _dir: dir,
+            dir,
             identity,
         };
         handle.ensure_current()?;
@@ -244,19 +249,31 @@ impl PrivateRecordDir {
         Ok(())
     }
 
-    pub fn read_bounded(&self, name: &str) -> io::Result<Option<String>> {
+    /// Read a record relative to the pinned directory descriptor using
+    /// `openat(..., O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)` so path
+    /// replacement cannot redirect the open and an unexpected FIFO cannot block.
+    pub fn read_bounded_fd(&self, name: &str) -> io::Result<Option<String>> {
         self.ensure_current()?;
         validate_leaf(name)?;
-        let target = self.path.join(name);
-        let file = match OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&target)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e),
+        let c_name = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid record name"))?;
+        // SAFETY: `self.dir` is a valid open directory fd and `c_name` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                self.dir.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
         };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::NotFound {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        // SAFETY: `fd` was just opened exclusively for this function.
+        let file = unsafe { File::from_raw_fd(fd) };
         let meta = file.metadata()?;
         verify_private(&meta, false)?;
         let mut buf = Vec::with_capacity(MAX_RECORD_BYTES + 1);
@@ -273,6 +290,10 @@ impl PrivateRecordDir {
         Ok(Some(text))
     }
 
+    pub fn read_bounded(&self, name: &str) -> io::Result<Option<String>> {
+        self.read_bounded_fd(name)
+    }
+
     pub fn write_atomic(&self, name: &str, content: &str) -> io::Result<()> {
         self.ensure_current()?;
         validate_leaf(name)?;
@@ -282,17 +303,109 @@ impl PrivateRecordDir {
                 "private record exceeds maximum size",
             ));
         }
-        let tmp = self.path.join(format!(".{name}.tmp.{}", std::process::id()));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&tmp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
+        let tmp_name = format!(
+            ".{name}.tmp.{}.{}",
+            std::process::id(),
+            TMP_RECORD_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let c_tmp = CString::new(tmp_name.as_str())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid tmp record name"))?;
+        let c_dst = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid record name"))?;
+        let dir_fd = self.dir.as_raw_fd();
+        // SAFETY: `dir_fd` is a valid directory fd and `c_tmp` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just created exclusively for this function.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let write_res = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all());
         drop(file);
-        fs::rename(&tmp, self.path.join(name))?;
+        if let Err(err) = write_res {
+            // SAFETY: best-effort cleanup of temp file we created.
+            unsafe {
+                libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+        // SAFETY: `dir_fd`, `c_tmp`, and `c_dst` are valid.
+        if unsafe { libc::renameat(dir_fd, c_tmp.as_ptr(), dir_fd, c_dst.as_ptr()) } != 0 {
+            let err = io::Error::last_os_error();
+            unsafe {
+                libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
+            }
+            return Err(err);
+        }
+        let _ = self.dir.sync_all();
+        Ok(())
+    }
+
+    /// Atomically publish a private record relative to the pinned directory fd,
+    /// failing with `ErrorKind::AlreadyExists` if `name` already exists without
+    /// replacing or modifying the existing record.
+    pub fn write_atomic_no_replace(&self, name: &str, content: &str) -> io::Result<()> {
+        self.ensure_current()?;
+        validate_leaf(name)?;
+        if content.len() > MAX_RECORD_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "private record exceeds maximum size",
+            ));
+        }
+        let tmp_name = format!(
+            ".{name}.nr.{}.{}",
+            std::process::id(),
+            TMP_RECORD_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        let c_tmp = CString::new(tmp_name.as_str())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid tmp record name"))?;
+        let c_dst = CString::new(name)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid record name"))?;
+        let dir_fd = self.dir.as_raw_fd();
+        // SAFETY: `dir_fd` is a valid directory fd and `c_tmp` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                c_tmp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` was just created exclusively for this function.
+        let mut file = unsafe { File::from_raw_fd(fd) };
+        let write_res = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
+        let link_res = if write_res.is_ok() {
+            // SAFETY: `linkat` atomically fails with EEXIST if `c_dst` exists.
+            if unsafe { libc::linkat(dir_fd, c_tmp.as_ptr(), dir_fd, c_dst.as_ptr(), 0) } == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        } else {
+            write_res
+        };
+        // SAFETY: always remove our temporary directory entry.
+        unsafe {
+            libc::unlinkat(dir_fd, c_tmp.as_ptr(), 0);
+        }
+        link_res?;
+        let _ = self.dir.sync_all();
         Ok(())
     }
 }
@@ -388,6 +501,21 @@ mod tests {
         dir.write_atomic("request", &req.line()).unwrap();
         let got = dir.read_bounded("request").unwrap().unwrap();
         assert_eq!(CoverRequest::parse(&got), Some(req));
+
+        // No-replace atomic publication succeeds once and refuses overwrites.
+        dir.write_atomic_no_replace("once", "first\n").unwrap();
+        let dup = dir.write_atomic_no_replace("once", "second\n");
+        assert_eq!(dup.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(dir.read_bounded_fd("once").unwrap().as_deref(), Some("first\n"));
+
+        // Non-blocking fd-relative read rejects a FIFO without hanging.
+        let fifo = base.join("pipe");
+        let c_fifo = CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            dir.read_bounded_fd("pipe").unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         let _ = fs::remove_dir_all(&base);
     }
 }

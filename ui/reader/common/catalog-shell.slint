@@ -223,21 +223,27 @@ export component KindleCatalogShell inherits Rectangle {
 }
 
 export component KindleCatalogRow inherits Rectangle {
+    in property <string> ordinal: "";
     in property <string> title;
     in property <string> subtitle: "";
     in property <string> badge: "";
     in property <bool> current: false;
     in property <bool> read: false;
+    in property <bool> selectable: false;
+    in property <bool> selected: false;
+    in property <length> trailing-width: 0px;
     in property <bool> enabled: true;
     in property <bool> separator: true;
     callback activated();
 
     property <bool> pressed: row-touch.pressed && root.enabled;
     height: KindleTheme.scribe ? 68px : 58px;
-    background: root.pressed ? KindleTheme.ink : KindleTheme.paper;
+    background: root.pressed ? KindleTheme.ink : root.selected ? KindleTheme.pale : KindleTheme.paper;
     accessible-role: list-item;
-    accessible-label: root.title + (root.badge != "" ? " · " + root.badge : "");
+    accessible-label: (root.ordinal != "" ? root.ordinal + " " : "") + root.title + (root.badge != "" ? " · " + root.badge : "");
     accessible-enabled: root.enabled;
+    accessible-checkable: root.selectable;
+    accessible-checked: root.selected;
     accessible-action-default => {
         if root.enabled { root.activated(); }
     }
@@ -254,6 +260,34 @@ export component KindleCatalogRow inherits Rectangle {
         padding-left: KindleTheme.margin;
         padding-right: KindleTheme.margin;
         spacing: 12px;
+
+        if root.selectable: Rectangle {
+            width: 22px;
+            Rectangle {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                width: 22px;
+                height: 22px;
+                border-width: KindleTheme.control-border;
+                border-color: root.pressed ? KindleTheme.paper : KindleTheme.ink;
+                background: root.selected ? (root.pressed ? KindleTheme.paper : KindleTheme.ink) : transparent;
+                if root.selected: Rectangle {
+                    x: 5px;
+                    y: 5px;
+                    width: 12px;
+                    height: 12px;
+                    background: root.pressed ? KindleTheme.ink : KindleTheme.paper;
+                }
+            }
+        }
+
+        if root.ordinal != "": KindleCaption {
+            text: root.ordinal;
+            font-family: KindleTheme.numeric-font;
+            font-size: KindleTheme.meta-size;
+            font-weight: root.current ? 700 : 400;
+            color: root.pressed ? KindleTheme.paper : !root.enabled ? KindleTheme.disabled : KindleTheme.secondary;
+        }
 
         VerticalLayout {
             alignment: center;
@@ -279,6 +313,8 @@ export component KindleCatalogRow inherits Rectangle {
             color: root.pressed ? KindleTheme.paper : KindleTheme.secondary;
             horizontal-alignment: right;
         }
+
+        @children
     }
 
     if root.separator: Rectangle {
@@ -292,7 +328,7 @@ export component KindleCatalogRow inherits Rectangle {
     row-touch := TouchArea {
         x: 0px;
         y: 0px;
-        width: parent.width;
+        width: max(0px, parent.width - (root.trailing-width > 0px ? root.trailing-width + KindleTheme.margin : 0px));
         height: parent.height;
         enabled: root.enabled;
         clicked => { root.activated(); }

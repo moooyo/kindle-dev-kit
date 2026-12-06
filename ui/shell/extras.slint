@@ -27,14 +27,19 @@ export struct KindleActionSheetItem {
 
 export component KindleSearchBar inherits Rectangle {
     in property <string> query: "";
+    in property <string> composition: "";
+    in property <bool> editing: false;
     in property <string> placeholder: "搜索书名或作者";
     in property <string> search-label: "搜索";
     in property <string> clear-label: "清空";
+    in property <string> trailing-label: "";
     in property <bool> show-search-button: true;
     callback focus-input();
     callback clear();
     callback submit();
+    callback trailing-clicked();
 
+    property <bool> has-text: root.query != "" || root.composition != "";
     height: KindleTheme.touch;
     background: transparent;
 
@@ -45,14 +50,14 @@ export component KindleSearchBar inherits Rectangle {
         height: parent.height;
         spacing: KindleTheme.scribe ? 10px : 8px;
 
-        Rectangle {
+        field-box := Rectangle {
             horizontal-stretch: 1;
             height: parent.height;
             background: KindleTheme.paper;
-            border-width: KindleTheme.control-border;
+            border-width: root.editing ? KindleTheme.popup-border : KindleTheme.control-border;
             border-color: KindleTheme.ink;
             accessible-role: text-input;
-            accessible-label: root.query != "" ? root.query : root.placeholder;
+            accessible-label: root.has-text ? root.query + root.composition : root.placeholder;
 
             Path {
                 x: 12px;
@@ -70,24 +75,84 @@ export component KindleSearchBar inherits Rectangle {
                 commands: "M10.5 4a6.5 6.5 0 1 0 0 13a6.5 6.5 0 1 0 0-13zM15.5 15.5L21 21";
             }
 
-            KindleText {
-                x: KindleTheme.scribe ? 42px : 38px;
+            property <length> text-left: KindleTheme.scribe ? 42px : 38px;
+            property <length> text-right-pad: root.has-text ? KindleTheme.touch : 12px;
+            property <length> text-avail: max(0px, field-box.width - self.text-left - self.text-right-pad);
+
+            if !root.has-text && !root.editing: KindleText {
+                x: field-box.text-left;
                 y: 0px;
-                width: max(0px, parent.width - self.x - (root.query != "" ? KindleTheme.touch : 12px));
+                width: field-box.text-avail;
                 height: parent.height;
-                text: root.query != "" ? root.query : root.placeholder;
-                color: root.query != "" ? KindleTheme.ink : KindleTheme.muted;
+                text: root.placeholder;
+                color: KindleTheme.muted;
+            }
+
+            if root.has-text || root.editing: Rectangle {
+                x: field-box.text-left;
+                y: 0px;
+                width: field-box.text-avail;
+                height: parent.height;
+                clip: true;
+
+                query-lbl := KindleText {
+                    x: 0px;
+                    y: 0px;
+                    width: root.composition != "" || root.editing ? min(parent.width, self.preferred-width) : parent.width;
+                    height: parent.height;
+                    text: root.query;
+                    color: KindleTheme.ink;
+                }
+
+                if root.composition != "": comp-box := Rectangle {
+                    x: query-lbl.width;
+                    y: 0px;
+                    width: min(max(0px, parent.width - self.x), comp-lbl.preferred-width);
+                    height: parent.height;
+                    background: transparent;
+
+                    comp-lbl := KindleText {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        text: root.composition;
+                        color: KindleTheme.ink;
+                    }
+
+                    Rectangle {
+                        x: 0px;
+                        y: min(parent.height - 4px, (parent.height + comp-lbl.preferred-height) / 2 + 1px);
+                        width: parent.width;
+                        height: 1.5px;
+                        background: KindleTheme.ink;
+                    }
+                }
+
+                if root.editing: Rectangle {
+                    x: min(max(0px, parent.width - 2px), query-lbl.width + (root.composition != "" ? comp-measure.preferred-width : 0px) + 2px);
+                    y: (parent.height - (KindleTheme.scribe ? 24px : 20px)) / 2;
+                    width: 2px;
+                    height: KindleTheme.scribe ? 24px : 20px;
+                    background: KindleTheme.ink;
+                    accessible-role: none;
+                }
+
+                comp-measure := KindleText {
+                    visible: false;
+                    text: root.composition;
+                }
             }
 
             TouchArea {
                 x: 0px;
                 y: 0px;
-                width: max(0px, parent.width - (root.query != "" ? KindleTheme.touch : 0px));
+                width: max(0px, parent.width - (root.has-text ? KindleTheme.touch : 0px));
                 height: parent.height;
                 clicked => { root.focus-input(); }
             }
 
-            if root.query != "": KindleIconButton {
+            if root.has-text: KindleIconButton {
                 x: parent.width - self.width;
                 y: 0px;
                 icon: "close";
@@ -99,8 +164,13 @@ export component KindleSearchBar inherits Rectangle {
         if root.show-search-button: KindleActionButton {
             text: root.search-label;
             primary: true;
-            enabled: root.query != "";
+            enabled: root.has-text;
             clicked => { root.submit(); }
+        }
+
+        if root.trailing-label != "": KindleInlineAction {
+            text: root.trailing-label;
+            clicked => { root.trailing-clicked(); }
         }
     }
 }
@@ -171,18 +241,21 @@ export component KindleTabStrip inherits Rectangle {
 
 export component KindleBookListRow inherits Rectangle {
     in property <image> cover;
+    in property <bool> show-cover: true;
+    in property <length> cover-width: KindleTheme.scribe ? 66px : 54px;
+    in property <length> cover-height: KindleTheme.scribe ? 92px : 76px;
+    in property <string> placeholder-text: root.title;
     in property <string> title: "";
     in property <string> subtitle: "";
     in property <string> meta: "";
     in property <string> badge: "";
     in property <string> action-label: "";
+    in property <length> trailing-slot-width: 0px;
     in property <bool> separator: true;
     callback clicked();
     callback action-clicked();
 
-    property <length> cover-w: KindleTheme.scribe ? 66px : 54px;
-    property <length> cover-h: KindleTheme.scribe ? 92px : 76px;
-    height: KindleTheme.scribe ? 116px : 96px;
+    height: max(KindleTheme.scribe ? 116px : 96px, root.show-cover ? root.cover-height + (KindleTheme.scribe ? 24px : 20px) : 0px);
     background: row-hit.pressed ? KindleTheme.pale : KindleTheme.paper;
     accessible-role: button;
     accessible-label: root.subtitle != "" ? root.title + " · " + root.subtitle : root.title;
@@ -198,9 +271,9 @@ export component KindleBookListRow inherits Rectangle {
         spacing: KindleTheme.scribe ? 16px : 12px;
         alignment: stretch;
 
-        Rectangle {
-            width: root.cover-w;
-            height: root.cover-h;
+        if root.show-cover: Rectangle {
+            width: root.cover-width;
+            height: root.cover-height;
             background: KindleTheme.pale;
             border-width: KindleTheme.rule-width;
             border-color: KindleTheme.ink;
@@ -220,7 +293,7 @@ export component KindleBookListRow inherits Rectangle {
                 y: 4px;
                 width: max(0px, parent.width - 8px);
                 height: max(0px, parent.height - 8px);
-                text: root.title;
+                text: root.placeholder-text;
                 font-size: KindleTheme.meta-size;
                 wrap: word-wrap;
                 horizontal-alignment: center;
@@ -279,12 +352,16 @@ export component KindleBookListRow inherits Rectangle {
                 clicked => { root.action-clicked(); }
             }
         }
+
+        @children
     }
+
+    property <length> reserved-right: root.trailing-slot-width + (root.action-label != "" ? (KindleTheme.scribe ? 120px : 96px) : 0px);
 
     row-hit := TouchArea {
         x: 0px;
         y: 0px;
-        width: root.action-label != "" ? max(0px, parent.width - (KindleTheme.scribe ? 120px : 96px)) : parent.width;
+        width: max(0px, parent.width - root.reserved-right);
         height: parent.height;
         clicked => { root.clicked(); }
     }
@@ -299,21 +376,24 @@ export component KindleBookListRow inherits Rectangle {
 }
 
 export component KindleWaitingIndicator inherits Rectangle {
+    // Negative `step` renders an idle/paused indicator with all cells unfilled.
     in property <int> step: 0;
     in property <length> block-size: KindleTheme.scribe ? 14px : 12px;
+    in property <length> cell-width: root.block-size;
+    in property <length> cell-height: root.block-size;
     in property <length> gap: 10px;
 
-    property <int> active-slot: mod(max(0, root.step), 4);
-    width: root.block-size * 4 + root.gap * 3;
-    height: root.block-size;
+    property <int> active-slot: root.step < 0 ? -1 : mod(root.step, 4);
+    width: root.cell-width * 4 + root.gap * 3;
+    height: root.cell-height;
     background: transparent;
     accessible-role: none;
 
     for idx in 4: Rectangle {
-        x: idx * (root.block-size + root.gap);
+        x: idx * (root.cell-width + root.gap);
         y: 0px;
-        width: root.block-size;
-        height: root.block-size;
+        width: root.cell-width;
+        height: root.cell-height;
         border-width: 1.5px;
         border-color: KindleTheme.ink;
         background: idx == root.active-slot ? KindleTheme.ink : KindleTheme.paper;
@@ -321,9 +401,14 @@ export component KindleWaitingIndicator inherits Rectangle {
 }
 
 export component KindleDownloadRow inherits Rectangle {
+    in property <image> cover;
+    in property <bool> show-cover: false;
     in property <string> title: "";
+    in property <string> subtitle: "";
     in property <string> status: "";
     in property <float> progress: 0;
+    in property <bool> show-progress: true;
+    in property <bool> selected: false;
     in property <string> action-label: "";
     in property <string> remove-label: "";
     in property <bool> separator: true;
@@ -331,7 +416,7 @@ export component KindleDownloadRow inherits Rectangle {
     callback remove-clicked();
 
     height: KindleTheme.scribe ? 92px : 80px;
-    background: KindleTheme.paper;
+    background: root.selected ? KindleTheme.pale : KindleTheme.paper;
 
     HorizontalLayout {
         x: 0px;
@@ -341,9 +426,43 @@ export component KindleDownloadRow inherits Rectangle {
         spacing: 12px;
         alignment: stretch;
 
+        if root.show-cover: Rectangle {
+            width: KindleTheme.scribe ? 52px : 44px;
+            Rectangle {
+                x: 0px;
+                y: (parent.height - self.height) / 2;
+                width: parent.width;
+                height: KindleTheme.scribe ? 72px : 60px;
+                border-width: KindleTheme.rule-width;
+                border-color: KindleTheme.ink;
+                background: KindleTheme.pale;
+                clip: true;
+
+                if root.cover.width > 0: Image {
+                    x: 1px;
+                    y: 1px;
+                    width: max(0px, parent.width - 2px);
+                    height: max(0px, parent.height - 2px);
+                    source: root.cover;
+                    image-fit: ImageFit.cover;
+                    accessible-role: none;
+                }
+                if root.cover.width == 0: KindleCaption {
+                    x: 2px;
+                    y: 2px;
+                    width: max(0px, parent.width - 4px);
+                    height: max(0px, parent.height - 4px);
+                    text: root.title;
+                    font-size: 10px;
+                    wrap: word-wrap;
+                    horizontal-alignment: center;
+                }
+            }
+        }
+
         VerticalLayout {
             horizontal-stretch: 1;
-            spacing: 6px;
+            spacing: 4px;
             alignment: center;
 
             HorizontalLayout {
@@ -360,7 +479,12 @@ export component KindleDownloadRow inherits Rectangle {
                 }
             }
 
-            KindleProgressTrack {
+            if root.subtitle != "": KindleCaption {
+                text: root.subtitle;
+                font-size: KindleTheme.meta-size;
+            }
+
+            if root.show-progress: KindleProgressTrack {
                 value: root.progress;
             }
         }

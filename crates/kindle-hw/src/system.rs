@@ -7,11 +7,36 @@ use std::io::{self, Read};
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Configuration for [`bounded_command_with_options`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BoundedCommandOptions {
+    /// Maximum stdout bytes accepted from the child process.
+    pub max_output_bytes: usize,
+    /// When `true`, exceeding `max_output_bytes` kills the child and returns
+    /// `ErrorKind::InvalidData` instead of truncating.
+    pub reject_on_overflow: bool,
+    /// When `true`, places the child into its own process group (`setpgid(0, 0)`)
+    /// and sends `SIGKILL` to the entire process group on timeout, cancellation,
+    /// or output overflow so descendant processes are cleaned up too.
+    pub kill_process_group: bool,
+}
+
+impl Default for BoundedCommandOptions {
+    fn default() -> Self {
+        Self {
+            max_output_bytes: MAX_COMMAND_OUTPUT_BYTES,
+            reject_on_overflow: false,
+            kill_process_group: false,
+        }
+    }
+}
 
 /// Format the current local wall-clock time as `"HH:MM"` using `localtime_r`
 /// without pulling in any external date/time crate.
@@ -36,21 +61,40 @@ pub fn format_local_hhmm() -> Option<String> {
     ))
 }
 
-/// Return available unprivileged free bytes on the filesystem containing `path`
-/// (for example `/mnt/us`), or `0` if `statvfs` fails.
-pub fn filesystem_free_bytes(path: &Path) -> u64 {
-    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
-        return 0;
-    };
+/// Fallible `statvfs` query returning available unprivileged free bytes on the
+/// filesystem containing `path` (for example `/mnt/us`).
+pub fn filesystem_free_bytes_checked(path: &Path) -> io::Result<u64> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
     let mut stat = mem::MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: `cpath` is NUL-terminated and `stat` is valid stack storage.
     if unsafe { libc::statvfs(cpath.as_ptr(), stat.as_mut_ptr()) } == 0 {
         // SAFETY: `statvfs` succeeded and initialized all fields.
         let stat = unsafe { stat.assume_init() };
-        (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64)
+        Ok((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
     } else {
-        0
+        Err(io::Error::last_os_error())
     }
+}
+
+/// Return available unprivileged free bytes on the filesystem containing `path`
+/// (for example `/mnt/us`), or `0` if `statvfs` fails.
+pub fn filesystem_free_bytes(path: &Path) -> u64 {
+    filesystem_free_bytes_checked(path).unwrap_or(0)
+}
+
+fn terminate_child(child: &mut Child, kill_process_group: bool) {
+    if kill_process_group {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // SAFETY: child was spawned in its own process group (`pgid == pid`).
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Execute a device helper command (such as `lipc-get-prop`) with a hard wall
@@ -62,12 +106,41 @@ pub fn bounded_command(
     timeout: Duration,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<String> {
-    let mut child = Command::new(program)
-        .args(args)
+    bounded_command_with_options(
+        program,
+        args,
+        timeout,
+        BoundedCommandOptions::default(),
+        cancelled,
+    )
+}
+
+/// Execute a command with configurable output-ceiling rejection and optional
+/// process-group descendant cleanup.
+pub fn bounded_command_with_options(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    options: BoundedCommandOptions,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+    if options.kill_process_group {
+        // SAFETY: `setpgid` is async-signal-safe per POSIX.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn()?;
     let mut stdout = child
         .stdout
         .take()
@@ -78,8 +151,7 @@ pub fn bounded_command(
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         let err = io::Error::last_os_error();
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_child(&mut child, options.kill_process_group);
         return Err(err);
     }
 
@@ -87,53 +159,67 @@ pub fn bounded_command(
     let mut output = Vec::new();
     let mut buf = [0u8; 1024];
 
+    let drain = |stdout: &mut std::process::ChildStdout,
+                 output: &mut Vec<u8>,
+                 buf: &mut [u8; 1024]|
+     -> io::Result<bool> {
+        loop {
+            match stdout.read(buf) {
+                Ok(0) => return Ok(false),
+                Ok(n) => {
+                    let remaining = options.max_output_bytes.saturating_sub(output.len());
+                    if n > remaining && options.reject_on_overflow {
+                        return Ok(true);
+                    }
+                    let take = n.min(remaining);
+                    output.extend_from_slice(&buf[..take]);
+                    if output.len() >= options.max_output_bytes && !options.reject_on_overflow {
+                        return Ok(false);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    };
+
     loop {
         if cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child, options.kill_process_group);
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 format!("{program} cancelled"),
             ));
         }
 
-        // Drain whatever is currently readable without blocking.
-        loop {
-            match stdout.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let take = n.min(MAX_COMMAND_OUTPUT_BYTES.saturating_sub(output.len()));
-                    output.extend_from_slice(&buf[..take]);
-                    if output.len() >= MAX_COMMAND_OUTPUT_BYTES {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(e);
-                }
+        match drain(&mut stdout, &mut output, &mut buf) {
+            Ok(true) => {
+                terminate_child(&mut child, options.kill_process_group);
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{program} output exceeded {} bytes",
+                        options.max_output_bytes
+                    ),
+                ));
+            }
+            Ok(false) => {}
+            Err(e) => {
+                terminate_child(&mut child, options.kill_process_group);
+                return Err(e);
             }
         }
 
         if let Some(status) = child.try_wait()? {
-            // One final non-blocking drain after child exit.
-            loop {
-                match stdout.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        let take = n.min(MAX_COMMAND_OUTPUT_BYTES.saturating_sub(output.len()));
-                        output.extend_from_slice(&buf[..take]);
-                        if output.len() >= MAX_COMMAND_OUTPUT_BYTES {
-                            break;
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
+            if let Ok(true) = drain(&mut stdout, &mut output, &mut buf) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{program} output exceeded {} bytes",
+                        options.max_output_bytes
+                    ),
+                ));
             }
             if !status.success() {
                 return Err(io::Error::other(format!("{program} exited with {status}")));
@@ -144,8 +230,7 @@ pub fn bounded_command(
 
         let now = Instant::now();
         if now >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child, options.kill_process_group);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("{program} timed out"),
@@ -293,7 +378,9 @@ mod tests {
         assert_eq!(hhmm.len(), 5);
         assert_eq!(&hhmm[2..3], ":");
         assert!(filesystem_free_bytes(Path::new("/")) > 0);
+        assert!(filesystem_free_bytes_checked(Path::new("/")).unwrap() > 0);
         assert_eq!(filesystem_free_bytes(Path::new("/nonexistent-kindle-path")), 0);
+        assert!(filesystem_free_bytes_checked(Path::new("/nonexistent-kindle-path")).is_err());
     }
 
     #[test]
@@ -316,6 +403,50 @@ mod tests {
             c.load(Ordering::Relaxed)
         });
         assert_eq!(interrupted.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn bounded_command_with_options_rejects_overflow_and_kills_process_group() {
+        let opts = BoundedCommandOptions {
+            max_output_bytes: 8,
+            reject_on_overflow: true,
+            kill_process_group: true,
+        };
+        let err = bounded_command_with_options(
+            "sh",
+            &["-c", "printf '0123456789abcdef'"],
+            Duration::from_secs(2),
+            opts,
+            || false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Spawn a child + grandchild sleeper in an isolated process group,
+        // time out, and verify the grandchild was terminated too.
+        let pid_file = std::env::temp_dir().join(format!(
+            "kindle-hw-pgid-{}.pid",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pid_file);
+        let script = format!("sleep 30 & echo $! > '{}' ; wait", pid_file.display());
+        let timed = bounded_command_with_options(
+            "sh",
+            &["-c", &script],
+            Duration::from_millis(120),
+            opts,
+            || false,
+        );
+        assert_eq!(timed.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        if let Ok(text) = std::fs::read_to_string(&pid_file) {
+            if let Ok(gpid) = text.trim().parse::<libc::pid_t>() {
+                // Give kernel a brief moment to reap the killed grandchild.
+                std::thread::sleep(Duration::from_millis(30));
+                let alive = unsafe { libc::kill(gpid, 0) } == 0;
+                assert!(!alive, "grandchild pid {gpid} should have been killed");
+            }
+        }
+        let _ = std::fs::remove_file(&pid_file);
     }
 
     #[test]
