@@ -1,3 +1,7 @@
+[workspace]
+resolver = "3"
+members = [".", "ui/crate"]
+
 [package]
 name = "my-kindle-app"
 version = "0.1.0"
@@ -16,6 +20,7 @@ kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
 kindle-imaging = { path = "third_party/kindle-dev-kit/crates/kindle-imaging", features = ["c-neon"] }
 kindle-ime = { path = "third_party/kindle-dev-kit/crates/kindle-ime" }
 kindle-text-layout = { path = "third_party/kindle-dev-kit/crates/kindle-text-layout" }
+my-kindle-app-ui = { path = "ui/crate" }
 slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -23,7 +28,6 @@ slint-backend-kindle = { path = "third_party/kindle-dev-kit/crates/slint-backend
 
 [build-dependencies]
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
-slint-build = "=1.17.1"
 
 [dev-dependencies]
 kindle-ui-harness = { path = "third_party/kindle-dev-kit/crates/kindle-ui-harness" }
@@ -55,6 +59,16 @@ opt-level = 3
 inherits = "release"
 lto = "thin"
 codegen-units = 1
+
+# Skip heavy LLVM optimization on the generated Slint UI glue crate during day-to-day
+# iteration while keeping hot software-rendering/imaging crates at `opt-level = 3`.
+# Use `opt-level = 1` if you want smaller dev binaries at a modest compile-time cost.
+[profile.release-fast.package.my-kindle-app-ui]
+opt-level = 0
+
+[profile.dev]
+debug = 0
+incremental = true
 
 [patch.crates-io]
 i-slint-renderer-software = { path = "third_party/kindle-dev-kit/vendor/i-slint-renderer-software" }

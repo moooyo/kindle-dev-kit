@@ -10,9 +10,15 @@ bloat and standard `test-env` / physical Kindle tooling.
    ```sh
    git submodule add https://github.com/moooyo/kindle-dev-kit.git third_party/kindle-dev-kit
    ```
-2. Adapt `Cargo.toml.example` and `build.rs.example` to your app name and reader
-   layer (`@kindle-ui/reader/text` for text apps or `@kindle-ui/reader/comic`
-   for comic apps — Slint tree-shakes unused layers at compile time).
+2. Adapt `Cargo.toml.example`, `build.rs.example`, and the dedicated UI crate
+   under `ui/crate/` (`Cargo.toml.example`, `build.rs.example`, `src/lib.rs`) to
+   your app name and reader layer (`@kindle-ui/reader/text` for text apps or
+   `@kindle-ui/reader/comic` for comic apps — Slint tree-shakes unused layers at
+   compile time). Keeping Slint compilation in `ui/crate` avoids recompiling the
+   generated UI module on Rust logic edits, and
+   `[profile.release-fast.package.<app>-ui] opt-level = 0` skips heavy LLVM
+   optimization on UI glue code during day-to-day iteration while hot rendering
+   and imaging crates remain at `opt-level = 3`.
 3. Copy `scripts/kindle_device_lock.py` to serialize all physical Kindle access
    through `third_party/kindle-dev-kit/tools/device_lock.py`
    (`/var/lib/kindle-physical/device.lock` via kernel-blocking `flock(2)`).

@@ -1,11 +1,12 @@
-use std::{collections::HashMap, path::PathBuf};
+// Root crate `build.rs` example for non-UI build steps (for example staging
+// bundled OTF fonts with `build_fonts_helper.rs`).
+//
+// Compile `.slint` sources inside the dedicated `ui/crate` workspace member
+// (`ui/crate/build.rs.example`) so editing application Rust code under `src/`
+// never recompiles the generated Slint module.
 
 fn main() {
-    let ui_kit = PathBuf::from("third_party/kindle-dev-kit/ui");
-    println!("cargo:rerun-if-changed={}", ui_kit.display());
-    println!("cargo:rerun-if-changed=ui");
-
-    let config = slint_build::CompilerConfiguration::new()
-        .with_library_paths(HashMap::from([("kindle-ui".to_string(), ui_kit)]));
-    slint_build::compile_with_config("ui/app.slint", config).expect("Compile Slint UI");
+    // Example: emit per-file rerun hints for bundled font archives and stage
+    // them into `OUT_DIR` via `write_if_changed` from `build_fonts_helper.rs`.
+    println!("cargo:rerun-if-changed=build.rs");
 }
