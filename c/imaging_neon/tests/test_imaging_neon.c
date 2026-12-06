@@ -44,6 +44,58 @@ int main(void) {
         assert(q8out[x] == exp);
     }
 
+    /* 2b. Q15->Q7 vertical + pack4 + 4-row parallel horizontal Q15 filter */
+    uint16_t q15w[3] = {8192, 16384, 8192};
+    uint16_t vr0[20], vr1[20], vr2[20], vr3[20];
+    kindle_neon_vert_q15_to_q7_strided(vr0, rows, 20, 20, q15w, 3);
+    for (size_t x = 0; x < 20; ++x) {
+        uint32_t sum = (uint32_t)rows[x] * 8192u + (uint32_t)rows[20 + x] * 16384u +
+                       (uint32_t)rows[40 + x] * 8192u;
+        assert(vr0[x] == (uint16_t)((sum + 128u) >> 8));
+        vr1[x] = (uint16_t)((x * 131u) & 0x7fffu);
+        vr2[x] = (uint16_t)((255u - (x * 7u)) << 7);
+        vr3[x] = (uint16_t)(255u << 7);
+    }
+    uint16_t packed4[4 * 20];
+    kindle_neon_pack4_u16(packed4, vr0, vr1, vr2, vr3, 20);
+    for (size_t x = 0; x < 20; ++x) {
+        assert(packed4[4 * x] == vr0[x]);
+        assert(packed4[4 * x + 1] == vr1[x]);
+        assert(packed4[4 * x + 2] == vr2[x]);
+        assert(packed4[4 * x + 3] == vr3[x]);
+    }
+    for (size_t k = 2; k <= 4; ++k) {
+        uint32_t firsts[15];
+        uint16_t hweights[15 * 4];
+        for (size_t x = 0; x < 15; ++x) {
+            firsts[x] = (uint32_t)(x % (20 - k));
+            uint32_t rem = 32768u;
+            for (size_t t = 0; t + 1 < k; ++t) {
+                uint16_t w = (uint16_t)(32768u / k);
+                hweights[x * k + t] = w;
+                rem -= w;
+            }
+            hweights[x * k + (k - 1)] = (uint16_t)rem;
+        }
+        uint8_t o0[15], o1[15], o2[15], o3[15];
+        kindle_neon_horiz_q15_4rows(o0, o1, o2, o3, packed4, 15, firsts, hweights, k);
+        const uint16_t *vrs[4] = {vr0, vr1, vr2, vr3};
+        uint8_t *outs[4] = {o0, o1, o2, o3};
+        for (size_t x = 0; x < 15; ++x) {
+            for (size_t r = 0; r < 4; ++r) {
+                uint32_t acc = 0;
+                for (size_t t = 0; t < k; ++t) {
+                    acc += (uint32_t)vrs[r][firsts[x] + t] * (uint32_t)hweights[x * k + t];
+                }
+                uint32_t expected = (acc + (1u << 21)) >> 22;
+                if (expected > 255u) expected = 255u;
+                assert(outs[r][x] == (uint8_t)expected);
+            }
+            /* vr3 is constant 255<<7 and weights sum to 32768 => exact 255 */
+            assert(o3[x] == 255);
+        }
+    }
+
     /* 3. Margin scanner & gray8->rgb8 */
     uint8_t line[37];
     memset(line, 250, sizeof(line));

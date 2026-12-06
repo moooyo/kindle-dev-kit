@@ -206,6 +206,161 @@ struct HorizTap {
     len: usize,
 }
 
+#[derive(Clone, Copy)]
+struct FixedTap<const K: usize> {
+    first: u32,
+    w: [u16; K],
+}
+
+fn build_fixed_taps<const K: usize>(
+    taps: &[HorizTap],
+    weights: &[u16],
+    cw: usize,
+) -> Vec<FixedTap<K>> {
+    let mut out = Vec::with_capacity(taps.len());
+    for tap in taps {
+        debug_assert!(tap.len <= K);
+        let mut first = tap.first;
+        let mut shift = 0usize;
+        if first + K > cw {
+            let new_first = cw - K;
+            shift = first - new_first;
+            first = new_first;
+        }
+        let mut w = [0u16; K];
+        w[shift..shift + tap.len].copy_from_slice(&weights[tap.offset..tap.offset + tap.len]);
+        out.push(FixedTap {
+            first: first as u32,
+            w,
+        });
+    }
+    out
+}
+
+#[inline]
+fn pack4_rows(
+    r0: &[u16],
+    r1: &[u16],
+    r2: &[u16],
+    r3: &[u16],
+    packed: &mut [[u16; 4]],
+) {
+    for ((((dst, &a), &b), &c), &d) in packed.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3) {
+        *dst = [a, b, c, d];
+    }
+}
+
+#[inline]
+fn horiz_fixed_4rows<const K: usize>(
+    packed: &[[u16; 4]],
+    taps: &[FixedTap<K>],
+    o0: &mut [u8],
+    o1: &mut [u8],
+    o2: &mut [u8],
+    o3: &mut [u8],
+) {
+    for ((((d0, d1), d2), d3), tap) in o0
+        .iter_mut()
+        .zip(o1.iter_mut())
+        .zip(o2.iter_mut())
+        .zip(o3.iter_mut())
+        .zip(taps)
+    {
+        let f = tap.first as usize;
+        let window = &packed[f..f + K];
+        let mut a0 = 0u32;
+        let mut a1 = 0u32;
+        let mut a2 = 0u32;
+        let mut a3 = 0u32;
+        for t in 0..K {
+            let w = u32::from(tap.w[t]);
+            let s = window[t];
+            a0 += u32::from(s[0]) * w;
+            a1 += u32::from(s[1]) * w;
+            a2 += u32::from(s[2]) * w;
+            a3 += u32::from(s[3]) * w;
+        }
+        *d0 = finish_horizontal_u8(a0);
+        *d1 = finish_horizontal_u8(a1);
+        *d2 = finish_horizontal_u8(a2);
+        *d3 = finish_horizontal_u8(a3);
+    }
+}
+
+#[inline]
+fn horiz_fixed_1row<const K: usize>(
+    v_row: &[u16],
+    taps: &[FixedTap<K>],
+    out_row: &mut [u8],
+) {
+    for (out_px, tap) in out_row.iter_mut().zip(taps) {
+        let f = tap.first as usize;
+        let window = &v_row[f..f + K];
+        let mut total = 0u32;
+        for t in 0..K {
+            total += u32::from(window[t]) * u32::from(tap.w[t]);
+        }
+        *out_px = finish_horizontal_u8(total);
+    }
+}
+
+#[inline]
+fn horiz_var_4rows(
+    packed: &[[u16; 4]],
+    taps: &[HorizTap],
+    h_weights: &[u16],
+    o0: &mut [u8],
+    o1: &mut [u8],
+    o2: &mut [u8],
+    o3: &mut [u8],
+) {
+    for (x, tap) in taps.iter().enumerate() {
+        let weights = &h_weights[tap.offset..tap.offset + tap.len];
+        let samples = &packed[tap.first..tap.first + tap.len];
+        let mut acc = [0u32; 4];
+        for (s, &w) in samples.iter().zip(weights) {
+            let w32 = u32::from(w);
+            acc[0] += u32::from(s[0]) * w32;
+            acc[1] += u32::from(s[1]) * w32;
+            acc[2] += u32::from(s[2]) * w32;
+            acc[3] += u32::from(s[3]) * w32;
+        }
+        o0[x] = finish_horizontal_u8(acc[0]);
+        o1[x] = finish_horizontal_u8(acc[1]);
+        o2[x] = finish_horizontal_u8(acc[2]);
+        o3[x] = finish_horizontal_u8(acc[3]);
+    }
+}
+
+#[inline]
+fn horiz_var_1row(
+    v_row: &[u16],
+    taps: &[HorizTap],
+    h_weights: &[u16],
+    out_row: &mut [u8],
+) {
+    for (out_px, tap) in out_row.iter_mut().zip(taps) {
+        let weights = &h_weights[tap.offset..tap.offset + tap.len];
+        let samples = &v_row[tap.first..tap.first + tap.len];
+        let mut sum = 0u32;
+        for (&s, &w) in samples.iter().zip(weights) {
+            sum += u32::from(s) * u32::from(w);
+        }
+        *out_px = finish_horizontal_u8(sum);
+    }
+}
+
+enum HorizPlan {
+    Fixed1(Vec<FixedTap<1>>),
+    Fixed2(Vec<FixedTap<2>>),
+    Fixed3(Vec<FixedTap<3>>),
+    Fixed4(Vec<FixedTap<4>>),
+    Var {
+        taps: Vec<HorizTap>,
+        weights: Vec<u16>,
+    },
+}
+
 /// Resize a Gray8 buffer crop using fast exact-sum Q15 Triangle filtering.
 pub fn resize_gray_triangle_q15(
     src: &[u8],
@@ -302,11 +457,13 @@ pub fn resize_gray_triangle_q15_fused<E>(
     let mut h_weights = Vec::with_capacity(dw.saturating_mul(max_h_taps.min(8)));
     let mut w_tmp = Vec::with_capacity(max_h_taps);
     let mut f_scratch = Vec::with_capacity(max_h_taps);
+    let mut observed_max_taps = 0usize;
     for x in 0..dst_width {
         if x % 256 == 0 {
             check_cancel().map_err(Err)?;
         }
         let first = horizontal.weights(x, &mut w_tmp, &mut f_scratch);
+        observed_max_taps = observed_max_taps.max(w_tmp.len());
         let offset = h_weights.len();
         h_weights.extend_from_slice(&w_tmp);
         h_taps.push(HorizTap {
@@ -316,10 +473,64 @@ pub fn resize_gray_triangle_q15_fused<E>(
         });
     }
 
-    let mut v_row = vec![0u16; cw];
+    let plan = match observed_max_taps {
+        1 if cw >= 1 => HorizPlan::Fixed1(build_fixed_taps::<1>(&h_taps, &h_weights, cw)),
+        2 if cw >= 2 => HorizPlan::Fixed2(build_fixed_taps::<2>(&h_taps, &h_weights, cw)),
+        3 if cw >= 3 => HorizPlan::Fixed3(build_fixed_taps::<3>(&h_taps, &h_weights, cw)),
+        4 if cw >= 4 => HorizPlan::Fixed4(build_fixed_taps::<4>(&h_taps, &h_weights, cw)),
+        _ => HorizPlan::Var {
+            taps: h_taps,
+            weights: h_weights,
+        },
+    };
+
+    let mut v_rows = [
+        vec![0u16; cw],
+        vec![0u16; cw],
+        vec![0u16; cw],
+        vec![0u16; cw],
+    ];
+    let mut v_packed = vec![[0u16; 4]; cw];
     let mut v_acc = Vec::new();
-    let mut out_row = vec![0u8; dw];
-    for y in 0..dst_height {
+    let mut out_rows = [
+        vec![0u8; dw],
+        vec![0u8; dw],
+        vec![0u8; dw],
+        vec![0u8; dw],
+    ];
+
+    let mut y = 0u32;
+    while y + 4 <= dst_height {
+        if y % CANCEL_ROW_STRIDE == 0 {
+            check_cancel().map_err(Err)?;
+        }
+        for r in 0..4usize {
+            let first = vertical.weights(y + r as u32, &mut w_tmp, &mut f_scratch);
+            let src_start = (crop_y + first) * stride + crop_x;
+            if w_tmp.len() > 3 && v_acc.len() < cw {
+                v_acc.resize(cw, 0);
+            }
+            write_vertical_row(src, stride, src_start, &w_tmp, &mut v_acc, &mut v_rows[r]);
+        }
+        pack4_rows(&v_rows[0], &v_rows[1], &v_rows[2], &v_rows[3], &mut v_packed);
+
+        let [o0, o1, o2, o3] = &mut out_rows;
+        match &plan {
+            HorizPlan::Fixed1(taps) => horiz_fixed_4rows(&v_packed, taps, o0, o1, o2, o3),
+            HorizPlan::Fixed2(taps) => horiz_fixed_4rows(&v_packed, taps, o0, o1, o2, o3),
+            HorizPlan::Fixed3(taps) => horiz_fixed_4rows(&v_packed, taps, o0, o1, o2, o3),
+            HorizPlan::Fixed4(taps) => horiz_fixed_4rows(&v_packed, taps, o0, o1, o2, o3),
+            HorizPlan::Var { taps, weights } => {
+                horiz_var_4rows(&v_packed, taps, weights, o0, o1, o2, o3)
+            }
+        }
+        for r in 0..4usize {
+            on_row(y as usize + r, &out_rows[r]);
+        }
+        y += 4;
+    }
+
+    while y < dst_height {
         if y % CANCEL_ROW_STRIDE == 0 {
             check_cancel().map_err(Err)?;
         }
@@ -328,32 +539,18 @@ pub fn resize_gray_triangle_q15_fused<E>(
         if w_tmp.len() > 3 && v_acc.len() < cw {
             v_acc.resize(cw, 0);
         }
-        write_vertical_row(src, stride, src_start, &w_tmp, &mut v_acc, &mut v_row);
-
-        for (out_px, tap) in out_row.iter_mut().zip(&h_taps) {
-            let weights = &h_weights[tap.offset..tap.offset + tap.len];
-            let samples = &v_row[tap.first..tap.first + tap.len];
-            let total = match (samples, weights) {
-                ([s0], [w0]) => u32::from(*s0) * u32::from(*w0),
-                ([s0, s1], [w0, w1]) => {
-                    u32::from(*s0) * u32::from(*w0) + u32::from(*s1) * u32::from(*w1)
-                }
-                ([s0, s1, s2], [w0, w1, w2]) => {
-                    u32::from(*s0) * u32::from(*w0)
-                        + u32::from(*s1) * u32::from(*w1)
-                        + u32::from(*s2) * u32::from(*w2)
-                }
-                _ => {
-                    let mut sum = 0u32;
-                    for (&s, &w) in samples.iter().zip(weights) {
-                        sum += u32::from(s) * u32::from(w);
-                    }
-                    sum
-                }
-            };
-            *out_px = finish_horizontal_u8(total);
+        write_vertical_row(src, stride, src_start, &w_tmp, &mut v_acc, &mut v_rows[0]);
+        match &plan {
+            HorizPlan::Fixed1(taps) => horiz_fixed_1row(&v_rows[0], taps, &mut out_rows[0]),
+            HorizPlan::Fixed2(taps) => horiz_fixed_1row(&v_rows[0], taps, &mut out_rows[0]),
+            HorizPlan::Fixed3(taps) => horiz_fixed_1row(&v_rows[0], taps, &mut out_rows[0]),
+            HorizPlan::Fixed4(taps) => horiz_fixed_1row(&v_rows[0], taps, &mut out_rows[0]),
+            HorizPlan::Var { taps, weights } => {
+                horiz_var_1row(&v_rows[0], taps, weights, &mut out_rows[0])
+            }
         }
-        on_row(y as usize, &out_row);
+        on_row(y as usize, &out_rows[0]);
+        y += 1;
     }
 
     check_cancel().map_err(Err)
@@ -448,5 +645,47 @@ mod tests {
             |_, _| {},
         );
         assert_eq!(cancelled, Err(Err("stop")));
+    }
+
+    #[test]
+    fn q15_triangle_4row_fixed_and_variable_taps_match_scalar_reference() {
+        let (sw, sh) = (97u32, 61u32);
+        let src: Vec<u8> = (0..(sw * sh) as usize)
+            .map(|i| ((i * 53 + 11) & 0xff) as u8)
+            .collect();
+        // Cover upscaling (K=2), mild downscale (K=3), 1.6x (K=4), heavy 4x (Var K>4),
+        // and odd heights (1, 3, 5, 19) to exercise both 4-row batches and tail rows.
+        for (dw, dh) in [(131, 19), (81, 51), (59, 37), (23, 13), (81, 1), (81, 3), (81, 5)] {
+            let out = resize_gray_triangle_q15(&src, sw, sh, SourceRect::full(sw, sh), dw, dh)
+                .unwrap();
+            let v_axis = Axis::new(sh, dh);
+            let h_axis = Axis::new(sw, dw);
+            let mut w_tmp = Vec::new();
+            let mut f_tmp = Vec::new();
+            for y in 0..dh {
+                let vf = v_axis.weights(y, &mut w_tmp, &mut f_tmp);
+                let mut vrow = vec![0u16; sw as usize];
+                for x in 0..sw as usize {
+                    let mut sum = 0u32;
+                    for (t, &w) in w_tmp.iter().enumerate() {
+                        sum += u32::from(src[(vf + t) * sw as usize + x]) * u32::from(w);
+                    }
+                    vrow[x] = ((sum + VERT_ROUND) >> VERT_SHIFT) as u16;
+                }
+                for x in 0..dw {
+                    let hf = h_axis.weights(x, &mut w_tmp, &mut f_tmp);
+                    let mut total = 0u32;
+                    for (t, &w) in w_tmp.iter().enumerate() {
+                        total += u32::from(vrow[hf + t]) * u32::from(w);
+                    }
+                    let expected = finish_horizontal_u8(total);
+                    assert_eq!(
+                        out[(y * dw + x) as usize],
+                        expected,
+                        "mismatch at ({x},{y}) for {dw}x{dh}"
+                    );
+                }
+            }
+        }
     }
 }

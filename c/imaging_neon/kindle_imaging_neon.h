@@ -32,6 +32,35 @@ void kindle_neon_vert_q8_strided(uint16_t *out, const uint8_t *src,
                                  size_t width, size_t stride,
                                  const uint16_t *weights, size_t taps);
 
+/* Fixed-point Q15 (`sum(weights) == 32768`) strided vertical accumulation rounded
+ * to Q7 `u16`: `((sum_t src[t*stride + x] * weights[t] + 128) >> 8)`.
+ * Bit-identical to `kindle_imaging::triangle_q15` vertical resampling.
+ */
+void kindle_neon_vert_q15_to_q7_strided(uint16_t *out, const uint8_t *src,
+                                        size_t width, size_t stride,
+                                        const uint16_t *weights, size_t taps);
+
+/* Interleave 4 rows of `width` `u16` samples into contiguous 4-row tuples
+ * (`dst_packed4[4*x + r] = r_row[x]`) for cache-friendly SIMD horizontal filtering.
+ */
+void kindle_neon_pack4_u16(uint16_t *dst_packed4,
+                           const uint16_t *r0, const uint16_t *r1,
+                           const uint16_t *r2, const uint16_t *r3,
+                           size_t width);
+
+/* 4-row parallel fixed-tap Q15 horizontal filter reading interleaved Q7 tuples
+ * produced by `kindle_neon_pack4_u16` and emitting 4 output Gray8 rows:
+ * `out_r[x] = clamp_u8((sum_{t=0..fixed_taps} src_packed4[4*(first_offsets[x]+t)+r]
+ *                       * weights[fixed_taps*x + t] + (1<<21)) >> 22)`.
+ */
+void kindle_neon_horiz_q15_4rows(uint8_t *out0, uint8_t *out1,
+                                 uint8_t *out2, uint8_t *out3,
+                                 const uint16_t *src_packed4,
+                                 size_t dst_width,
+                                 const uint32_t *first_offsets,
+                                 const uint16_t *weights,
+                                 size_t fixed_taps);
+
 /* Find first index in `0..len` where `row[i] < threshold`, or `len` if none. */
 size_t kindle_neon_find_first_below(const uint8_t *row, size_t len, uint8_t threshold);
 

@@ -145,6 +145,200 @@ void kindle_neon_vert_q8_strided(uint16_t *restrict out, const uint8_t *restrict
     }
 }
 
+void kindle_neon_vert_q15_to_q7_strided(uint16_t *restrict out, const uint8_t *restrict src,
+                                        size_t width, size_t stride,
+                                        const uint16_t *restrict weights, size_t taps) {
+    if (taps == 0) {
+        for (size_t x = 0; x < width; ++x) out[x] = 0;
+        return;
+    }
+    size_t x = 0;
+#if KINDLE_HAS_NEON
+    for (; width - x >= 8; x += 8) {
+        uint16x8_t p0 = vmovl_u8(vld1_u8(src + x));
+        uint32x4_t lo = vmull_n_u16(vget_low_u16(p0), weights[0]);
+        uint32x4_t hi = vmull_n_u16(vget_high_u16(p0), weights[0]);
+        for (size_t t = 1; t < taps; ++t) {
+            uint16_t w = weights[t];
+            if (w == 0) continue;
+            uint16x8_t pt = vmovl_u8(vld1_u8(src + t * stride + x));
+            lo = vmlal_n_u16(lo, vget_low_u16(pt), w);
+            hi = vmlal_n_u16(hi, vget_high_u16(pt), w);
+        }
+        uint16x4_t rlo = vrshrn_n_u32(lo, 8);
+        uint16x4_t rhi = vrshrn_n_u32(hi, 8);
+        vst1q_u16(out + x, vcombine_u16(rlo, rhi));
+    }
+#endif
+    for (; x < width; ++x) {
+        uint32_t sum = 0;
+        for (size_t t = 0; t < taps; ++t) {
+            sum += (uint32_t)src[t * stride + x] * (uint32_t)weights[t];
+        }
+        out[x] = (uint16_t)((sum + 128u) >> 8);
+    }
+}
+
+void kindle_neon_pack4_u16(uint16_t *restrict dst_packed4,
+                           const uint16_t *restrict r0, const uint16_t *restrict r1,
+                           const uint16_t *restrict r2, const uint16_t *restrict r3,
+                           size_t width) {
+    size_t x = 0;
+#if KINDLE_HAS_NEON
+    for (; width - x >= 4; x += 4) {
+        uint16x4x4_t rows;
+        rows.val[0] = vld1_u16(r0 + x);
+        rows.val[1] = vld1_u16(r1 + x);
+        rows.val[2] = vld1_u16(r2 + x);
+        rows.val[3] = vld1_u16(r3 + x);
+        vst4_u16(dst_packed4 + 4 * x, rows);
+    }
+#endif
+    for (; x < width; ++x) {
+        dst_packed4[4 * x] = r0[x];
+        dst_packed4[4 * x + 1] = r1[x];
+        dst_packed4[4 * x + 2] = r2[x];
+        dst_packed4[4 * x + 3] = r3[x];
+    }
+}
+
+#if KINDLE_HAS_NEON
+static inline void store_q15_horiz_4(uint32x4_t acc,
+                                     uint8_t *out0, uint8_t *out1,
+                                     uint8_t *out2, uint8_t *out3,
+                                     size_t x) {
+    uint16x4_t q = vqmovn_u32(vrshrq_n_u32(acc, 22));
+    uint8x8_t px = vqmovn_u16(vcombine_u16(q, q));
+    out0[x] = vget_lane_u8(px, 0);
+    out1[x] = vget_lane_u8(px, 1);
+    out2[x] = vget_lane_u8(px, 2);
+    out3[x] = vget_lane_u8(px, 3);
+}
+#else
+static inline uint8_t finish_q15_horiz_u8(uint32_t total) {
+    uint32_t v = (total + (1u << 21)) >> 22;
+    return (uint8_t)(v > 255u ? 255u : v);
+}
+#endif
+
+void kindle_neon_horiz_q15_4rows(uint8_t *restrict out0, uint8_t *restrict out1,
+                                 uint8_t *restrict out2, uint8_t *restrict out3,
+                                 const uint16_t *restrict src_packed4,
+                                 size_t dst_width,
+                                 const uint32_t *restrict first_offsets,
+                                 const uint16_t *restrict weights,
+                                 size_t fixed_taps) {
+    if (fixed_taps == 0) {
+        for (size_t x = 0; x < dst_width; ++x) {
+            out0[x] = 0;
+            out1[x] = 0;
+            out2[x] = 0;
+            out3[x] = 0;
+        }
+        return;
+    }
+#if KINDLE_HAS_NEON
+    if (fixed_taps == 2) {
+        for (size_t x = 0; x < dst_width; ++x) {
+            const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
+            const uint16_t *wp = weights + x * 2u;
+            uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
+            acc = vmlal_n_u16(acc, vld1_u16(sp + 4), wp[1]);
+            store_q15_horiz_4(acc, out0, out1, out2, out3, x);
+        }
+        return;
+    }
+    if (fixed_taps == 3) {
+        for (size_t x = 0; x < dst_width; ++x) {
+            const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
+            const uint16_t *wp = weights + x * 3u;
+            uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
+            acc = vmlal_n_u16(acc, vld1_u16(sp + 4), wp[1]);
+            acc = vmlal_n_u16(acc, vld1_u16(sp + 8), wp[2]);
+            store_q15_horiz_4(acc, out0, out1, out2, out3, x);
+        }
+        return;
+    }
+    if (fixed_taps == 4) {
+        for (size_t x = 0; x < dst_width; ++x) {
+            const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
+            const uint16_t *wp = weights + x * 4u;
+            uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
+            acc = vmlal_n_u16(acc, vld1_u16(sp + 4), wp[1]);
+            acc = vmlal_n_u16(acc, vld1_u16(sp + 8), wp[2]);
+            acc = vmlal_n_u16(acc, vld1_u16(sp + 12), wp[3]);
+            store_q15_horiz_4(acc, out0, out1, out2, out3, x);
+        }
+        return;
+    }
+    for (size_t x = 0; x < dst_width; ++x) {
+        const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
+        const uint16_t *wp = weights + x * fixed_taps;
+        uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
+        for (size_t t = 1; t < fixed_taps; ++t) {
+            acc = vmlal_n_u16(acc, vld1_u16(sp + 4u * t), wp[t]);
+        }
+        store_q15_horiz_4(acc, out0, out1, out2, out3, x);
+    }
+#else
+    if (fixed_taps == 2) {
+        for (size_t x = 0; x < dst_width; ++x) {
+            const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
+            const uint32_t w0 = (uint32_t)weights[x * 2u];
+            const uint32_t w1 = (uint32_t)weights[x * 2u + 1u];
+            out0[x] = finish_q15_horiz_u8((uint32_t)sp[0] * w0 + (uint32_t)sp[4] * w1);
+            out1[x] = finish_q15_horiz_u8((uint32_t)sp[1] * w0 + (uint32_t)sp[5] * w1);
+            out2[x] = finish_q15_horiz_u8((uint32_t)sp[2] * w0 + (uint32_t)sp[6] * w1);
+            out3[x] = finish_q15_horiz_u8((uint32_t)sp[3] * w0 + (uint32_t)sp[7] * w1);
+        }
+        return;
+    }
+    if (fixed_taps == 3) {
+        for (size_t x = 0; x < dst_width; ++x) {
+            const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
+            const uint32_t w0 = (uint32_t)weights[x * 3u];
+            const uint32_t w1 = (uint32_t)weights[x * 3u + 1u];
+            const uint32_t w2 = (uint32_t)weights[x * 3u + 2u];
+            out0[x] = finish_q15_horiz_u8((uint32_t)sp[0] * w0 + (uint32_t)sp[4] * w1 + (uint32_t)sp[8] * w2);
+            out1[x] = finish_q15_horiz_u8((uint32_t)sp[1] * w0 + (uint32_t)sp[5] * w1 + (uint32_t)sp[9] * w2);
+            out2[x] = finish_q15_horiz_u8((uint32_t)sp[2] * w0 + (uint32_t)sp[6] * w1 + (uint32_t)sp[10] * w2);
+            out3[x] = finish_q15_horiz_u8((uint32_t)sp[3] * w0 + (uint32_t)sp[7] * w1 + (uint32_t)sp[11] * w2);
+        }
+        return;
+    }
+    if (fixed_taps == 4) {
+        for (size_t x = 0; x < dst_width; ++x) {
+            const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
+            const uint32_t w0 = (uint32_t)weights[x * 4u];
+            const uint32_t w1 = (uint32_t)weights[x * 4u + 1u];
+            const uint32_t w2 = (uint32_t)weights[x * 4u + 2u];
+            const uint32_t w3 = (uint32_t)weights[x * 4u + 3u];
+            out0[x] = finish_q15_horiz_u8((uint32_t)sp[0] * w0 + (uint32_t)sp[4] * w1 + (uint32_t)sp[8] * w2 + (uint32_t)sp[12] * w3);
+            out1[x] = finish_q15_horiz_u8((uint32_t)sp[1] * w0 + (uint32_t)sp[5] * w1 + (uint32_t)sp[9] * w2 + (uint32_t)sp[13] * w3);
+            out2[x] = finish_q15_horiz_u8((uint32_t)sp[2] * w0 + (uint32_t)sp[6] * w1 + (uint32_t)sp[10] * w2 + (uint32_t)sp[14] * w3);
+            out3[x] = finish_q15_horiz_u8((uint32_t)sp[3] * w0 + (uint32_t)sp[7] * w1 + (uint32_t)sp[11] * w2 + (uint32_t)sp[15] * w3);
+        }
+        return;
+    }
+    for (size_t x = 0; x < dst_width; ++x) {
+        const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
+        const uint16_t *wp = weights + x * fixed_taps;
+        uint32_t a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+        for (size_t t = 0; t < fixed_taps; ++t) {
+            uint32_t w = (uint32_t)wp[t];
+            a0 += (uint32_t)sp[4u * t] * w;
+            a1 += (uint32_t)sp[4u * t + 1u] * w;
+            a2 += (uint32_t)sp[4u * t + 2u] * w;
+            a3 += (uint32_t)sp[4u * t + 3u] * w;
+        }
+        out0[x] = finish_q15_horiz_u8(a0);
+        out1[x] = finish_q15_horiz_u8(a1);
+        out2[x] = finish_q15_horiz_u8(a2);
+        out3[x] = finish_q15_horiz_u8(a3);
+    }
+#endif
+}
+
 size_t kindle_neon_find_first_below(const uint8_t *row, size_t len, uint8_t threshold) {
     size_t x = 0;
 #if KINDLE_HAS_NEON
