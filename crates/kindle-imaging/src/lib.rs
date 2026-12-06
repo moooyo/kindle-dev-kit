@@ -54,4 +54,6 @@ pub use spatial_dither::{
     BAYER8_TABLES, BAYER8_THRESHOLDS, OFF_TABLE, SpatialDither, apply_spatial_dither,
     apply_spatial_dither_with_cancel, quantize_row_with_thresholds,
 };
-pub use triangle_q15::{SourceRect, resize_gray_triangle_q15, resize_gray_triangle_q15_fused};
+pub use triangle_q15::{
+    SourceRect, resize_gray_triangle_q15, resize_gray_triangle_q15_fused, using_c_neon_kernels,
+};

@@ -6,4 +6,14 @@ license = "MIT"
 publish = false
 description = "Zero-dependency Kindle E-ink grayscale conversion, memory-bounded CPU resizers, and spatial dithering"
 
+[features]
+default = []
+# Compile and statically link `c/imaging_neon/kindle_imaging_neon.c` (zero extra
+# Cargo dependencies) so `triangle_q15` dispatches vertical Q15->Q7, 4-row pack,
+# and 4-row fixed-tap horizontal filtering to the ARMv7 NEON C kernels.
+c-neon = []
+# Wire `triangle_q15` to the `kindle_neon_*` C symbols without compiling a
+# second copy of `kindle_imaging_neon.c` (for apps that already link it).
+c-neon-extern = []
+
 [dependencies]

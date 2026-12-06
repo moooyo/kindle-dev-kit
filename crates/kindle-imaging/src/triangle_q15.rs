@@ -9,6 +9,43 @@
 
 use crate::ImagingError;
 
+#[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+unsafe extern "C" {
+    fn kindle_neon_vert_q15_to_q7_strided(
+        out: *mut u16,
+        src: *const u8,
+        width: usize,
+        stride: usize,
+        weights: *const u16,
+        taps: usize,
+    );
+    fn kindle_neon_pack4_u16(
+        dst_packed4: *mut u16,
+        r0: *const u16,
+        r1: *const u16,
+        r2: *const u16,
+        r3: *const u16,
+        width: usize,
+    );
+    fn kindle_neon_horiz_q15_4rows(
+        out0: *mut u8,
+        out1: *mut u8,
+        out2: *mut u8,
+        out3: *mut u8,
+        src_packed4: *const u16,
+        dst_width: usize,
+        first_offsets: *const u32,
+        weights: *const u16,
+        fixed_taps: usize,
+    );
+}
+
+/// Returns `true` when `triangle_q15` is compiled with the `c-neon` or
+/// `c-neon-extern` C11/ARMv7 NEON kernel bridge enabled.
+pub const fn using_c_neon_kernels() -> bool {
+    cfg!(any(feature = "c-neon", feature = "c-neon-extern"))
+}
+
 const Q15_SCALE: u32 = 1 << 15;
 const VERT_ROUND: u32 = 1 << 7;
 const VERT_SHIFT: u32 = 8;
@@ -129,6 +166,30 @@ fn write_vertical_row(
     dst_q7: &mut [u16],
 ) {
     let width = dst_q7.len();
+    #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+    {
+        let _ = acc;
+        if weights.is_empty() {
+            dst_q7.fill(0);
+            return;
+        }
+        let needed = src_start + (weights.len() - 1) * src_stride + width;
+        assert!(needed <= src.len());
+        // SAFETY: `src` covers `weights.len()` strided rows of length `width`
+        // starting at `src_start`, and `dst_q7` has length `width`.
+        unsafe {
+            kindle_neon_vert_q15_to_q7_strided(
+                dst_q7.as_mut_ptr(),
+                src.as_ptr().add(src_start),
+                width,
+                src_stride,
+                weights.as_ptr(),
+                weights.len(),
+            );
+        }
+        return;
+    }
+    #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
     match weights {
         [w0] => {
             let row = &src[src_start..src_start + width];
@@ -206,18 +267,18 @@ struct HorizTap {
     len: usize,
 }
 
-#[derive(Clone, Copy)]
-struct FixedTap<const K: usize> {
-    first: u32,
-    w: [u16; K],
+struct FixedPlan {
+    firsts: Vec<u32>,
+    weights: Vec<u16>,
 }
 
-fn build_fixed_taps<const K: usize>(
+fn build_fixed_plan<const K: usize>(
     taps: &[HorizTap],
     weights: &[u16],
     cw: usize,
-) -> Vec<FixedTap<K>> {
-    let mut out = Vec::with_capacity(taps.len());
+) -> FixedPlan {
+    let mut firsts = Vec::with_capacity(taps.len());
+    let mut flat_w = Vec::with_capacity(taps.len() * K);
     for tap in taps {
         debug_assert!(tap.len <= K);
         let mut first = tap.first;
@@ -229,12 +290,13 @@ fn build_fixed_taps<const K: usize>(
         }
         let mut w = [0u16; K];
         w[shift..shift + tap.len].copy_from_slice(&weights[tap.offset..tap.offset + tap.len]);
-        out.push(FixedTap {
-            first: first as u32,
-            w,
-        });
+        firsts.push(first as u32);
+        flat_w.extend_from_slice(&w);
     }
-    out
+    FixedPlan {
+        firsts,
+        weights: flat_w,
+    }
 }
 
 #[inline]
@@ -245,6 +307,25 @@ fn pack4_rows(
     r3: &[u16],
     packed: &mut [[u16; 4]],
 ) {
+    #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+    {
+        let width = packed.len();
+        assert!(r0.len() >= width && r1.len() >= width && r2.len() >= width && r3.len() >= width);
+        // SAFETY: `packed` has layout `[u16; 4]` x `width` (`4 * width` contiguous u16s)
+        // and all 4 source slices have at least `width` elements.
+        unsafe {
+            kindle_neon_pack4_u16(
+                packed.as_mut_ptr().cast::<u16>(),
+                r0.as_ptr(),
+                r1.as_ptr(),
+                r2.as_ptr(),
+                r3.as_ptr(),
+                width,
+            );
+        }
+        return;
+    }
+    #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
     for ((((dst, &a), &b), &c), &d) in packed.iter_mut().zip(r0).zip(r1).zip(r2).zip(r3) {
         *dst = [a, b, c, d];
     }
@@ -253,27 +334,57 @@ fn pack4_rows(
 #[inline]
 fn horiz_fixed_4rows<const K: usize>(
     packed: &[[u16; 4]],
-    taps: &[FixedTap<K>],
+    plan: &FixedPlan,
     o0: &mut [u8],
     o1: &mut [u8],
     o2: &mut [u8],
     o3: &mut [u8],
 ) {
-    for ((((d0, d1), d2), d3), tap) in o0
+    #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+    {
+        let dw = plan.firsts.len();
+        assert!(
+            o0.len() >= dw
+                && o1.len() >= dw
+                && o2.len() >= dw
+                && o3.len() >= dw
+                && plan.weights.len() >= dw * K
+        );
+        debug_assert!(plan.firsts.iter().all(|&f| (f as usize) + K <= packed.len()));
+        // SAFETY: `build_fixed_plan` guarantees every `first + K <= packed.len()`,
+        // `plan.weights` holds `dw * K` entries, and all 4 output rows have `dw` bytes.
+        unsafe {
+            kindle_neon_horiz_q15_4rows(
+                o0.as_mut_ptr(),
+                o1.as_mut_ptr(),
+                o2.as_mut_ptr(),
+                o3.as_mut_ptr(),
+                packed.as_ptr().cast::<u16>(),
+                dw,
+                plan.firsts.as_ptr(),
+                plan.weights.as_ptr(),
+                K,
+            );
+        }
+        return;
+    }
+    #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
+    for (((((d0, d1), d2), d3), &first), w_slice) in o0
         .iter_mut()
         .zip(o1.iter_mut())
         .zip(o2.iter_mut())
         .zip(o3.iter_mut())
-        .zip(taps)
+        .zip(&plan.firsts)
+        .zip(plan.weights.chunks_exact(K))
     {
-        let f = tap.first as usize;
+        let f = first as usize;
         let window = &packed[f..f + K];
         let mut a0 = 0u32;
         let mut a1 = 0u32;
         let mut a2 = 0u32;
         let mut a3 = 0u32;
         for t in 0..K {
-            let w = u32::from(tap.w[t]);
+            let w = u32::from(w_slice[t]);
             let s = window[t];
             a0 += u32::from(s[0]) * w;
             a1 += u32::from(s[1]) * w;
@@ -290,15 +401,19 @@ fn horiz_fixed_4rows<const K: usize>(
 #[inline]
 fn horiz_fixed_1row<const K: usize>(
     v_row: &[u16],
-    taps: &[FixedTap<K>],
+    plan: &FixedPlan,
     out_row: &mut [u8],
 ) {
-    for (out_px, tap) in out_row.iter_mut().zip(taps) {
-        let f = tap.first as usize;
+    for ((out_px, &first), w_slice) in out_row
+        .iter_mut()
+        .zip(&plan.firsts)
+        .zip(plan.weights.chunks_exact(K))
+    {
+        let f = first as usize;
         let window = &v_row[f..f + K];
         let mut total = 0u32;
         for t in 0..K {
-            total += u32::from(window[t]) * u32::from(tap.w[t]);
+            total += u32::from(window[t]) * u32::from(w_slice[t]);
         }
         *out_px = finish_horizontal_u8(total);
     }
@@ -351,10 +466,10 @@ fn horiz_var_1row(
 }
 
 enum HorizPlan {
-    Fixed1(Vec<FixedTap<1>>),
-    Fixed2(Vec<FixedTap<2>>),
-    Fixed3(Vec<FixedTap<3>>),
-    Fixed4(Vec<FixedTap<4>>),
+    Fixed1(FixedPlan),
+    Fixed2(FixedPlan),
+    Fixed3(FixedPlan),
+    Fixed4(FixedPlan),
     Var {
         taps: Vec<HorizTap>,
         weights: Vec<u16>,
@@ -474,10 +589,10 @@ pub fn resize_gray_triangle_q15_fused<E>(
     }
 
     let plan = match observed_max_taps {
-        1 if cw >= 1 => HorizPlan::Fixed1(build_fixed_taps::<1>(&h_taps, &h_weights, cw)),
-        2 if cw >= 2 => HorizPlan::Fixed2(build_fixed_taps::<2>(&h_taps, &h_weights, cw)),
-        3 if cw >= 3 => HorizPlan::Fixed3(build_fixed_taps::<3>(&h_taps, &h_weights, cw)),
-        4 if cw >= 4 => HorizPlan::Fixed4(build_fixed_taps::<4>(&h_taps, &h_weights, cw)),
+        1 if cw >= 1 => HorizPlan::Fixed1(build_fixed_plan::<1>(&h_taps, &h_weights, cw)),
+        2 if cw >= 2 => HorizPlan::Fixed2(build_fixed_plan::<2>(&h_taps, &h_weights, cw)),
+        3 if cw >= 3 => HorizPlan::Fixed3(build_fixed_plan::<3>(&h_taps, &h_weights, cw)),
+        4 if cw >= 4 => HorizPlan::Fixed4(build_fixed_plan::<4>(&h_taps, &h_weights, cw)),
         _ => HorizPlan::Var {
             taps: h_taps,
             weights: h_weights,
@@ -516,10 +631,10 @@ pub fn resize_gray_triangle_q15_fused<E>(
 
         let [o0, o1, o2, o3] = &mut out_rows;
         match &plan {
-            HorizPlan::Fixed1(taps) => horiz_fixed_4rows(&v_packed, taps, o0, o1, o2, o3),
-            HorizPlan::Fixed2(taps) => horiz_fixed_4rows(&v_packed, taps, o0, o1, o2, o3),
-            HorizPlan::Fixed3(taps) => horiz_fixed_4rows(&v_packed, taps, o0, o1, o2, o3),
-            HorizPlan::Fixed4(taps) => horiz_fixed_4rows(&v_packed, taps, o0, o1, o2, o3),
+            HorizPlan::Fixed1(p) => horiz_fixed_4rows::<1>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed2(p) => horiz_fixed_4rows::<2>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed3(p) => horiz_fixed_4rows::<3>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed4(p) => horiz_fixed_4rows::<4>(&v_packed, p, o0, o1, o2, o3),
             HorizPlan::Var { taps, weights } => {
                 horiz_var_4rows(&v_packed, taps, weights, o0, o1, o2, o3)
             }
@@ -541,10 +656,10 @@ pub fn resize_gray_triangle_q15_fused<E>(
         }
         write_vertical_row(src, stride, src_start, &w_tmp, &mut v_acc, &mut v_rows[0]);
         match &plan {
-            HorizPlan::Fixed1(taps) => horiz_fixed_1row(&v_rows[0], taps, &mut out_rows[0]),
-            HorizPlan::Fixed2(taps) => horiz_fixed_1row(&v_rows[0], taps, &mut out_rows[0]),
-            HorizPlan::Fixed3(taps) => horiz_fixed_1row(&v_rows[0], taps, &mut out_rows[0]),
-            HorizPlan::Fixed4(taps) => horiz_fixed_1row(&v_rows[0], taps, &mut out_rows[0]),
+            HorizPlan::Fixed1(p) => horiz_fixed_1row::<1>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed2(p) => horiz_fixed_1row::<2>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed3(p) => horiz_fixed_1row::<3>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed4(p) => horiz_fixed_1row::<4>(&v_rows[0], p, &mut out_rows[0]),
             HorizPlan::Var { taps, weights } => {
                 horiz_var_1row(&v_rows[0], taps, weights, &mut out_rows[0])
             }
@@ -649,6 +764,10 @@ mod tests {
 
     #[test]
     fn q15_triangle_4row_fixed_and_variable_taps_match_scalar_reference() {
+        assert_eq!(
+            using_c_neon_kernels(),
+            cfg!(any(feature = "c-neon", feature = "c-neon-extern"))
+        );
         let (sw, sh) = (97u32, 61u32);
         let src: Vec<u8> = (0..(sw * sh) as usize)
             .map(|i| ((i * 53 + 11) & 0xff) as u8)
