@@ -97,6 +97,14 @@ void kindle_neon_floyd_steinberg_q8_rows(uint8_t *pixels, size_t width, size_t h
                                          size_t start_row,
                                          int16_t *cur_err, int16_t *next_err);
 
+/* Process a contiguous span of `len` pixels within one serpentine Floyd-Steinberg
+ * row, carrying `(carry, n0, n1)` in `state[3]` so callers can check cooperative
+ * cancellation every `WORK_BLOCK` pixels on wide images without overhead.
+ */
+void kindle_neon_floyd_steinberg_q8_span(uint8_t *row_seg, const int16_t *cur_seg,
+                                         int16_t *next_seg, size_t len, int reverse,
+                                         int32_t state[3]);
+
 #ifdef __cplusplus
 }
 #endif

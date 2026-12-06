@@ -721,6 +721,53 @@ static inline int32_t quantize_fs_q8_c(int32_t value) {
     return (int32_t)((lvl << 4) | lvl);
 }
 
+void kindle_neon_floyd_steinberg_q8_span(uint8_t *restrict row_seg,
+                                         const int16_t *restrict cur_seg,
+                                         int16_t *restrict next_seg,
+                                         size_t len, int reverse,
+                                         int32_t state[3]) {
+    int32_t carry = state[0];
+    int32_t n0 = state[1];
+    int32_t n1 = state[2];
+    if (!reverse) {
+        for (size_t x = 0; x < len; ++x) {
+            int32_t value = ((int32_t)row_seg[x] << 8) + (int32_t)cur_seg[x] + carry;
+            int32_t q = quantize_fs_q8_c(value);
+            row_seg[x] = (uint8_t)q;
+            int32_t error = value - (q << 8);
+            int32_t bias = (error >> 31) & 15;
+            int32_t right = (((error << 3) - error) + bias) >> 4;
+            int32_t lower_left = (((error << 1) + error) + bias) >> 4;
+            int32_t lower = (((error << 2) + error) + bias) >> 4;
+            int32_t lower_right = error - right - lower_left - lower;
+            carry = right;
+            next_seg[x] = (int16_t)(n0 + lower_left);
+            n0 = n1 + lower;
+            n1 = lower_right;
+        }
+    } else {
+        for (size_t x = len; x > 0; ) {
+            --x;
+            int32_t value = ((int32_t)row_seg[x] << 8) + (int32_t)cur_seg[x] + carry;
+            int32_t q = quantize_fs_q8_c(value);
+            row_seg[x] = (uint8_t)q;
+            int32_t error = value - (q << 8);
+            int32_t bias = (error >> 31) & 15;
+            int32_t right = (((error << 3) - error) + bias) >> 4;
+            int32_t lower_left = (((error << 1) + error) + bias) >> 4;
+            int32_t lower = (((error << 2) + error) + bias) >> 4;
+            int32_t lower_right = error - right - lower_left - lower;
+            carry = right;
+            next_seg[x] = (int16_t)(n0 + lower_left);
+            n0 = n1 + lower;
+            n1 = lower_right;
+        }
+    }
+    state[0] = carry;
+    state[1] = n0;
+    state[2] = n1;
+}
+
 void kindle_neon_floyd_steinberg_q8_rows(uint8_t *restrict pixels, size_t width, size_t height,
                                          size_t start_row,
                                          int16_t *restrict cur_err, int16_t *restrict next_err) {
@@ -730,50 +777,15 @@ void kindle_neon_floyd_steinberg_q8_rows(uint8_t *restrict pixels, size_t width,
     for (size_t dy = 0; dy < height; ++dy) {
         uint8_t *row = pixels + dy * width;
         const int16_t *cur_mid = cur + 1;
+        int32_t state[3] = {0, 0, 0};
         if (((start_row + dy) & 1u) == 0u) {
-            int32_t carry = 0;
-            int32_t n0 = 0;
-            int32_t n1 = 0;
-            for (size_t x = 0; x < width; ++x) {
-                int32_t value = ((int32_t)row[x] << 8) + (int32_t)cur_mid[x] + carry;
-                int32_t q = quantize_fs_q8_c(value);
-                row[x] = (uint8_t)q;
-                int32_t error = value - (q << 8);
-                /* Exact truncation-toward-zero division by 16 for positive weights 7, 3, 5. */
-                int32_t bias = (error >> 31) & 15;
-                int32_t right = (((error << 3) - error) + bias) >> 4;
-                int32_t lower_left = (((error << 1) + error) + bias) >> 4;
-                int32_t lower = (((error << 2) + error) + bias) >> 4;
-                int32_t lower_right = error - right - lower_left - lower;
-                carry = right;
-                nxt[x] = (int16_t)(n0 + lower_left);
-                n0 = n1 + lower;
-                n1 = lower_right;
-            }
-            nxt[width] = (int16_t)n0;
-            nxt[width + 1] = (int16_t)n1;
+            kindle_neon_floyd_steinberg_q8_span(row, cur_mid, nxt, width, 0, state);
+            nxt[width] = (int16_t)state[1];
+            nxt[width + 1] = (int16_t)state[2];
         } else {
-            int32_t carry = 0;
-            int32_t n0 = 0;
-            int32_t n1 = 0;
-            for (size_t x = width; x > 0; ) {
-                --x;
-                int32_t value = ((int32_t)row[x] << 8) + (int32_t)cur_mid[x] + carry;
-                int32_t q = quantize_fs_q8_c(value);
-                row[x] = (uint8_t)q;
-                int32_t error = value - (q << 8);
-                int32_t bias = (error >> 31) & 15;
-                int32_t right = (((error << 3) - error) + bias) >> 4;
-                int32_t lower_left = (((error << 1) + error) + bias) >> 4;
-                int32_t lower = (((error << 2) + error) + bias) >> 4;
-                int32_t lower_right = error - right - lower_left - lower;
-                carry = right;
-                nxt[x + 2] = (int16_t)(n0 + lower_left);
-                n0 = n1 + lower;
-                n1 = lower_right;
-            }
-            nxt[1] = (int16_t)n0;
-            nxt[0] = (int16_t)n1;
+            kindle_neon_floyd_steinberg_q8_span(row, cur_mid, nxt + 2, width, 1, state);
+            nxt[1] = (int16_t)state[1];
+            nxt[0] = (int16_t)state[2];
         }
         int16_t *tmp = cur;
         cur = nxt;

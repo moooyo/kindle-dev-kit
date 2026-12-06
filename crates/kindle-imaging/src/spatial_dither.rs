@@ -8,13 +8,13 @@ use crate::ImagingError;
 #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
 unsafe extern "C" {
     fn kindle_neon_quantize_row_in_place(row: *mut u8, len: usize, thresh16: *const u8);
-    fn kindle_neon_floyd_steinberg_q8_rows(
-        pixels: *mut u8,
-        width: usize,
-        height: usize,
-        start_row: usize,
-        cur_err: *mut i16,
-        next_err: *mut i16,
+    fn kindle_neon_floyd_steinberg_q8_span(
+        row_seg: *mut u8,
+        cur_seg: *const i16,
+        next_seg: *mut i16,
+        len: usize,
+        reverse: i32,
+        state: *mut i32,
     );
 }
 
@@ -301,7 +301,7 @@ pub fn apply_spatial_dither_with_cancel<E>(
     match algorithm {
         SpatialDither::Off => {
             const OFF_THRESH16: [u8; 16] = [9; 16];
-            for chunk in active.chunks_mut(WORK_BLOCK * 8) {
+            for chunk in active.chunks_mut(WORK_BLOCK) {
                 check_cancel().map_err(Err)?;
                 quantize_row_in_place_with_thresholds(chunk, &OFF_THRESH16);
             }
@@ -319,7 +319,7 @@ pub fn apply_spatial_dither_with_cancel<E>(
             for (y, row) in active.chunks_exact_mut(width).enumerate() {
                 let thresh = &row_thresh[y & 7];
                 // `WORK_BLOCK` (256) is a multiple of 16 and 8, preserving exact Bayer phase.
-                for chunk in row.chunks_mut(WORK_BLOCK * 4) {
+                for chunk in row.chunks_mut(WORK_BLOCK) {
                     check_cancel().map_err(Err)?;
                     quantize_row_in_place_with_thresholds(chunk, thresh);
                 }
@@ -332,26 +332,52 @@ pub fn apply_spatial_dither_with_cancel<E>(
             let mut next = vec![0_i16; width + 2];
             #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
             {
-                const ROW_BATCH: usize = 8;
-                let mut y = 0usize;
-                while y < height {
-                    check_cancel().map_err(Err)?;
-                    let rows = (height - y).min(ROW_BATCH);
-                    // SAFETY: `active` covers `height * width` bytes and `current`/`next` hold `width + 2` i16s.
-                    unsafe {
-                        kindle_neon_floyd_steinberg_q8_rows(
-                            active.as_mut_ptr().add(y * width),
-                            width,
-                            rows,
-                            y,
-                            current.as_mut_ptr(),
-                            next.as_mut_ptr(),
-                        );
+                for (y, row) in active.chunks_exact_mut(width).enumerate() {
+                    let cur_mid = &current[1..width + 1];
+                    let mut state = [0_i32; 3];
+                    if (y & 1) == 0 {
+                        let mut x = 0usize;
+                        while x < width {
+                            check_cancel().map_err(Err)?;
+                            let len = (width - x).min(WORK_BLOCK);
+                            // SAFETY: slices cover `[x..x+len]` inside `row`, `cur_mid`, and `next`.
+                            unsafe {
+                                kindle_neon_floyd_steinberg_q8_span(
+                                    row.as_mut_ptr().add(x),
+                                    cur_mid.as_ptr().add(x),
+                                    next.as_mut_ptr().add(x),
+                                    len,
+                                    0,
+                                    state.as_mut_ptr(),
+                                );
+                            }
+                            x += len;
+                        }
+                        next[width] = state[1] as i16;
+                        next[width + 1] = state[2] as i16;
+                    } else {
+                        let mut rem = width;
+                        while rem > 0 {
+                            check_cancel().map_err(Err)?;
+                            let start = rem.saturating_sub(WORK_BLOCK);
+                            let len = rem - start;
+                            // SAFETY: slices cover `[start..rem]` inside `row`, `cur_mid`, and `next[start+2..rem+2]`.
+                            unsafe {
+                                kindle_neon_floyd_steinberg_q8_span(
+                                    row.as_mut_ptr().add(start),
+                                    cur_mid.as_ptr().add(start),
+                                    next.as_mut_ptr().add(start + 2),
+                                    len,
+                                    1,
+                                    state.as_mut_ptr(),
+                                );
+                            }
+                            rem = start;
+                        }
+                        next[1] = state[1] as i16;
+                        next[0] = state[2] as i16;
                     }
-                    if (rows & 1) != 0 {
-                        std::mem::swap(&mut current, &mut next);
-                    }
-                    y += rows;
+                    std::mem::swap(&mut current, &mut next);
                 }
             }
             #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
@@ -563,6 +589,23 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // Wide-row cooperative cancellation must stop before pixel 2048 on check #4.
+        for algo in [
+            SpatialDither::Off,
+            SpatialDither::Bayer8,
+            SpatialDither::FloydSteinberg,
+        ] {
+            let mut pixels = vec![128u8; 4096 * 2];
+            let mut checks = 0usize;
+            let res = apply_spatial_dither_with_cancel(&mut pixels, 4096, 2, algo, || {
+                checks += 1;
+                if checks >= 4 { Err("cancelled") } else { Ok(()) }
+            });
+            assert_eq!(res, Err(Err("cancelled")));
+            assert_eq!(checks, 4);
+            assert_eq!(pixels[2048], 128, "wide-row cancel missed for {algo:?}");
         }
     }
 }
