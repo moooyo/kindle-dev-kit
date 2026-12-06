@@ -16,6 +16,7 @@ pub mod input_discovery;
 pub mod orientation;
 pub mod power;
 pub mod powerd;
+pub mod powerd_props;
 pub mod profile;
 pub mod refresh;
 pub mod refresh_policy;
@@ -49,6 +50,10 @@ pub use input_discovery::{EventCandidate, EventSnapshot, MetadataKind, open_even
 pub use orientation::{NativePortraitOrientation, decode_portrait_pressure};
 pub use powerd::{
     CoverReply, CoverReplyStatus, CoverRequest, MAX_RECORD_BYTES, PowerdEvent, PrivateRecordDir,
+};
+pub use powerd_props::{
+    BATTERY_MAX_PERCENT, POWERD_SERVICE, PROP_AMBER_LEVEL, PROP_BATT_LEVEL, PROP_FL_INTENSITY,
+    PROP_TOUCH_SCREENSAVER_TIMEOUT, PowerdLipcTransport, PowerdPropError, PowerdProps,
 };
 pub use profile::DeviceProfile;
 pub use refresh::{

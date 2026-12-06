@@ -47,6 +47,12 @@ echo "==> C launcher supervisor host tests"
 echo "==> POSIX shell launcher library tests"
 sh "$ROOT/sh/tests/test_launcher_lib.sh"
 
+echo "==> POSIX shell cross-build prelude tests"
+sh "$ROOT/sh/tests/test_cross_build_lib.sh"
+
+echo "==> C catalog_client mock HTTP + dlopen tests"
+python3 -m unittest "$ROOT/c/catalog_client/tests/test_catalog_client.py" -v
+
 echo "==> C dbus_lipc host + mock D-Bus tests"
 "$CC_BIN" "${CFLAGS[@]}" \
     "$ROOT/c/dbus_lipc/kindle_dbus.c" \
@@ -86,6 +92,13 @@ if command -v zig >/dev/null 2>&1; then
         "$ROOT/c/native_query/tests/test_native_query_cli.c" \
         -o "$TMP_BIN/test_native_query_cli.arm"
     echo "ARMv7 musl static link OK: $(ls -lh "$TMP_BIN/test_native_query_cli.arm" | awk '{print $5}')"
+    zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+        "${CFLAGS[@]}" -fPIE -pie \
+        '-DKINDLE_CATALOG_DOCUMENT_PATH="/mnt/us/documents/Sample.sh"' \
+        "$ROOT/c/catalog_client/kindle_catalog_client.c" \
+        -ldl -lrt -o "$TMP_BIN/kindle_catalog_client.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" "$TMP_BIN/test_native_query_cli.arm" "$TMP_BIN/kindle_catalog_client.arm"
+    echo "ARMv7 glibc catalog_client link + ELF check OK: $(ls -lh "$TMP_BIN/kindle_catalog_client.arm" | awk '{print $5}')"
 fi
 
 echo "==> All kindle-dev-kit tests passed"

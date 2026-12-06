@@ -1,0 +1,62 @@
+#!/bin/sh
+# POSIX sh cross-build prelude shared by Kindle app build-kindle.sh scripts.
+#
+# Provides common target/toolchain discovery, Cargo job defaults, binary staging,
+# and third-party notice installation without dictating app-specific linker
+# flags, manifests, or glibc/musl helper recipes.
+
+KINDLE_RUST_TARGET="${KINDLE_RUST_TARGET:-armv7-unknown-linux-musleabihf}"
+
+kindle_cargo_build_jobs() {
+    printf '%s\n' "${CARGO_BUILD_JOBS:-6}"
+}
+
+kindle_require_cmd() {
+    _kcb_cmd="$1"
+    _kcb_hint="${2:-}"
+    if ! command -v "$_kcb_cmd" >/dev/null 2>&1; then
+        if [ -n "$_kcb_hint" ]; then
+            printf 'error: required command not found: %s (%s)\n' "$_kcb_cmd" "$_kcb_hint" >&2
+        else
+            printf 'error: required command not found: %s\n' "$_kcb_cmd" >&2
+        fi
+        return 1
+    fi
+}
+
+kindle_find_zig() {
+    if [ -n "${ZIG_BIN_DIR:-}" ] && [ -x "$ZIG_BIN_DIR/zig" ]; then
+        printf '%s\n' "$ZIG_BIN_DIR/zig"
+        return 0
+    fi
+    if command -v zig >/dev/null 2>&1; then
+        command -v zig
+        return 0
+    fi
+    printf 'error: zig not found (set ZIG_BIN_DIR or add zig to PATH)\n' >&2
+    return 1
+}
+
+kindle_stage_binary() {
+    _kcb_src="$1"
+    _kcb_dst="$2"
+    if [ ! -f "$_kcb_src" ] || [ -L "$_kcb_src" ]; then
+        printf 'error: staged binary must be a regular file: %s\n' "$_kcb_src" >&2
+        return 1
+    fi
+    mkdir -p "$(dirname "$_kcb_dst")"
+    cp "$_kcb_src" "$_kcb_dst"
+    chmod 0755 "$_kcb_dst"
+}
+
+kindle_stage_notices() {
+    _kcb_kit_root="$1"
+    _kcb_dst_dir="$2"
+    mkdir -p "$_kcb_dst_dir"
+    for _kcb_doc in LICENSE README.md THIRD_PARTY_NOTICES.md; do
+        if [ -f "$_kcb_kit_root/$_kcb_doc" ] && [ ! -L "$_kcb_kit_root/$_kcb_doc" ]; then
+            cp "$_kcb_kit_root/$_kcb_doc" "$_kcb_dst_dir/$_kcb_doc"
+            chmod 0644 "$_kcb_dst_dir/$_kcb_doc"
+        fi
+    done
+}

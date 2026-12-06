@@ -39,17 +39,19 @@ UI baselines.
    - `ui/shell/content.slint`: `KindleStorageSegment` and `KindleStorageMeter`
      bounded multi-segment E-ink usage bar + 2-column swatch legend.
 
-2. **T7-B (planned): Native Catalog Client, Build/Packaging Consolidation, and `powerd` Property Adapter**
-   - `c/catalog_client/`: parameterize and share the Kindle native catalog
-     entry client duplicated between Aidoku and WeRead (per-app document path
-     supplied at build time; keep app-specific dispatchers/hooks local).
-   - Build-time font & cross-build helpers: shared bounded gzip expansion /
-     write-if-changed / generated-module mechanics (zero new runtime crate
-     dependencies), sourceable ARMv7 cross-build prelude, stdlib ARM ELF
-     admission check, and migrating remaining local ZIP writers to
-     `tools/byte_verified_zip.py`.
-   - `kindle-hw`: thin typed `powerd` integer LIPC property adapter
-     (caller-injected transport; keep per-app polling loops local).
+2. **T7-B (done): Native Catalog Client, Build/Packaging Consolidation, and `powerd` Property Adapter**
+   - `c/catalog_client/`: parameterized Kindle native catalog entry client
+     (`kindle_catalog_client.c`, per-app `KINDLE_CATALOG_DOCUMENT_PATH`
+     supplied at compile time) with mock HTTP + `dlopen` integration tests
+     and ARMv7 glibc cross-compile verification.
+   - Build & packaging helpers: `tools/arm_elf_check.py` (stdlib 32-bit LE
+     ARM ELF admission check), `sh/kindle-cross-build-lib.sh` (POSIX
+     cross-build prelude), and `templates/new-kindle-app/build_fonts_helper.rs`
+     (zero-runtime-dependency `build.rs` bounded read / `write_if_changed` /
+     Unicode range constant generator).
+   - `kindle-hw::powerd_props`: thin typed `com.lab126.powerd` integer LIPC
+     property adapter (`PowerdLipcTransport` + `PowerdProps`) with caller-
+     injected transport and strict hardware range validation.
 
 3. **T7-C (planned): List Row Extensions and Strict-Contract Native Primitives**
    - `@kindle-ui/shell` & `@kindle-ui/reader/common`: extend
