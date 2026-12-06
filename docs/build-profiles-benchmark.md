@@ -79,7 +79,9 @@ First-screen time is measured via `CLOCK_MONOTONIC` from immediately before
 completion (`first_screen_complete_ms`, no loading screen). Reader page turns
 report non-full-refresh medians from `--bench-perf`.
 
-| Run | `release` (29.6 MiB) | `release-fast` (32.5 MiB) | Delta (`release-fast` - `release`) |
+### Paired A/B 1: `release` (`fat`, `cgu=1`) vs `release-fast` (`thin`, `cgu=16`)
+
+| Run | `release` (29.6 MiB) | `release-fast cgu=16` (32.5 MiB) | Delta (`cgu=16` - `release`) |
 | --- | --- | --- | --- |
 | Cold 1 (before `hot-pages.v1` prefetch) | 900.4 ms (pre-`main` 77.0 + frame 823.4) | 973.6 ms (pre-`main` 74.9 + frame 898.6) | **+73.2 ms (+8.1%)** |
 | Cold 2 (with `hot-pages.v1` prefetch) | 767.2 ms (prefetch+boot 285.9 + frame 481.3) | 829.0 ms (prefetch+boot 340.6 + frame 488.5) | **+61.8 ms (+8.1%)** |
@@ -88,13 +90,29 @@ report non-full-refresh medians from `--bench-perf`.
 | Reader page turn (Normal, non-full median) | 315.4 ms (render 4.3 ms) | 316.5 ms (render 4.4 ms) | +1.1 ms (+0.4%) |
 | Reader page turn (Fast, non-full median) | 233.8 ms (render 4.5 ms) | 232.9 ms (render 4.5 ms) | -0.9 ms (-0.4%) |
 
+### Paired A/B 2: `release` (`fat`, `cgu=1`) vs `release-fast` (`thin`, `cgu=1`, unified)
+
+| Run | `release` (29.6 MiB) | `release-fast cgu=1` (30.7 MiB) | Delta (`cgu=1` - `release`) |
+| --- | --- | --- | --- |
+| Cold 1 (before `hot-pages.v1` prefetch) | 913.5 ms (pre-`main` 93.1 + frame 820.5) | 984.9 ms (pre-`main` 93.6 + frame 891.3) | **+71.4 ms (+7.8%)** |
+| Cold 2 (with `hot-pages.v1` prefetch) | 761.5 ms (prefetch+boot 281.9 + frame 479.6) | 845.5 ms (prefetch+boot 346.6 + frame 498.9) | **+84.0 ms (+11.0%)** |
+| Cold 3 (with `hot-pages.v1` prefetch) | 766.4 ms (prefetch+boot 283.3 + frame 483.2) | 831.0 ms (prefetch+boot 346.1 + frame 484.8) | **+64.6 ms (+8.4%)** |
+| **Cold first-screen median / mean** | **766.4 ms / 813.8 ms** | **845.5 ms / 887.1 ms** | **+79.0 ms (+10.3%) / +73.3 ms (+9.0%)** |
+| Reader page turn (Normal, non-full median) | 317.2 ms (render 4.4 ms) | 317.5 ms (render 4.3 ms) | +0.2 ms (+0.1%) |
+| Reader page turn (Fast, non-full median) | 234.6 ms (render 4.4 ms) | 234.8 ms (render 4.5 ms) | +0.2 ms (+0.1%) |
+
 ### Key Takeaways
 
-1. **Cold first-screen display**: `release` beat `release-fast` (`cgu=16`) in
-   3/3 paired runs by **43–73 ms (5.5%–8.1%)**, driven primarily by extra flash
-   read/prefetch time (+34–55 ms) from the +2.17 MiB larger `.text` section plus
-   +7–9 ms slower Frame #1 CPU render.
+1. **Cold first-screen display**: `release` (`fat` LTO) beat both `release-fast`
+   variants in every paired run — by **43–73 ms** against `cgu=16` and
+   **65–84 ms** against `cgu=1`. Even though `cgu=1` cuts `.text` bloat nearly
+   3x, ThinLTO still emits per-crate object files rather than merging the whole
+   dependency graph into a single module, so without `--symbol-ordering-file`
+   cold startup code remains spread across more flash pages during `hot-pages.v1`
+   prefetch (+63–65 ms pre-`main` in Cold 2/3).
 2. **Warm reader page turns**: Normal and Fast non-full-refresh page turns are
-   indistinguishable (within ~1 ms, dominated by E-ink EPDC waveform latency).
-3. **Operational rule**: Keep `release` mandatory for official bundles and
-   cold-start timing; use `release-fast` strictly for rapid iteration.
+   indistinguishable across all profiles (within ~1 ms, dominated by E-ink EPDC
+   waveform latency).
+3. **Operational rule**: Keep `release` (`fat` LTO, `codegen-units = 1`)
+   mandatory for official bundles and cold-start timing; use `release-fast`
+   (`thin` LTO, `codegen-units = 1`) strictly for rapid day-to-day iteration.
