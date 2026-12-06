@@ -10,6 +10,13 @@ trap 'rm -rf "$TMP"' EXIT
 [ "$KINDLE_RUST_TARGET" = "armv7-unknown-linux-musleabihf" ]
 [ "$(CARGO_BUILD_JOBS= kindle_cargo_build_jobs)" = "10" ]
 [ "$(CARGO_BUILD_JOBS=4 kindle_cargo_build_jobs)" = "4" ]
+[ "$(KINDLE_CARGO_PROFILE= kindle_cargo_profile)" = "release" ]
+[ "$(KINDLE_CARGO_PROFILE=release-fast kindle_cargo_profile)" = "release-fast" ]
+[ "$(kindle_cargo_profile release-fast)" = "release-fast" ]
+if kindle_cargo_profile invalid-profile 2>/dev/null; then
+    echo "FAIL: invalid Kindle Cargo profile unexpectedly succeeded" >&2
+    exit 1
+fi
 
 kindle_require_cmd sh
 if kindle_require_cmd __definitely_missing_kindle_cmd__ 2>/dev/null; then

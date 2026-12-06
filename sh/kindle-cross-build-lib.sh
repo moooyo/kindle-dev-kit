@@ -11,6 +11,21 @@ kindle_cargo_build_jobs() {
     printf '%s\n' "${CARGO_BUILD_JOBS:-10}"
 }
 
+# Resolve the Cargo build profile for Kindle cross-builds (`release` by default;
+# set `KINDLE_CARGO_PROFILE=release-fast` for faster parallel ThinLTO iteration).
+kindle_cargo_profile() {
+    _kcb_profile="${1:-${KINDLE_CARGO_PROFILE:-release}}"
+    case "$_kcb_profile" in
+        release|release-fast)
+            printf '%s\n' "$_kcb_profile"
+            ;;
+        *)
+            printf 'error: unsupported Kindle Cargo profile: %s (expected release or release-fast)\n' "$_kcb_profile" >&2
+            return 1
+            ;;
+    esac
+}
+
 kindle_require_cmd() {
     _kcb_cmd="$1"
     _kcb_hint="${2:-}"
