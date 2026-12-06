@@ -12,3 +12,9 @@ members = [
     "crates/kindle-ui-harness",
     "crates/slint-backend-kindle",
 ]
+exclude = [
+    "vendor/i-slint-renderer-software",
+]
+
+[patch.crates-io]
+i-slint-renderer-software = { path = "vendor/i-slint-renderer-software" }
