@@ -93,7 +93,7 @@ export component KindlePageBar inherits Rectangle {
     callback next();
     callback jump();
 
-    height: KindleTheme.scribe ? 68px : 58px;
+    height: KindleTheme.page-bar-height;
     background: KindleTheme.paper;
 
     if root.show-top-rule: Rectangle {
@@ -178,7 +178,7 @@ export component KindleBottomNav inherits Rectangle {
     in property <string> active-id: "";
     callback selected(string);
 
-    height: KindleTheme.scribe ? 76px : 64px;
+    height: KindleTheme.bottom-nav-height;
     background: KindleTheme.paper;
 
     Rectangle {

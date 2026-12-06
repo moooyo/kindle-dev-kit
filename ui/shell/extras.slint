@@ -112,7 +112,7 @@ export component KindleTabStrip inherits Rectangle {
     in property <bool> show-rule: true;
     callback selected(string);
 
-    height: KindleTheme.scribe ? 52px : 46px;
+    height: KindleTheme.tab-strip-height;
     background: KindleTheme.paper;
 
     if root.show-rule: Rectangle {

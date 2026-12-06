@@ -434,3 +434,149 @@ export component KindleQrCard inherits Rectangle {
         }
     }
 }
+
+export struct KindleStorageSegment {
+    label: string,
+    value: string,
+    fraction: float,
+    // 0 = ink, 1 = secondary, 2 = disabled, 3 = hatched ink-on-paper, 4 = paper
+    tone: int,
+}
+
+component StorageToneFill inherits Rectangle {
+    in property <int> tone: 0;
+    clip: true;
+    background:
+        root.tone == 0 ? KindleTheme.ink :
+        root.tone == 1 ? KindleTheme.secondary :
+        root.tone == 2 ? KindleTheme.disabled :
+        KindleTheme.paper;
+
+    if root.tone == 3: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+        for stripe in max(1, ceil(parent.width / 6px)): Rectangle {
+            x: stripe * 6px;
+            y: 0px;
+            width: 2px;
+            height: parent.height;
+            background: KindleTheme.ink;
+        }
+    }
+}
+
+export component KindleStorageMeter inherits Rectangle {
+    in property <[KindleStorageSegment]> segments;
+    in property <bool> known: true;
+    in property <string> status-text: "";
+    in property <length> bar-height: KindleTheme.scribe ? 24px : 20px;
+    in property <length> legend-row-height: KindleTheme.scribe ? 34px : 30px;
+    in property <length> column-gap: KindleTheme.scribe ? 24px : 16px;
+
+    property <int> legend-rows: root.segments.length == 0 ? 0 : floor((root.segments.length + 1) / 2);
+    property <length> legend-top: root.bar-height + 10px;
+    property <length> status-top: root.legend-top + root.legend-rows * root.legend-row-height;
+    property <bool> show-footer-status: root.known && root.status-text != "";
+    height: root.status-top + (root.show-footer-status ? 24px : 0px);
+    background: transparent;
+
+    if root.known: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: root.bar-height;
+        border-width: KindleTheme.control-border;
+        border-color: KindleTheme.ink;
+        background: KindleTheme.paper;
+
+        bar-inner := Rectangle {
+            x: KindleTheme.control-border;
+            y: KindleTheme.control-border;
+            width: max(0px, parent.width - KindleTheme.control-border * 2);
+            height: max(0px, parent.height - KindleTheme.control-border * 2);
+            clip: true;
+
+            HorizontalLayout {
+                x: 0px;
+                y: 0px;
+                width: bar-inner.width;
+                height: bar-inner.height;
+                alignment: start;
+                spacing: 0px;
+
+                for seg in root.segments: StorageToneFill {
+                    width: bar-inner.width * clamp(seg.fraction, 0, 1);
+                    height: bar-inner.height;
+                    tone: seg.tone;
+                }
+            }
+        }
+    }
+
+    if !root.known: KindleCaption {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: root.bar-height;
+        text: root.status-text;
+    }
+
+    for seg[index] in root.segments: legend-cell := Rectangle {
+        property <int> grid-col: mod(index, 2);
+        property <int> grid-row: floor(index / 2);
+        property <length> col-width: max(0px, (root.width - root.column-gap) / 2);
+        x: self.grid-col * (self.col-width + root.column-gap);
+        y: root.legend-top + self.grid-row * root.legend-row-height;
+        width: self.col-width;
+        height: root.legend-row-height;
+        accessible-role: text;
+        accessible-label: seg.label + " " + seg.value;
+
+        Rectangle {
+            x: 0px;
+            y: (legend-cell.height - self.height) / 2;
+            width: 14px;
+            height: 14px;
+            border-width: KindleTheme.control-border;
+            border-color: KindleTheme.ink;
+            StorageToneFill {
+                x: KindleTheme.control-border;
+                y: KindleTheme.control-border;
+                width: max(0px, parent.width - KindleTheme.control-border * 2);
+                height: max(0px, parent.height - KindleTheme.control-border * 2);
+                tone: seg.tone;
+            }
+        }
+
+        KindleCaption {
+            x: 24px;
+            y: 0px;
+            width: max(0px, val-txt.x - self.x - 8px);
+            height: legend-cell.height;
+            text: seg.label;
+        }
+
+        val-txt := KindleText {
+            x: legend-cell.width - self.width;
+            y: 0px;
+            width: self.preferred-width;
+            height: legend-cell.height;
+            text: seg.value;
+            font-family: KindleTheme.numeric-font;
+            font-size: KindleTheme.caption-size;
+            font-weight: 700;
+            horizontal-alignment: right;
+        }
+    }
+
+    if root.show-footer-status: KindleCaption {
+        x: 0px;
+        y: root.status-top;
+        width: parent.width;
+        height: 24px;
+        text: root.status-text;
+    }
+}

@@ -17,6 +17,7 @@ export global KindleTheme {
     out property <color> muted: root.dark-surface ? #999999 : #666666;
     out property <color> disabled: root.dark-surface ? #777777 : #999999;
     out property <color> line: root.dark-surface ? #555555 : #bbbbbb;
+    out property <color> weak-line: root.dark-surface ? #333333 : #d9d9d9;
     out property <color> fill: root.dark-surface ? #222222 : #dddddd;
     out property <color> pale: root.dark-surface ? #1a1a1a : #eeeeee;
     out property <color> paper: root.dark-surface ? #111111 : #ffffff;
@@ -32,7 +33,18 @@ export global KindleTheme {
     out property <length> status-height: root.scribe ? 32px : 28px;
     out property <length> header-height: root.scribe ? 72px : 60px;
     out property <length> toolbar-height: root.scribe ? 74px : 64px;
+    out property <length> bottom-nav-height: root.scribe ? 76px : 64px;
+    out property <length> tab-strip-height: root.scribe ? 52px : 46px;
+    out property <length> page-bar-height: root.scribe ? 68px : 58px;
+    out property <length> keyboard-height: root.scribe ? 370px : 300px;
     out property <length> row-height: root.scribe ? 60px : 52px;
+
+    // Common inner spacing & icon geometry defaults.
+    out property <length> gap-sm: root.scribe ? 10px : 8px;
+    out property <length> gap-md: root.scribe ? 16px : 12px;
+    out property <length> icon-size: root.scribe ? 24px : 22px;
+    out property <length> icon-stroke: 1.9px;
+    out property <length> icon-stroke-active: 2.2px;
 
     // Typography scale.
     out property <length> title-size: root.scribe ? 28px : 22px;

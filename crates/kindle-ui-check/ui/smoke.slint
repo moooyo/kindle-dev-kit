@@ -4,6 +4,7 @@
 
 import {
     KindleTheme,
+    KindleGlyph,
     KindleText,
     KindleCaption,
     KindleTitle,
@@ -83,6 +84,8 @@ import {
     KindleEmptyState,
     KindleModalDialog,
     KindleQrCard,
+    KindleStorageSegment,
+    KindleStorageMeter,
     KindleTabItem,
     KindleActionSheetItem,
     KindleSearchBar,
@@ -701,6 +704,116 @@ export component KindleUiSmokeWindow inherits Window {
         title: "Kindle Reader";
         status: "Loading library…";
         dark: KindleTheme.dark-surface;
+    }
+
+    if root.active-scene == "shell-t7a-controls": Rectangle {
+        width: parent.width;
+        height: parent.height;
+
+        KindleStatusBar {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            clock: "12:34";
+            show-icons: true;
+            wifi-connected: false;
+            battery-level: 64;
+            battery: "64%";
+            notice: "Offline";
+        }
+
+        VerticalLayout {
+            x: KindleTheme.margin;
+            y: KindleTheme.status-height + KindleTheme.gap-md;
+            width: parent.width - KindleTheme.margin * 2;
+            spacing: KindleTheme.gap-md;
+
+            HorizontalLayout {
+                spacing: KindleTheme.gap-sm;
+                KindleGlyph { name: "search"; }
+                KindleGlyph { name: "sliders"; }
+                KindleGlyph { name: "trash"; }
+                KindleGlyph { name: "plus"; }
+                KindleGlyph { name: "wifi"; }
+                KindleGlyph { name: "bookmark"; active: true; }
+                KindleHeaderPager {
+                    current: 1;
+                    total: 1;
+                    hide-when-single: false;
+                    can-previous: false;
+                    can-next: false;
+                    jump-enabled: false;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: KindleTheme.gap-sm;
+                KindleActionButton {
+                    text: "Selected";
+                    icon: "check";
+                    selected: true;
+                    focused: true;
+                    clicked => { root.last-action = "t7a:sel"; }
+                }
+                KindleActionButton {
+                    text: "Offline";
+                    enabled: false;
+                    dashed-disabled: true;
+                }
+                KindleIconButton {
+                    icon: "grid";
+                    label: "Grid";
+                    selected: true;
+                    selected-fill: true;
+                    focused: true;
+                }
+                KindleIconButton {
+                    icon: "list";
+                    label: "List";
+                    enabled: false;
+                    dashed-disabled: true;
+                }
+            }
+
+            KindleSegmentedControl {
+                columns: 2;
+                value: "recent";
+                disabled-items: [false, false, true, false];
+                options: [
+                    { id: "title", label: "Title" },
+                    { id: "recent", label: "Recent" },
+                    { id: "unread", label: "Unread" },
+                    { id: "added", label: "Added" },
+                ];
+                chosen(id) => { root.last-action = "seg:" + id; }
+            }
+
+            KindleSegmentedControl {
+                value: "locked";
+                enabled: false;
+                locked-selected: true;
+                options: [
+                    { id: "locked", label: "Locked" },
+                    { id: "other", label: "Other" },
+                ];
+            }
+
+            Rectangle {
+                height: KindleTheme.rule-width;
+                background: KindleTheme.weak-line;
+            }
+
+            KindleStorageMeter {
+                known: true;
+                status-text: "Local storage ready";
+                segments: [
+                    { label: "Downloads", value: "1.2 GB", fraction: 0.35, tone: 0 },
+                    { label: "Cache", value: "420 MB", fraction: 0.15, tone: 3 },
+                    { label: "Covers", value: "180 MB", fraction: 0.08, tone: 2 },
+                    { label: "Free", value: "12.4 GB", fraction: 0.42, tone: 4 },
+                ];
+            }
+        }
     }
 
     if root.active-scene == "sleep": KindleSleepScreen {
