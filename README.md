@@ -119,8 +119,10 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   mirroring the `/proc` snapshot, allowlist, record, and native-launcher exec
   helpers for app `launch.sh` scripts.
 - `sh/kindle-cross-build-lib.sh` — POSIX shell cross-build prelude providing
-  toolchain discovery, `kindle_rustflags_neon`, hardened ARMv7 `zig cc` musl
-  static / glibc PIE helpers, binary staging, and notice installation.
+  toolchain discovery, `kindle_cargo_build_jobs` (default `10`),
+  `kindle_cargo_profile`, `kindle_rustflags_neon`, hardened ARMv7 `zig cc` musl
+  static / glibc PIE helpers, binary staging, and notice installation (see
+  `docs/build-profiles-benchmark.md`).
 - `crates/kindle-ui-harness/` — Zero-extra-dependency KSC/KPW6 headless Slint
   pointer-replay, Gray8 frame diffing, and PNG screenshot capture crate.
 - `c/native_query/` — Static C11 Kindle device status batch query helper
