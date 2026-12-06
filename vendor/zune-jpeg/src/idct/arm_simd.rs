@@ -8,16 +8,16 @@
 
 #![allow(dead_code)]
 
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 use super::scalar::idct_int_1x1;
 
 const SCALE_BITS: i32 = 512 + 65536 + (128 << 17);
 
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 #[repr(align(16))]
 struct Constants([i32; 12]);
 
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 static IDCT_CONSTS: Constants = Constants([
     2217, -7567,    // d0[0], d0[1]
     3135, 4816,     // d1[0], d1[1]
@@ -31,7 +31,7 @@ static IDCT_CONSTS: Constants = Constants([
 /// transpose the top 4x4 (`q8..q11`) and bottom 4x4 (`q12..q15`) in-register,
 /// and store the 8 resulting 4-element rows into `dst_top` (stride `dst_stride`
 /// bytes) and `dst_bot` (stride `dst_stride` bytes).
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 #[inline(always)]
 unsafe fn idct_pass1_4cols_neon(
     src_col: *const i32,
@@ -162,7 +162,7 @@ unsafe fn idct_pass1_4cols_neon(
 /// shift by 17 with `SCALE_BITS`, clamp `[0, 255]`, transpose each 4x4 half,
 /// narrow `i32 -> i16`, and write 4 output rows into `out_ptr` with `out_stride`
 /// bytes between consecutive rows.
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 #[inline(always)]
 unsafe fn idct_pass2_4rows_neon(
     src_col: *const i32,
@@ -296,7 +296,7 @@ unsafe fn idct_pass2_4rows_neon(
     );
 }
 
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 pub fn idct_arm_simd(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
     // Fast DC-only check via 128-bit NEON bitwise-OR reduction across all 63 AC coefficients.
     let ac_lo: u32;
@@ -370,7 +370,7 @@ pub fn idct_arm_simd(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: 
     }
 }
 
-#[cfg(target_arch = "arm")]
+#[cfg(all(target_arch = "arm", target_feature = "neon"))]
 pub fn idct_arm_simd_4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
     // Only the top-left 4x4 coefficients are non-zero; columns 4..7 are all zero,
     // so Pass 1 only needs to transform columns 0..3 into tmp[0..32] while tmp[32..64] stays 0.
@@ -392,12 +392,12 @@ pub fn idct_arm_simd_4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], stri
     }
 }
 
-#[cfg(not(target_arch = "arm"))]
+#[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
 pub fn idct_arm_simd(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
     super::scalar::idct_int(in_vector, out_vector, stride);
 }
 
-#[cfg(not(target_arch = "arm"))]
+#[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
 pub fn idct_arm_simd_4x4(in_vector: &mut [i32; 64], out_vector: &mut [i16], stride: usize) {
     super::scalar::idct4x4(in_vector, out_vector, stride);
 }
