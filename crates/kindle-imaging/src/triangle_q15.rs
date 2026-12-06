@@ -821,6 +821,107 @@ pub fn resize_gray_triangle_q15_into_with_cancel<E>(
 /// Resize a Gray8 crop using Q15 fixed-point Triangle filtering and stream each
 /// completed output row straight from L1 cache to `on_row(y, row_pixels)`.
 #[allow(clippy::too_many_arguments)]
+fn render_triangle_stripe_fused(
+    src: &[u8],
+    stride: usize,
+    crop_x: usize,
+    crop_y: usize,
+    cw: usize,
+    dw: usize,
+    vertical: &Axis,
+    plan: &HorizPlan,
+    y_start: u32,
+    y_end: u32,
+    mut poll_cancel: impl FnMut() -> bool,
+    mut on_row: impl FnMut(usize, &[u8]),
+) -> bool {
+    let mut v_rows = [
+        vec![0u16; cw],
+        vec![0u16; cw],
+        vec![0u16; cw],
+        vec![0u16; cw],
+    ];
+    let mut v_packed = vec![[0u16; 4]; cw];
+    let mut v_acc = Vec::new();
+    let max_v_taps = (vertical.support.ceil() as usize)
+        .saturating_mul(2)
+        .saturating_add(2);
+    let mut w_tmp = Vec::with_capacity(max_v_taps);
+    let mut f_scratch = Vec::with_capacity(max_v_taps);
+    let mut out_rows = [
+        vec![0u8; dw],
+        vec![0u8; dw],
+        vec![0u8; dw],
+        vec![0u8; dw],
+    ];
+
+    let mut y = y_start;
+    while y + 4 <= y_end {
+        if (y - y_start) % CANCEL_ROW_STRIDE == 0 && poll_cancel() {
+            return false;
+        }
+        for r in 0..4usize {
+            let first = vertical.weights(y + r as u32, &mut w_tmp, &mut f_scratch);
+            let src_start = (crop_y + first) * stride + crop_x;
+            if w_tmp.len() > 3 && v_acc.len() < cw {
+                v_acc.resize(cw, 0);
+            }
+            write_vertical_row(src, stride, src_start, &w_tmp, &mut v_acc, &mut v_rows[r]);
+        }
+        pack4_rows(&v_rows[0], &v_rows[1], &v_rows[2], &v_rows[3], &mut v_packed);
+
+        let [o0, o1, o2, o3] = &mut out_rows;
+        match plan {
+            HorizPlan::Fixed1(p) => horiz_fixed_4rows::<1>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed2(p) => horiz_fixed_4rows::<2>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed3(p) => horiz_fixed_4rows::<3>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed4(p) => horiz_fixed_4rows::<4>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed5(p) => horiz_fixed_4rows::<5>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed6(p) => horiz_fixed_4rows::<6>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed7(p) => horiz_fixed_4rows::<7>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed8(p) => horiz_fixed_4rows::<8>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Var { taps, weights } => {
+                horiz_var_4rows(&v_packed, taps, weights, o0, o1, o2, o3)
+            }
+        }
+        for r in 0..4usize {
+            on_row(y as usize + r, &out_rows[r]);
+        }
+        y += 4;
+    }
+
+    while y < y_end {
+        if (y - y_start) % CANCEL_ROW_STRIDE == 0 && poll_cancel() {
+            return false;
+        }
+        let first = vertical.weights(y, &mut w_tmp, &mut f_scratch);
+        let src_start = (crop_y + first) * stride + crop_x;
+        if w_tmp.len() > 3 && v_acc.len() < cw {
+            v_acc.resize(cw, 0);
+        }
+        write_vertical_row(src, stride, src_start, &w_tmp, &mut v_acc, &mut v_rows[0]);
+        match plan {
+            HorizPlan::Fixed1(p) => horiz_fixed_1row::<1>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed2(p) => horiz_fixed_1row::<2>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed3(p) => horiz_fixed_1row::<3>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed4(p) => horiz_fixed_1row::<4>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed5(p) => horiz_fixed_1row::<5>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed6(p) => horiz_fixed_1row::<6>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed7(p) => horiz_fixed_1row::<7>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed8(p) => horiz_fixed_1row::<8>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Var { taps, weights } => {
+                horiz_var_1row(&v_rows[0], taps, weights, &mut out_rows[0])
+            }
+        }
+        on_row(y as usize, &out_rows[0]);
+        y += 1;
+    }
+    true
+}
+
+/// Resize a Gray8 crop using Q15 fixed-point Triangle filtering and stream each
+/// completed output row straight from L1 cache to `on_row(y, row_pixels)`.
+#[allow(clippy::too_many_arguments)]
 pub fn resize_gray_triangle_q15_fused<E>(
     src: &[u8],
     src_stride: u32,
@@ -876,122 +977,189 @@ pub fn resize_gray_triangle_q15_fused<E>(
 
     let vertical = Axis::new(crop.height, dst_height);
     let horizontal = Axis::new(crop.width, dst_width);
+    let plan = build_horiz_plan(&horizontal, cw, dst_width, &mut check_cancel)?;
 
-    let max_h_taps = (horizontal.support.ceil() as usize)
-        .saturating_mul(2)
-        .saturating_add(2);
-    let mut h_taps = Vec::with_capacity(dw);
-    let mut h_weights = Vec::with_capacity(dw.saturating_mul(max_h_taps.min(8)));
-    let mut w_tmp = Vec::with_capacity(max_h_taps);
-    let mut f_scratch = Vec::with_capacity(max_h_taps);
-    let mut observed_max_taps = 0usize;
-    for x in 0..dst_width {
-        if x % 256 == 0 {
-            check_cancel().map_err(Err)?;
-        }
-        let first = horizontal.weights(x, &mut w_tmp, &mut f_scratch);
-        observed_max_taps = observed_max_taps.max(w_tmp.len());
-        let offset = h_weights.len();
-        h_weights.extend_from_slice(&w_tmp);
-        h_taps.push(HorizTap {
-            first,
-            offset,
-            len: w_tmp.len(),
-        });
-    }
-
-    let plan = match observed_max_taps {
-        1 if cw >= 1 => HorizPlan::Fixed1(build_fixed_plan::<1>(&h_taps, &h_weights, cw)),
-        2 if cw >= 2 => HorizPlan::Fixed2(build_fixed_plan::<2>(&h_taps, &h_weights, cw)),
-        3 if cw >= 3 => HorizPlan::Fixed3(build_fixed_plan::<3>(&h_taps, &h_weights, cw)),
-        4 if cw >= 4 => HorizPlan::Fixed4(build_fixed_plan::<4>(&h_taps, &h_weights, cw)),
-        5 if cw >= 5 => HorizPlan::Fixed5(build_fixed_plan::<5>(&h_taps, &h_weights, cw)),
-        6 if cw >= 6 => HorizPlan::Fixed6(build_fixed_plan::<6>(&h_taps, &h_weights, cw)),
-        7 if cw >= 7 => HorizPlan::Fixed7(build_fixed_plan::<7>(&h_taps, &h_weights, cw)),
-        8 if cw >= 8 => HorizPlan::Fixed8(build_fixed_plan::<8>(&h_taps, &h_weights, cw)),
-        _ => HorizPlan::Var {
-            taps: h_taps,
-            weights: h_weights,
+    let mut first_err: Option<E> = None;
+    render_triangle_stripe_fused(
+        src,
+        stride,
+        crop_x,
+        crop_y,
+        cw,
+        dw,
+        &vertical,
+        &plan,
+        0,
+        dst_height,
+        || match check_cancel() {
+            Ok(()) => false,
+            Err(err) => {
+                first_err = Some(err);
+                true
+            }
         },
-    };
+        &mut on_row,
+    );
+    if let Some(err) = first_err {
+        return Err(Err(err));
+    }
+    check_cancel().map_err(Err)
+}
 
-    let mut v_rows = [
-        vec![0u16; cw],
-        vec![0u16; cw],
-        vec![0u16; cw],
-        vec![0u16; cw],
-    ];
-    let mut v_packed = vec![[0u16; 4]; cw];
-    let mut v_acc = Vec::new();
-    let mut out_rows = [
-        vec![0u8; dw],
-        vec![0u8; dw],
-        vec![0u8; dw],
-        vec![0u8; dw],
-    ];
-
-    let mut y = 0u32;
-    while y + 4 <= dst_height {
-        if y % CANCEL_ROW_STRIDE == 0 {
-            check_cancel().map_err(Err)?;
+/// Parallel row-fused Q15 Triangle resizer streaming each 4-row-aligned stripe
+/// straight from L1 cache into a caller-supplied `Sync` row sink (e.g.
+/// quantization + strided canvas blit without allocating an intermediate full
+/// resized frame).
+#[allow(clippy::too_many_arguments)]
+pub fn resize_gray_triangle_q15_fused_parallel<E>(
+    src: &[u8],
+    src_stride: u32,
+    src_height: u32,
+    crop: SourceRect,
+    dst_width: u32,
+    dst_height: u32,
+    mut check_cancel: impl FnMut() -> Result<(), E>,
+    on_row: &(impl Fn(usize, &[u8]) + Sync),
+) -> Result<(), Result<ImagingError, E>> {
+    check_cancel().map_err(Err)?;
+    let stride = src_stride as usize;
+    let src_len = stride
+        .checked_mul(src_height as usize)
+        .ok_or(Ok(ImagingError::DimensionOverflow))?;
+    if src.len() < src_len {
+        return Err(Ok(ImagingError::InvalidBuffer));
+    }
+    let dst_len = (dst_width as usize)
+        .checked_mul(dst_height as usize)
+        .ok_or(Ok(ImagingError::DimensionOverflow))?;
+    let end_x = crop
+        .x
+        .checked_add(crop.width)
+        .ok_or(Ok(ImagingError::DimensionOverflow))?;
+    let end_y = crop
+        .y
+        .checked_add(crop.height)
+        .ok_or(Ok(ImagingError::DimensionOverflow))?;
+    if end_x > src_stride || end_y > src_height {
+        return Err(Ok(ImagingError::InvalidBuffer));
+    }
+    if crop.width == 0 || crop.height == 0 || dst_width == 0 || dst_height == 0 {
+        let zero_row = vec![0u8; dst_width as usize];
+        for y in 0..dst_height as usize {
+            on_row(y, &zero_row);
         }
-        for r in 0..4usize {
-            let first = vertical.weights(y + r as u32, &mut w_tmp, &mut f_scratch);
-            let src_start = (crop_y + first) * stride + crop_x;
-            if w_tmp.len() > 3 && v_acc.len() < cw {
-                v_acc.resize(cw, 0);
-            }
-            write_vertical_row(src, stride, src_start, &w_tmp, &mut v_acc, &mut v_rows[r]);
-        }
-        pack4_rows(&v_rows[0], &v_rows[1], &v_rows[2], &v_rows[3], &mut v_packed);
-
-        let [o0, o1, o2, o3] = &mut out_rows;
-        match &plan {
-            HorizPlan::Fixed1(p) => horiz_fixed_4rows::<1>(&v_packed, p, o0, o1, o2, o3),
-            HorizPlan::Fixed2(p) => horiz_fixed_4rows::<2>(&v_packed, p, o0, o1, o2, o3),
-            HorizPlan::Fixed3(p) => horiz_fixed_4rows::<3>(&v_packed, p, o0, o1, o2, o3),
-            HorizPlan::Fixed4(p) => horiz_fixed_4rows::<4>(&v_packed, p, o0, o1, o2, o3),
-            HorizPlan::Fixed5(p) => horiz_fixed_4rows::<5>(&v_packed, p, o0, o1, o2, o3),
-            HorizPlan::Fixed6(p) => horiz_fixed_4rows::<6>(&v_packed, p, o0, o1, o2, o3),
-            HorizPlan::Fixed7(p) => horiz_fixed_4rows::<7>(&v_packed, p, o0, o1, o2, o3),
-            HorizPlan::Fixed8(p) => horiz_fixed_4rows::<8>(&v_packed, p, o0, o1, o2, o3),
-            HorizPlan::Var { taps, weights } => {
-                horiz_var_4rows(&v_packed, taps, weights, o0, o1, o2, o3)
-            }
-        }
-        for r in 0..4usize {
-            on_row(y as usize + r, &out_rows[r]);
-        }
-        y += 4;
+        return Ok(());
     }
 
-    while y < dst_height {
-        if y % CANCEL_ROW_STRIDE == 0 {
-            check_cancel().map_err(Err)?;
-        }
-        let first = vertical.weights(y, &mut w_tmp, &mut f_scratch);
-        let src_start = (crop_y + first) * stride + crop_x;
-        if w_tmp.len() > 3 && v_acc.len() < cw {
-            v_acc.resize(cw, 0);
-        }
-        write_vertical_row(src, stride, src_start, &w_tmp, &mut v_acc, &mut v_rows[0]);
-        match &plan {
-            HorizPlan::Fixed1(p) => horiz_fixed_1row::<1>(&v_rows[0], p, &mut out_rows[0]),
-            HorizPlan::Fixed2(p) => horiz_fixed_1row::<2>(&v_rows[0], p, &mut out_rows[0]),
-            HorizPlan::Fixed3(p) => horiz_fixed_1row::<3>(&v_rows[0], p, &mut out_rows[0]),
-            HorizPlan::Fixed4(p) => horiz_fixed_1row::<4>(&v_rows[0], p, &mut out_rows[0]),
-            HorizPlan::Fixed5(p) => horiz_fixed_1row::<5>(&v_rows[0], p, &mut out_rows[0]),
-            HorizPlan::Fixed6(p) => horiz_fixed_1row::<6>(&v_rows[0], p, &mut out_rows[0]),
-            HorizPlan::Fixed7(p) => horiz_fixed_1row::<7>(&v_rows[0], p, &mut out_rows[0]),
-            HorizPlan::Fixed8(p) => horiz_fixed_1row::<8>(&v_rows[0], p, &mut out_rows[0]),
-            HorizPlan::Var { taps, weights } => {
-                horiz_var_1row(&v_rows[0], taps, weights, &mut out_rows[0])
+    let crop_x = crop.x as usize;
+    let crop_y = crop.y as usize;
+    let cw = crop.width as usize;
+    let dw = dst_width as usize;
+
+    if crop.width == dst_width && crop.height == dst_height {
+        for y in 0..dst_height as usize {
+            if (y as u32) % CANCEL_ROW_STRIDE == 0 {
+                check_cancel().map_err(Err)?;
             }
+            let start = (crop_y + y) * stride + crop_x;
+            on_row(y, &src[start..start + dw]);
         }
-        on_row(y as usize, &out_rows[0]);
-        y += 1;
+        return check_cancel().map_err(Err);
     }
 
+    let vertical = Axis::new(crop.height, dst_height);
+    let horizontal = Axis::new(crop.width, dst_width);
+    let plan = build_horiz_plan(&horizontal, cw, dst_width, &mut check_cancel)?;
+
+    let workers = stripe_workers(dst_len, dst_height as usize);
+    if workers <= 1 {
+        let mut first_err: Option<E> = None;
+        render_triangle_stripe_fused(
+            src,
+            stride,
+            crop_x,
+            crop_y,
+            cw,
+            dw,
+            &vertical,
+            &plan,
+            0,
+            dst_height,
+            || match check_cancel() {
+                Ok(()) => false,
+                Err(err) => {
+                    first_err = Some(err);
+                    true
+                }
+            },
+            |y, row| on_row(y, row),
+        );
+        if let Some(err) = first_err {
+            return Err(Err(err));
+        }
+        return check_cancel().map_err(Err);
+    }
+
+    let stripe_rows = ((dst_height as usize).div_ceil(workers)).div_ceil(4) * 4;
+    let cancelled = AtomicBool::new(false);
+    let mut first_err: Option<E> = None;
+
+    std::thread::scope(|scope| {
+        let rows0 = (stripe_rows as u32).min(dst_height);
+        let mut cur_y = rows0;
+
+        while cur_y < dst_height {
+            let rows_i = (stripe_rows as u32).min(dst_height - cur_y);
+            let y_start = cur_y;
+            let y_end = cur_y + rows_i;
+            cur_y = y_end;
+            let vertical_ref = &vertical;
+            let plan_ref = &plan;
+            let cancel_flag = &cancelled;
+            scope.spawn(move || {
+                render_triangle_stripe_fused(
+                    src,
+                    stride,
+                    crop_x,
+                    crop_y,
+                    cw,
+                    dw,
+                    vertical_ref,
+                    plan_ref,
+                    y_start,
+                    y_end,
+                    || cancel_flag.load(Ordering::Relaxed),
+                    |y, row| on_row(y, row),
+                );
+            });
+        }
+
+        render_triangle_stripe_fused(
+            src,
+            stride,
+            crop_x,
+            crop_y,
+            cw,
+            dw,
+            &vertical,
+            &plan,
+            0,
+            rows0,
+            || match check_cancel() {
+                Ok(()) => false,
+                Err(err) => {
+                    cancelled.store(true, Ordering::Relaxed);
+                    first_err = Some(err);
+                    true
+                }
+            },
+            |y, row| on_row(y, row),
+        );
+    });
+
+    if let Some(err) = first_err {
+        return Err(Err(err));
+    }
     check_cancel().map_err(Err)
 }
 
@@ -1158,5 +1326,22 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parallel_out, sequential_out);
+
+        let parallel_fused = std::sync::Mutex::new(vec![0u8; (dw * dh) as usize]);
+        resize_gray_triangle_q15_fused_parallel::<()>(
+            &src,
+            sw,
+            sh,
+            SourceRect::full(sw, sh),
+            dw,
+            dh,
+            || Ok(()),
+            &|y, row| {
+                let mut guard = parallel_fused.lock().unwrap();
+                guard[y * dw as usize..(y + 1) * dw as usize].copy_from_slice(row);
+            },
+        )
+        .unwrap();
+        assert_eq!(*parallel_fused.lock().unwrap(), sequential_out);
     }
 }

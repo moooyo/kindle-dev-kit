@@ -78,6 +78,22 @@ bool kindle_evdev_name_equals_ci(const char *name, size_t len, const char *targe
 bool kindle_evdev_name_contains_ci(const char *name, size_t len, const char *needle);
 bool kindle_evdev_name_has_token_ci(const char *name, size_t len, const char *token);
 
+/* Return true iff `name` matches a reviewed Kindle portrait accelerometer
+ * driver (`bma4xy_feature` or `kx132`). */
+bool kindle_evdev_is_known_portrait_sensor(const char *name, size_t len);
+
+/* Parse Linux sysfs `capabilities/{ev,abs,key}` space-separated MSB-first hex
+ * words into a little-endian `unsigned long` word array (zero-filled first). */
+bool kindle_evdev_parse_sysfs_bitmap(const char *text, size_t len,
+                                     unsigned long *words, size_t max_words);
+
+/* Read-only sysfs capability check for `event<index>` (reads `capabilities/ev`,
+ * `capabilities/abs`, and `capabilities/key` without opening `/dev/input/event*`,
+ * avoiding Linux 4.9 `evdev_release()` RCU latency during cold start).
+ * Returns true iff the device advertises EV_ABS with pressure-only axes and no
+ * digitizer keys. */
+bool kindle_evdev_verify_sysfs_caps(const char *sysfs_input_root, unsigned index);
+
 #ifdef __cplusplus
 }
 #endif

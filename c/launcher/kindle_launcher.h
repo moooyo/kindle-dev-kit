@@ -81,6 +81,47 @@ bool kindle_lock_acquire(const char *lock_dir, pid_t owner_pid,
                          uint64_t owner_birth, const char *nonce);
 bool kindle_lock_release(const char *lock_dir, pid_t owner_pid, const char *nonce);
 
+/* Nonce/token, uptime trace, and canonical device-profile helpers */
+bool kindle_valid_hex32(const char *s);
+bool kindle_generate_nonce_hex32(char out[33]);
+bool kindle_read_uptime_str(char *out, size_t cap);
+/* Normalize a Kindle device profile string (`scribe`, `paperwhite`, `kpw6`,
+ * `pw6`, `ksc`) into canonical `"scribe"` or `"paperwhite"`, or NULL. */
+const char *kindle_parse_device_profile(const char *raw);
+
+/* PATH lookup, bounded command capture, and /proc WM process discovery */
+bool kindle_find_in_path(const char *name, char out[PATH_MAX]);
+bool kindle_run_cmd_capture(const char *bin, char *const argv[],
+                            char *out, size_t out_cap,
+                            unsigned timeout_ms, int *out_exit_code);
+
+struct kindle_wm_scan_result {
+    pid_t pids[KINDLE_LAUNCHER_MAX_PAUSED_WM];
+    size_t count;
+    bool any_running;
+    bool any_stopped;
+};
+
+bool kindle_wm_scan_proc_at(const char *proc_root, const char *comm_name,
+                            struct kindle_wm_scan_result *out);
+bool kindle_wm_scan_proc(const char *comm_name, struct kindle_wm_scan_result *out);
+
+/* dirfd-pinned 0700 private record directory (immune to symlink/path swaps) */
+struct kindle_private_dir {
+    int fd;
+    dev_t dev;
+    ino_t ino;
+    char path[PATH_MAX];
+};
+
+bool kindle_private_dir_open(const char *path, struct kindle_private_dir *out);
+bool kindle_private_dir_is_current(const struct kindle_private_dir *dir);
+bool kindle_private_dir_read_trimmed(const struct kindle_private_dir *dir,
+                                     const char *name, char *buf, size_t cap);
+bool kindle_private_dir_write_atomic(const struct kindle_private_dir *dir,
+                                     const char *name, const char *value);
+void kindle_private_dir_close(struct kindle_private_dir *dir);
+
 #ifdef __cplusplus
 }
 #endif

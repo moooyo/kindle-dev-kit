@@ -57,9 +57,14 @@ pub use gestures::{
     TapAction, TapZonePreset, resolve_swipe_turn, resolve_tap_zone,
 };
 pub use input_discovery::{EventCandidate, EventSnapshot, MetadataKind, open_event};
-pub use orientation::{NativePortraitOrientation, decode_portrait_pressure};
+pub use orientation::{
+    NativeOutputMode, NativePortraitCalibration, NativePortraitOrientation,
+    accelerometer_available, decode_portrait_pressure, parse_proc_input_accelerometer_present,
+};
 pub use powerd::{
     CoverReply, CoverReplyStatus, CoverRequest, MAX_RECORD_BYTES, PowerdEvent, PrivateRecordDir,
+    is_valid_hex_nonce, read_proc_parent, read_proc_parent_at, verify_launcher_ancestry,
+    verify_launcher_ancestry_at,
 };
 pub use powerd_props::{
     BATTERY_MAX_PERCENT, POWERD_SERVICE, PROP_AMBER_LEVEL, PROP_BATT_LEVEL, PROP_FL_INTENSITY,

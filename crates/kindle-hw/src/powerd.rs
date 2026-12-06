@@ -250,9 +250,10 @@ impl PrivateRecordDir {
     }
 
     /// Read a record relative to the pinned directory descriptor using
-    /// `openat(..., O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)` so path
-    /// replacement cannot redirect the open and an unexpected FIFO cannot block.
-    pub fn read_bounded_fd(&self, name: &str) -> io::Result<Option<String>> {
+    /// `openat(..., O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)` with an
+    /// explicit byte ceiling so path replacement cannot redirect the open and
+    /// an unexpected FIFO cannot block.
+    pub fn read_bounded_fd_limit(&self, name: &str, max_bytes: usize) -> io::Result<Option<String>> {
         self.ensure_current()?;
         validate_leaf(name)?;
         let c_name = CString::new(name)
@@ -276,10 +277,10 @@ impl PrivateRecordDir {
         let file = unsafe { File::from_raw_fd(fd) };
         let meta = file.metadata()?;
         verify_private(&meta, false)?;
-        let mut buf = Vec::with_capacity(MAX_RECORD_BYTES + 1);
-        file.take((MAX_RECORD_BYTES + 1) as u64)
+        let mut buf = Vec::with_capacity(max_bytes.saturating_add(1).min(64 * 1024));
+        file.take(max_bytes.saturating_add(1) as u64)
             .read_to_end(&mut buf)?;
-        if buf.len() > MAX_RECORD_BYTES {
+        if buf.len() > max_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "private record exceeds maximum size",
@@ -288,6 +289,11 @@ impl PrivateRecordDir {
         let text = String::from_utf8(buf)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 private record"))?;
         Ok(Some(text))
+    }
+
+    /// Read a record relative to the pinned directory descriptor capped at [`MAX_RECORD_BYTES`].
+    pub fn read_bounded_fd(&self, name: &str) -> io::Result<Option<String>> {
+        self.read_bounded_fd_limit(name, MAX_RECORD_BYTES)
     }
 
     pub fn read_bounded(&self, name: &str) -> io::Result<Option<String>> {
@@ -410,6 +416,52 @@ impl PrivateRecordDir {
     }
 }
 
+/// Validate a 32-character hexadecimal launcher session nonce/token.
+pub fn is_valid_hex_nonce(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Read the parent PID (`ppid`) of `pid` from `<proc_root>/<pid>/stat`.
+pub fn read_proc_parent_at(proc_root: &Path, pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    let bytes = std::fs::read(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let summary = crate::system::parse_proc_stat_bytes(&bytes)?;
+    u32::try_from(summary.ppid).ok()
+}
+
+/// Read the parent PID (`ppid`) of `pid` from `/proc/<pid>/stat`.
+pub fn read_proc_parent(pid: u32) -> Option<u32> {
+    read_proc_parent_at(Path::new("/proc"), pid)
+}
+
+/// Verify that `app_pid` is owned by `expected_launcher_pid` either directly
+/// (`ppid == expected_launcher_pid`) or via one intermediate runner hop
+/// (`app_pid -> runner_pid -> expected_launcher_pid`), matching Kindle's
+/// `launcher -> runner -> app` supervision contract.
+pub fn verify_launcher_ancestry_at(
+    proc_root: &Path,
+    app_pid: u32,
+    expected_launcher_pid: u32,
+) -> bool {
+    if app_pid == 0 || expected_launcher_pid == 0 {
+        return false;
+    }
+    let Some(parent) = read_proc_parent_at(proc_root, app_pid) else {
+        return false;
+    };
+    if parent == expected_launcher_pid {
+        return true;
+    }
+    read_proc_parent_at(proc_root, parent) == Some(expected_launcher_pid)
+}
+
+/// Verify 1- or 2-hop launcher ancestry against `/proc`.
+pub fn verify_launcher_ancestry(app_pid: u32, expected_launcher_pid: u32) -> bool {
+    verify_launcher_ancestry_at(Path::new("/proc"), app_pid, expected_launcher_pid)
+}
+
 fn validate_leaf(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name.starts_with('.')
@@ -475,6 +527,21 @@ mod tests {
         assert_eq!(CoverRequest::parse(&encoded), Some(req.clone()));
         assert_eq!(CoverRequest::parse("0 4201 0123456789abcdef0123456789abcdef 12 7 suspend\n"), None);
         assert_eq!(CoverRequest::parse("3 4201 short 12 7 suspend\n"), None);
+        assert!(is_valid_hex_nonce("0123456789abcdef0123456789abcdef"));
+        assert!(!is_valid_hex_nonce("short"));
+        assert!(!is_valid_hex_nonce("0123456789abcdef0123456789abcdeg"));
+
+        let proc_root = std::env::temp_dir().join(format!("kdk-ancestry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proc_root);
+        std::fs::create_dir_all(proc_root.join("300")).unwrap();
+        std::fs::create_dir_all(proc_root.join("200")).unwrap();
+        std::fs::write(proc_root.join("300/stat"), b"300 (app name) S 200 200 100 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 555\n").unwrap();
+        std::fs::write(proc_root.join("200/stat"), b"200 (runner) S 100 100 100 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 444\n").unwrap();
+        assert_eq!(read_proc_parent_at(&proc_root, 300), Some(200));
+        assert!(verify_launcher_ancestry_at(&proc_root, 300, 200));
+        assert!(verify_launcher_ancestry_at(&proc_root, 300, 100));
+        assert!(!verify_launcher_ancestry_at(&proc_root, 300, 999));
+        let _ = std::fs::remove_dir_all(&proc_root);
 
         let reply = CoverReply::for_request(&req, CoverReplyStatus::Presented);
         assert_eq!(CoverReply::parse(&reply.line()), Some(reply));

@@ -233,6 +233,19 @@ class NativeQueryTests(unittest.TestCase):
             srv.close()
             t.join(timeout=2)
 
+    def test_parsers_and_strided_framebuffer_pread(self) -> None:
+        fb_file = Path(self.tmp.name) / "mock_fb0"
+        # 2 rows of stride 6 (visible xres=4): [1,2,3,4, pad,pad, 7,8,9,10, pad,pad]
+        fb_file.write_bytes(bytes([1, 2, 3, 4, 99, 99, 7, 8, 9, 10, 99, 99]))
+        res = subprocess.run(
+            [self.cli, str(fb_file), "self-test"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(res.stdout.strip(), "self-test=OK")
+
 
 if __name__ == "__main__":
     unittest.main()

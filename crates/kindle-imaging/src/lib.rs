@@ -18,6 +18,7 @@ pub mod grayscale;
 #[cfg(feature = "jpeg-luma")]
 pub mod jpeg;
 mod parallel;
+pub mod pool;
 pub mod qr;
 pub mod resize;
 pub mod spatial_dither;
@@ -48,7 +49,7 @@ pub use admission::{
     ImageAdmissionError, ImageAdmissionLimits, validate_dimensions, validate_encoded_len,
 };
 pub use blend::{blend_gray8_pixel, blend_gray8_slice};
-pub use fit::{FitMode, FitOptions, FitPlan, RectU32, plan_image_fit};
+pub use fit::{FitMode, FitOptions, FitPlan, RectU32, plan_image_fit, plan_reader_fit};
 pub use grayscale::{
     composite_on_white, find_first_below, find_last_below, gray8_to_rgb8, gray8_to_rgb8_into,
     luma_a8_row_to_gray, luma_a8_to_gray_with_cancel, rgb_to_luma, rgb_to_luma_exact,
@@ -57,13 +58,17 @@ pub use grayscale::{
 };
 #[cfg(feature = "jpeg-luma")]
 pub use jpeg::{JpegDecodeError, decode_jpeg_direct_luma};
+pub use pool::PixelBufferPool;
 pub use qr::render_qr_matrix_gray8;
 pub use resize::{ResizeFilter, resize_gray, resize_gray_with_cancel};
 pub use spatial_dither::{
-    BAYER8_TABLES, BAYER8_THRESHOLDS, OFF_TABLE, SpatialDither, apply_spatial_dither,
-    apply_spatial_dither_with_cancel, quantize_row_with_thresholds,
+    BAYER4_BINARY_THRESHOLDS, BAYER4_TONE_TABLES, BAYER8_TABLES, BAYER8_THRESHOLDS, OFF_TABLE,
+    SpatialDither, apply_spatial_dither, apply_spatial_dither_with_cancel, bayer4_threshold_gray8,
+    bayer4_threshold_gray8_custom, bayer4_threshold_rgb8, bayer4_threshold_rgb8_custom,
+    quantize_row_with_thresholds,
 };
 pub use triangle_q15::{
     SourceRect, resize_gray_triangle_q15, resize_gray_triangle_q15_fused,
-    resize_gray_triangle_q15_into_with_cancel, using_c_neon_kernels,
+    resize_gray_triangle_q15_fused_parallel, resize_gray_triangle_q15_into_with_cancel,
+    using_c_neon_kernels,
 };

@@ -62,12 +62,13 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   non-blocking wake pipe + `poll(0)` touch preemption guard.
 - `crates/kindle-imaging/` — Zero-dependency E-ink imaging pipeline: Rec.709
   and exact `image` 0.25 grayscale + white-paper alpha compositing, Gray8->RGB8
-  expansion, margin-crop threshold scans, memory-bounded row-by-row `Triangle` /
-  `Lanczos3` grayscale resizers, fast exact-sum Q15 fixed-point Triangle resizer
-  with crop & L1 row-fused streaming (`triangle_q15`), versioned 16-level
-  spatial dithering (`Off`, `Bayer8`, serpentine Q8 `FloydSteinberg`, plus
-  ARMv7 NEON-vectorizable 16-lane row quantization), and optional direct Y-plane
-  JPEG luma decoding (`jpeg-luma`).
+  expansion, margin-crop threshold scans, bounded `PixelBufferPool`, viewport-
+  clamped `plan_reader_fit`, memory-bounded row-by-row `Triangle` / `Lanczos3`
+  grayscale resizers, fast exact-sum Q15 fixed-point Triangle resizer with crop,
+  L1 row-fused streaming & parallel row-fused striping (`triangle_q15`),
+  versioned 16-level spatial dithering (`Off`, `Bayer8`, serpentine Q8
+  `FloydSteinberg`, `BAYER4_TONE_TABLES`, fast-mode NEON Bayer4 binary
+  thresholding), and optional direct Y-plane JPEG luma decoding (`jpeg-luma`).
 - `c/imaging_neon/` — C11 ARMv7 NEON imaging kernels (`kindle_imaging_neon.h`,
   with bit-identical scalar fallback) for Rec.709 / exact RGB8 luma, strided
   f32 & Q8 row accumulation, margin-crop scanning, and Gray8->RGB8 expansion.
@@ -80,10 +81,11 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   and responsive pagination engine (`paginate`, `paginate_paragraphs`,
   pluggable `GlyphMeasurer`, `page_for_byte_offset`; see `docs/t6-roadmap.md`).
 - `crates/slint-backend-kindle/` — Unified Slint 1.17.1 Kindle platform backend
-  built on `kindle-hw` (direct Gray8 reader frames, frame-first event-loop
-  scheduling, `poll(0)` touch preemption, optional `fontdb-stage` /
-  `startup-draw-diagnostics` / `static-default-font` / orientation features,
-  and `FrameObserver` trait).
+  built on `kindle-hw` (direct Gray8 reader frames, `PrerenderedFrameCache`
+  with automatic offscreen buffer recycling, CRC32-checked persistent software
+  `glyph_cache`, `configure_window_geometry`, frame-first event-loop scheduling,
+  `poll(0)` touch preemption, optional `fontdb-stage` / `startup-draw-diagnostics`
+  / `static-default-font` / orientation features, and `FrameObserver` trait).
 - `ui/` — Shared four-layer Slint E-ink UI kit (`@kindle-ui`, see
   `docs/t3-ui-kit-spec.md`): Layer 1 `ui/base/` (`KindleTheme`, atomic widgets,
   commit-on-release `KindleSlider`, `KindleSleepScreen`), Layer 2

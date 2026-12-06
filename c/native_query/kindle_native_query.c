@@ -2,6 +2,7 @@
 #include "kindle_native_query.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -10,6 +11,29 @@
 #include <unistd.h>
 
 #define KINDLE_FBIOGET_VSCREENINFO 0x4600UL
+#define KINDLE_FBIOGET_FSCREENINFO 0x4602UL
+
+struct kindle_fb_fix_screeninfo_abi {
+    char id[16];
+    unsigned long smem_start;
+    uint32_t smem_len;
+    uint32_t type;
+    uint32_t type_aux;
+    uint32_t visual;
+    uint16_t xpanstep;
+    uint16_t ypanstep;
+    uint16_t ywrapstep;
+    uint32_t line_length;
+    unsigned long mmio_start;
+    uint32_t mmio_len;
+    uint32_t accel;
+    uint16_t capabilities;
+    uint16_t reserved[2];
+};
+
+_Static_assert(sizeof(struct kindle_fb_fix_screeninfo_abi) ==
+                   (sizeof(unsigned long) == 4 ? 68 : 80),
+               "fb_fix_screeninfo ABI size mismatch");
 
 struct kindle_fb_bitfield_abi {
     uint32_t offset;
@@ -232,4 +256,122 @@ bool kindle_nq_probe_framebuffer(const char *fb_path,
     out->grayscale = vinfo.grayscale;
     out->rotate = vinfo.rotate;
     return true;
+}
+
+bool kindle_nq_validate_fb_full(const struct kindle_nq_fb_full_info *info) {
+    if (!info) return false;
+    if (info->xres == 0 || info->yres == 0) return false;
+    if (info->xoffset != 0 || info->yoffset != 0) return false;
+    if (info->bits_per_pixel == 0 || (info->bits_per_pixel % 8U) != 0) return false;
+    uint64_t bpp_bytes = info->bits_per_pixel / 8U;
+    uint64_t row_bytes = (uint64_t)info->xres * bpp_bytes;
+    if (row_bytes == 0 || row_bytes > info->line_length) return false;
+    uint64_t total_stride = (uint64_t)info->line_length * (uint64_t)info->yres;
+    if (total_stride == 0 || total_stride > info->smem_len) return false;
+    return true;
+}
+
+static bool probe_fb_full_once(int fd, struct kindle_nq_fb_full_info *out) {
+    struct kindle_fb_var_screeninfo_abi vinfo;
+    struct kindle_fb_fix_screeninfo_abi finfo;
+    memset(&vinfo, 0, sizeof(vinfo));
+    memset(&finfo, 0, sizeof(finfo));
+    if (ioctl(fd, KINDLE_FBIOGET_VSCREENINFO, &vinfo) != 0) return false;
+    if (ioctl(fd, KINDLE_FBIOGET_FSCREENINFO, &finfo) != 0) return false;
+    out->xres = vinfo.xres;
+    out->yres = vinfo.yres;
+    out->xres_virtual = vinfo.xres_virtual;
+    out->yres_virtual = vinfo.yres_virtual;
+    out->xoffset = vinfo.xoffset;
+    out->yoffset = vinfo.yoffset;
+    out->bits_per_pixel = vinfo.bits_per_pixel;
+    out->grayscale = vinfo.grayscale;
+    out->rotate = vinfo.rotate;
+    out->line_length = finfo.line_length;
+    out->smem_len = finfo.smem_len;
+    return kindle_nq_validate_fb_full(out);
+}
+
+bool kindle_nq_probe_framebuffer_full(const char *fb_path,
+                                      bool stable_recheck,
+                                      struct kindle_nq_fb_full_info *out) {
+    if (!out) return false;
+    const char *path = (fb_path && *fb_path) ? fb_path : "/dev/fb0";
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct kindle_nq_fb_full_info first;
+    bool ok = probe_fb_full_once(fd, &first);
+    if (ok && stable_recheck) {
+        struct kindle_nq_fb_full_info second;
+        ok = probe_fb_full_once(fd, &second) &&
+             memcmp(&first, &second, sizeof(first)) == 0;
+    }
+    close(fd);
+    if (ok) {
+        *out = first;
+    }
+    return ok;
+}
+
+bool kindle_nq_pread_framebuffer_rows(int fd,
+                                      const struct kindle_nq_fb_full_info *info,
+                                      uint8_t *dst, size_t dst_len) {
+    if (fd < 0 || !dst || !kindle_nq_validate_fb_full(info)) return false;
+    size_t row_bytes = (size_t)info->xres * (size_t)(info->bits_per_pixel / 8U);
+    if (info->yres > 0 && row_bytes > SIZE_MAX / (size_t)info->yres) return false;
+    size_t needed = row_bytes * (size_t)info->yres;
+    if (dst_len < needed) return false;
+
+    for (uint32_t y = 0; y < info->yres; ++y) {
+        off_t file_off = (off_t)((uint64_t)y * (uint64_t)info->line_length);
+        uint8_t *row_dst = dst + (size_t)y * row_bytes;
+        size_t got = 0;
+        while (got < row_bytes) {
+            ssize_t n = pread(fd, row_dst + got, row_bytes - got, file_off + (off_t)got);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            if (n == 0) return false;
+            got += (size_t)n;
+        }
+    }
+    return true;
+}
+
+char kindle_nq_map_portrait_direction(const char *raw) {
+    if (!raw) return '\0';
+    while (*raw && isspace((unsigned char)*raw)) ++raw;
+    char c = *raw++;
+    while (*raw && isspace((unsigned char)*raw)) ++raw;
+    if (*raw != '\0') return '\0';
+    if (c == 'U' || c == 'L') return 'U';
+    if (c == 'D' || c == 'R') return 'D';
+    return '\0';
+}
+
+int kindle_nq_parse_epdc_mode(const char *raw) {
+    if (!raw) return -1;
+    while (*raw && isspace((unsigned char)*raw)) ++raw;
+    size_t len = strlen(raw);
+    while (len > 0 && isspace((unsigned char)raw[len - 1])) --len;
+    if (len == 2 && memcmp(raw, "Y8", 2) == 0) return 0;
+    if (len == 5 && memcmp(raw, "Y8INV", 5) == 0) return 1;
+    return -1;
+}
+
+bool kindle_nq_parse_blanket_cover_sleep(const char *raw) {
+    if (!raw) return false;
+    const char *p = raw;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ',' || *p == ';')) ++p;
+        const char *start = p;
+        while (*p && !isspace((unsigned char)*p) && *p != ',' && *p != ';') ++p;
+        size_t len = (size_t)(p - start);
+        if ((len == 11 && memcmp(start, "screensaver", 11) == 0) ||
+            (len == 13 && memcmp(start, "adscreensaver", 13) == 0)) {
+            return true;
+        }
+    }
+    return false;
 }

@@ -16,6 +16,112 @@ impl NativePortraitOrientation {
             Self::Down => 180,
         }
     }
+
+    pub const fn flipped(self) -> Self {
+        match self {
+            Self::Up => Self::Down,
+            Self::Down => Self::Up,
+        }
+    }
+
+    /// Parse Kindle `winmgr.accelerometer` direction tokens (`U`/`D`, plus
+    /// Kindle Scribe portrait grouping `L` -> `Up`, `R` -> `Down`).
+    pub fn parse_token(token: &str) -> Option<Self> {
+        match token.trim() {
+            "U" | "L" => Some(Self::Up),
+            "D" | "R" => Some(Self::Down),
+            _ => None,
+        }
+    }
+}
+
+/// Native EPDC grayscale output polarity reported by `com.lab126.winmgr epdcMode`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeOutputMode {
+    Y8,
+    Y8Inv,
+}
+
+impl NativeOutputMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "Y8" => Some(Self::Y8),
+            "Y8INV" => Some(Self::Y8Inv),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Y8 => "Y8",
+            Self::Y8Inv => "Y8INV",
+        }
+    }
+
+    pub const fn is_inverted(self) -> bool {
+        matches!(self, Self::Y8Inv)
+    }
+}
+
+/// Baseline portrait calibration record captured by the native launcher before
+/// taking ownership of `/dev/fb0`.
+///
+/// Supports either a dynamic upright/upside-down baseline (`U <0..3>` / `D <0..3>`)
+/// or a fixed-orientation device without an accelerometer (`FIXED <0..3>`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativePortraitCalibration {
+    pub baseline_direction: Option<NativePortraitOrientation>,
+    pub baseline_rotation: u32,
+}
+
+impl NativePortraitCalibration {
+    /// Parse a single-line launcher calibration record (`"U 3"`, `"D 1"`, or `"FIXED 3"`).
+    pub fn parse_record(raw: &str) -> Option<Self> {
+        let mut parts = raw.split_whitespace();
+        let dir_tok = parts.next()?;
+        let rot_tok = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let baseline_rotation: u32 = rot_tok.parse().ok()?;
+        if baseline_rotation > 3 {
+            return None;
+        }
+        let baseline_direction = if dir_tok == "FIXED" {
+            None
+        } else {
+            Some(NativePortraitOrientation::parse_token(dir_tok)?)
+        };
+        Some(Self {
+            baseline_direction,
+            baseline_rotation,
+        })
+    }
+
+    /// Resolve relative scanout rotation (`0` or `180` degrees) when `/dev/fb0`
+    /// reports `observed_rotation` (`0..=3`). Returns `None` for orthogonal
+    /// quarter-turns (`1` or `3`), which violate the portrait-only contract.
+    pub const fn resolve_scanout_rotation(self, observed_rotation: u32) -> Option<u32> {
+        if observed_rotation > 3 || self.baseline_rotation > 3 {
+            return None;
+        }
+        match (observed_rotation + 4 - self.baseline_rotation) % 4 {
+            0 => Some(0),
+            2 => Some(180),
+            _ => None,
+        }
+    }
+
+    /// Resolve the active portrait orientation given `observed_rotation` (`0..=3`).
+    /// Returns `None` for `FIXED` baselines or orthogonal quarter-turns.
+    pub fn resolve_direction(self, observed_rotation: u32) -> Option<NativePortraitOrientation> {
+        let base = self.baseline_direction?;
+        match self.resolve_scanout_rotation(observed_rotation)? {
+            0 => Some(base),
+            180 => Some(base.flipped()),
+            _ => None,
+        }
+    }
 }
 
 /// Decode Kindle Scribe accelerometer `ABS_PRESSURE` (0x18) orientation codes.
@@ -67,6 +173,48 @@ pub fn sysfs_accelerometer_present(max_event_index: usize) -> Option<bool> {
     snapshot.is_current().then_some(false)
 }
 
+/// Inspect `/proc/bus/input/devices` text for an accelerometer device with
+/// `ABS_PRESSURE` (bit `0x18`) advertised in `B: ABS=...`, without opening any
+/// `/dev/input/event*` node.
+pub fn parse_proc_input_accelerometer_present(proc_devices: &str) -> bool {
+    let mut name_matches = false;
+    let mut has_pressure_abs = false;
+    for line in proc_devices.lines().chain(std::iter::once("")) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if name_matches && has_pressure_abs {
+                return true;
+            }
+            name_matches = false;
+            has_pressure_abs = false;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("N: Name=") {
+            let unquoted = rest.trim().trim_matches('"');
+            name_matches = name_looks_like_accelerometer(unquoted.as_bytes());
+        } else if let Some(rest) = trimmed.strip_prefix("B: ABS=") {
+            // Kernel prints space-separated hex words MSB-first; the lowest word
+            // covers ABS codes 0..31 (or 0..63 on 64-bit), including ABS_PRESSURE (0x18).
+            if let Some(low_hex) = rest.split_whitespace().last() {
+                if let Ok(low_word) = u64::from_str_radix(low_hex, 16) {
+                    has_pressure_abs = (low_word & (1u64 << 0x18)) != 0;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Slint-free sysfs-first accelerometer availability check with a read-only
+/// `/proc/bus/input/devices` fallback (never opens `/dev/input/event*`).
+pub fn accelerometer_available(max_event_index: usize) -> Option<bool> {
+    if let Some(present) = sysfs_accelerometer_present(max_event_index) {
+        return Some(present);
+    }
+    let proc_devices = std::fs::read_to_string("/proc/bus/input/devices").ok()?;
+    Some(parse_proc_input_accelerometer_present(&proc_devices))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +236,45 @@ mod tests {
         assert!(name_looks_like_accelerometer(b"STMicro Accelerometer"));
         assert!(!name_looks_like_accelerometer(b"ft5x06_ts"));
         assert!(!name_looks_like_accelerometer(b"gpio-keys"));
+    }
+
+    #[test]
+    fn parses_native_output_mode_calibration_and_proc_input_devices() {
+        assert_eq!(NativeOutputMode::parse("Y8\n"), Some(NativeOutputMode::Y8));
+        assert_eq!(NativeOutputMode::parse("Y8INV"), Some(NativeOutputMode::Y8Inv));
+        assert_eq!(NativeOutputMode::parse("RGB565"), None);
+        assert!(!NativeOutputMode::Y8.is_inverted());
+        assert!(NativeOutputMode::Y8Inv.is_inverted());
+
+        let cal = NativePortraitCalibration::parse_record("U 3\n").unwrap();
+        assert_eq!(cal.resolve_scanout_rotation(3), Some(0));
+        assert_eq!(cal.resolve_scanout_rotation(1), Some(180));
+        assert_eq!(cal.resolve_scanout_rotation(0), None);
+        assert_eq!(cal.resolve_direction(3), Some(NativePortraitOrientation::Up));
+        assert_eq!(cal.resolve_direction(1), Some(NativePortraitOrientation::Down));
+
+        let fixed = NativePortraitCalibration::parse_record("FIXED 0").unwrap();
+        assert_eq!(fixed.resolve_scanout_rotation(0), Some(0));
+        assert_eq!(fixed.resolve_scanout_rotation(2), Some(180));
+        assert_eq!(fixed.resolve_direction(0), None);
+        assert_eq!(NativePortraitCalibration::parse_record("U 4"), None);
+        assert_eq!(NativePortraitCalibration::parse_record("U 0 extra"), None);
+
+        let proc_with_accel = "\
+I: Bus=0018 Vendor=0000 Product=0000 Version=0000
+N: Name=\"bma4xy_feature\"
+B: EV=9
+B: ABS=1000000
+
+";
+        let proc_touch_only = "\
+I: Bus=0018 Vendor=0000 Product=0000 Version=0000
+N: Name=\"ft5x06_ts\"
+B: EV=b
+B: ABS=1000000
+
+";
+        assert!(parse_proc_input_accelerometer_present(proc_with_accel));
+        assert!(!parse_proc_input_accelerometer_present(proc_touch_only));
     }
 }

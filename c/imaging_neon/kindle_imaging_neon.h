@@ -112,6 +112,18 @@ void kindle_neon_floyd_steinberg_q8_span(uint8_t *row_seg, const int16_t *cur_se
 void kindle_neon_blend_gray8_slice(uint8_t *dst, size_t len,
                                    uint8_t inverse_alpha, uint8_t src_red);
 
+/* Fast-mode 4-phase binary Bayer thresholding:
+ * `out[i] = src[i] > thresh4[i & 3] ? 255 : 0`.
+ */
+void kindle_neon_bayer4_threshold_gray8(uint8_t *out, const uint8_t *src,
+                                        size_t len, const uint8_t thresh4[4]);
+
+/* Fast-mode 4-phase binary Bayer thresholding directly into packed RGB8
+ * (`3 * len` bytes): `out[3*i..3*i+3] = src[i] > thresh4[i & 3] ? 255 : 0`.
+ */
+void kindle_neon_bayer4_threshold_rgb8(uint8_t *out, const uint8_t *src,
+                                       size_t len, const uint8_t thresh4[4]);
+
 #ifdef __cplusplus
 }
 #endif

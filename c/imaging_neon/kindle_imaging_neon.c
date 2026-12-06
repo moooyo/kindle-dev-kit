@@ -825,3 +825,45 @@ void kindle_neon_blend_gray8_slice(uint8_t *restrict dst, size_t len,
         dst[i] = (uint8_t)(((t + 1u + (t >> 8)) >> 8) + (uint32_t)src_red);
     }
 }
+
+void kindle_neon_bayer4_threshold_gray8(uint8_t *restrict out, const uint8_t *restrict src,
+                                        size_t len, const uint8_t thresh4[4]) {
+    size_t i = 0;
+#if KINDLE_HAS_NEON
+    uint8_t t16_buf[16];
+    for (size_t k = 0; k < 16; ++k) {
+        t16_buf[k] = thresh4[k & 3u];
+    }
+    const uint8x16_t t16 = vld1q_u8(t16_buf);
+    for (; i + 16 <= len; i += 16) {
+        uint8x16_t v = vld1q_u8(src + i);
+        vst1q_u8(out + i, vcgtq_u8(v, t16));
+    }
+#endif
+    for (; i < len; ++i) {
+        out[i] = src[i] > thresh4[i & 3u] ? 255u : 0u;
+    }
+}
+
+void kindle_neon_bayer4_threshold_rgb8(uint8_t *restrict out, const uint8_t *restrict src,
+                                       size_t len, const uint8_t thresh4[4]) {
+    size_t i = 0;
+#if KINDLE_HAS_NEON
+    uint8_t t16_buf[16];
+    for (size_t k = 0; k < 16; ++k) {
+        t16_buf[k] = thresh4[k & 3u];
+    }
+    const uint8x16_t t16 = vld1q_u8(t16_buf);
+    for (; i + 16 <= len; i += 16) {
+        uint8x16_t mask = vcgtq_u8(vld1q_u8(src + i), t16);
+        uint8x16x3_t rgb = {{mask, mask, mask}};
+        vst3q_u8(out + 3 * i, rgb);
+    }
+#endif
+    for (; i < len; ++i) {
+        uint8_t m = src[i] > thresh4[i & 3u] ? 255u : 0u;
+        out[3 * i] = m;
+        out[3 * i + 1] = m;
+        out[3 * i + 2] = m;
+    }
+}

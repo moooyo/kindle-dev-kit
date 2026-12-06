@@ -1,17 +1,71 @@
 #define _GNU_SOURCE
 #include "../kindle_native_query.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#define CHECK(cond)                                                          \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            fprintf(stderr, "self-test failed at line %d: %s\n", __LINE__,   \
+                    #cond);                                                  \
+            return 1;                                                        \
+        }                                                                    \
+    } while (0)
+
+static int run_self_test(const char *fb_file) {
+    CHECK(kindle_nq_map_portrait_direction("U\n") == 'U');
+    CHECK(kindle_nq_map_portrait_direction(" L ") == 'U');
+    CHECK(kindle_nq_map_portrait_direction("D") == 'D');
+    CHECK(kindle_nq_map_portrait_direction("R\r\n") == 'D');
+    CHECK(kindle_nq_map_portrait_direction("UD") == '\0');
+    CHECK(kindle_nq_map_portrait_direction("") == '\0');
+
+    CHECK(kindle_nq_parse_epdc_mode("Y8\n") == 0);
+    CHECK(kindle_nq_parse_epdc_mode(" Y8INV ") == 1);
+    CHECK(kindle_nq_parse_epdc_mode("RGB565") == -1);
+
+    CHECK(kindle_nq_parse_blanket_cover_sleep("splash,screensaver,langpicker"));
+    CHECK(kindle_nq_parse_blanket_cover_sleep("adscreensaver"));
+    CHECK(!kindle_nq_parse_blanket_cover_sleep("splash langpicker"));
+    CHECK(!kindle_nq_parse_blanket_cover_sleep("myscreensaver"));
+
+    struct kindle_nq_fb_full_info info;
+    memset(&info, 0, sizeof(info));
+    info.xres = 4;
+    info.yres = 2;
+    info.bits_per_pixel = 8;
+    info.line_length = 6;
+    info.smem_len = 12;
+    CHECK(kindle_nq_validate_fb_full(&info));
+    info.xoffset = 1;
+    CHECK(!kindle_nq_validate_fb_full(&info));
+    info.xoffset = 0;
+
+    int fd = open(fb_file, O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    uint8_t dst[8];
+    CHECK(kindle_nq_pread_framebuffer_rows(fd, &info, dst, sizeof(dst)));
+    close(fd);
+    const uint8_t expected[8] = {1, 2, 3, 4, 7, 8, 9, 10};
+    CHECK(memcmp(dst, expected, sizeof(expected)) == 0);
+    printf("self-test=OK\n");
+    return 0;
+}
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <socket> <status|powerd>\n", argv[0]);
+        fprintf(stderr, "usage: %s <socket|file> <status|powerd|self-test>\n", argv[0]);
         return 64;
     }
     const char *sock = argv[1];
     const char *mode = argv[2];
+    if (strcmp(mode, "self-test") == 0) {
+        return run_self_test(sock);
+    }
     uint64_t deadline = kindle_dbus_monotonic_ms() + 5000ULL;
 
     struct kindle_dbus_client client;

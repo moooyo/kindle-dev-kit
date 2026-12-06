@@ -91,6 +91,34 @@ int main(void) {
     assert(kindle_evdev_capture_snapshot(&opts, &s2));
     assert(!kindle_evdev_snapshots_equal(&s1, &s2));
 
+    /* Known sensor matching & sysfs capability bitmap verification */
+    assert(kindle_evdev_is_known_portrait_sensor("bma4xy_feature", 14));
+    assert(kindle_evdev_is_known_portrait_sensor("kx132-accel", 11));
+    assert(!kindle_evdev_is_known_portrait_sensor("ft5x06_ts", 9));
+
+    char caps_dir[512];
+    char cap_file[600];
+    snprintf(caps_dir, sizeof(caps_dir), "%s/capabilities", dev_sub);
+    mkdir_p(caps_dir);
+    snprintf(cap_file, sizeof(cap_file), "%s/ev", caps_dir);
+    write_file(cap_file, "9\n"); /* EV_SYN | EV_ABS (bit 3) */
+    snprintf(cap_file, sizeof(cap_file), "%s/abs", caps_dir);
+    write_file(cap_file, "1000000\n"); /* ABS_PRESSURE (bit 0x18) only */
+    snprintf(cap_file, sizeof(cap_file), "%s/key", caps_dir);
+    write_file(cap_file, "0\n");
+    assert(kindle_evdev_verify_sysfs_caps(sys_dir, 2));
+
+    /* Adding BTN_TOOL_PEN (0x140) must reject digitizer devices */
+    write_file(cap_file, "1 0 0 0 0 0 0 0 0 0 0\n");
+    {
+        unsigned long bits[KINDLE_EVDEV_KEY_WORDS];
+        assert(kindle_evdev_parse_sysfs_bitmap("0 1000000", 9, bits, KINDLE_EVDEV_KEY_WORDS));
+        assert(kindle_evdev_has_bit(bits, KINDLE_EVDEV_KEY_WORDS, 0x18));
+    }
+    snprintf(cap_file, sizeof(cap_file), "%s/abs", caps_dir);
+    write_file(cap_file, "1000001\n"); /* ABS_X + ABS_PRESSURE -> not pressure-only */
+    assert(!kindle_evdev_verify_sysfs_caps(sys_dir, 2));
+
     /* Cleanup */
     char cmd[320];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);

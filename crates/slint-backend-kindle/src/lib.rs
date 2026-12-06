@@ -21,8 +21,10 @@ mod clipboard;
 mod dithering;
 #[cfg(feature = "startup-draw-diagnostics")]
 pub mod draw_diagnostics;
+mod frame_cache;
 mod frame_observer;
 mod framebuffer;
+pub mod glyph_cache;
 mod gray_target;
 mod input_discovery;
 mod lifecycle;
@@ -43,6 +45,7 @@ mod touch;
 mod wakeup;
 
 pub use dithering::{DitheringHandle, RawImageRegion};
+pub use frame_cache::PrerenderedFrameCache;
 pub use frame_observer::{
     NativeCheckpointPhase, NativeFrameCheckpoint, NativeFrameObservation, NativeFramePhase,
     NativeFrameUnavailable,
@@ -54,6 +57,7 @@ pub use kindle_hw::epdc::{
     probe_native_framebuffer_checked,
 };
 pub use kindle_hw::epdc::night_mode::NightModeConfig;
+pub use kindle_hw::orientation::{NativeOutputMode, NativePortraitCalibration};
 pub use kindle_hw::refresh_policy::{
     LogicalRect, ReaderSceneMode, RefreshKind, RefreshPlan, RefreshPolicyConfig, RefreshPreset,
     RefreshReason, RefreshScheduler,
@@ -132,10 +136,33 @@ pub trait StartupFrameObserver {
 /// Fast sysfs-first check for whether a Kindle accelerometer is present without
 /// opening `/dev/input/event0..31` on devices without one (e.g. KPW6).
 pub fn native_accelerometer_available() -> std::io::Result<bool> {
-    if let Some(present) = kindle_hw::orientation::sysfs_accelerometer_present(31) {
+    if let Some(present) = kindle_hw::orientation::accelerometer_available(31) {
         return Ok(present);
     }
     Ok(observe_native_portrait_sensor()?.is_some())
+}
+
+/// Configure a Slint window's scale factor and physical pixel size in the
+/// canonical Kindle order (`ScaleFactorChanged` -> `set_size` -> `Resized`).
+pub fn configure_window_geometry(
+    window: &slint::Window,
+    physical_width: u32,
+    physical_height: u32,
+    scale_factor: f32,
+) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let physical = slint::PhysicalSize::new(physical_width, physical_height);
+    window.dispatch_event(slint::platform::WindowEvent::ScaleFactorChanged {
+        scale_factor: scale,
+    });
+    window.set_size(physical);
+    window.dispatch_event(slint::platform::WindowEvent::Resized {
+        size: physical.to_logical(scale),
+    });
 }
 
 /// Read-only `/dev/fb0` + sysfs portrait probe returning

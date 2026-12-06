@@ -2,14 +2,17 @@
 #include "kindle_launcher.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -450,4 +453,377 @@ bool kindle_lock_release(const char *lock_dir, pid_t owner_pid, const char *nonc
         return false;
     }
     return remove_lock_files(lock_dir);
+}
+
+bool kindle_valid_hex32(const char *s) {
+    if (!s) return false;
+    for (size_t i = 0; i < 32; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (!isxdigit(c)) return false;
+    }
+    return s[32] == '\0';
+}
+
+bool kindle_generate_nonce_hex32(char out[33]) {
+    if (!out) return false;
+    unsigned char raw[16];
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t off = 0;
+    while (off < sizeof(raw)) {
+        ssize_t n = read(fd, raw + off, sizeof(raw) - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return false;
+        }
+        if (n == 0) {
+            close(fd);
+            return false;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
+    static const char k_hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(raw); ++i) {
+        out[2 * i] = k_hex[(raw[i] >> 4) & 0x0f];
+        out[2 * i + 1] = k_hex[raw[i] & 0x0f];
+    }
+    out[32] = '\0';
+    return true;
+}
+
+bool kindle_read_uptime_str(char *out, size_t cap) {
+    if (!out || cap < 2) return false;
+    int fd = open("/proc/uptime", O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[64];
+        size_t len = 0;
+        bool ok = kindle_read_all_bounded(fd, buf, sizeof(buf), &len);
+        close(fd);
+        if (ok && len > 0) {
+            size_t end = 0;
+            while (end < len && !isspace((unsigned char)buf[end])) ++end;
+            if (end > 0 && end < cap) {
+                memcpy(out, buf, end);
+                out[end] = '\0';
+                return true;
+            }
+        }
+    }
+    uint64_t ms = kindle_monotonic_ms();
+    int n = snprintf(out, cap, "%" PRIu64 ".%03" PRIu64,
+                     (uint64_t)(ms / UINT64_C(1000)),
+                     (uint64_t)(ms % UINT64_C(1000)));
+    return n > 0 && (size_t)n < cap;
+}
+
+const char *kindle_parse_device_profile(const char *raw) {
+    if (!raw) return NULL;
+    while (*raw && isspace((unsigned char)*raw)) ++raw;
+    size_t len = strlen(raw);
+    while (len > 0 && isspace((unsigned char)raw[len - 1])) --len;
+    if (len == 0 || len >= 32) return NULL;
+    char lower[32];
+    for (size_t i = 0; i < len; ++i) {
+        lower[i] = (char)tolower((unsigned char)raw[i]);
+    }
+    lower[len] = '\0';
+    if (strcmp(lower, "scribe") == 0 || strcmp(lower, "ksc") == 0 ||
+        strcmp(lower, "kindle-scribe") == 0) {
+        return "scribe";
+    }
+    if (strcmp(lower, "paperwhite") == 0 || strcmp(lower, "kpw6") == 0 ||
+        strcmp(lower, "pw6") == 0 || strcmp(lower, "paperwhite6") == 0 ||
+        strcmp(lower, "kindle-paperwhite") == 0) {
+        return "paperwhite";
+    }
+    return NULL;
+}
+
+bool kindle_find_in_path(const char *name, char out[PATH_MAX]) {
+    if (!name || !*name || !out) return false;
+    if (strchr(name, '/')) {
+        if (access(name, X_OK) != 0) return false;
+        size_t n = strlen(name);
+        if (n >= PATH_MAX) return false;
+        memcpy(out, name, n + 1);
+        return true;
+    }
+    const char *path_env = getenv("PATH");
+    if (!path_env || !*path_env) {
+        path_env = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    }
+    const char *p = path_env;
+    while (*p) {
+        const char *colon = strchr(p, ':');
+        size_t dir_len = colon ? (size_t)(colon - p) : strlen(p);
+        char dir[PATH_MAX];
+        if (dir_len == 0) {
+            dir[0] = '.';
+            dir[1] = '\0';
+        } else if (dir_len < sizeof(dir)) {
+            memcpy(dir, p, dir_len);
+            dir[dir_len] = '\0';
+        } else {
+            dir[0] = '\0';
+        }
+        if (dir[0] != '\0' && kindle_join_path(out, dir, name) && access(out, X_OK) == 0) {
+            struct stat st;
+            if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) {
+                return true;
+            }
+        }
+        if (!colon) break;
+        p = colon + 1;
+    }
+    return false;
+}
+
+bool kindle_run_cmd_capture(const char *bin, char *const argv[],
+                            char *out, size_t out_cap,
+                            unsigned timeout_ms, int *out_exit_code) {
+    if (out && out_cap > 0) out[0] = '\0';
+    if (out_exit_code) *out_exit_code = -1;
+    if (!bin || !*bin || !argv || !argv[0]) return false;
+
+    int pipefd[2] = {-1, -1};
+    if (pipe(pipefd) != 0) return false;
+    (void)fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
+    (void)fcntl(pipefd[1], F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(pipefd[0], F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+    if (pid == 0) {
+        (void)setpgid(0, 0);
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDIN_FILENO);
+            if (devnull > STDERR_FILENO) close(devnull);
+        }
+        (void)dup2(pipefd[1], STDOUT_FILENO);
+        (void)dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[0]);
+        close(pipefd[1]);
+        execv(bin, argv);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    uint64_t deadline = kindle_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 1000U);
+    size_t used = 0;
+    bool pipe_open = true;
+    bool timed_out = false;
+    int status = 0;
+    bool reaped = false;
+
+    while (!reaped || pipe_open) {
+        if (pipe_open) {
+            char chunk[512];
+            for (;;) {
+                ssize_t n = read(pipefd[0], chunk, sizeof(chunk));
+                if (n > 0) {
+                    if (out && out_cap > 1 && used < out_cap - 1) {
+                        size_t avail = (out_cap - 1) - used;
+                        size_t copy = (size_t)n < avail ? (size_t)n : avail;
+                        memcpy(out + used, chunk, copy);
+                        used += copy;
+                        out[used] = '\0';
+                    }
+                } else if (n == 0) {
+                    pipe_open = false;
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else {
+                    break;
+                }
+            }
+        }
+        if (!reaped) {
+            pid_t r = waitpid(pid, &status, WNOHANG);
+            if (r == pid) {
+                reaped = true;
+                continue;
+            }
+        }
+        if (reaped && !pipe_open) break;
+
+        uint64_t now = kindle_monotonic_ms();
+        if (now >= deadline) {
+            timed_out = true;
+            break;
+        }
+        uint64_t rem = deadline - now;
+        int wait_ms = rem > 25ULL ? 25 : (int)rem;
+        if (pipe_open) {
+            struct pollfd pfd = { .fd = pipefd[0], .events = POLLIN | POLLHUP };
+            (void)poll(&pfd, 1, wait_ms);
+        } else {
+            kindle_sleep_ms((unsigned)wait_ms);
+        }
+    }
+
+    close(pipefd[0]);
+    if (!reaped) {
+        (void)kill(-pid, SIGKILL);
+        (void)kill(pid, SIGKILL);
+        for (int tries = 0; tries < 20; ++tries) {
+            if (waitpid(pid, &status, WNOHANG) == pid) {
+                reaped = true;
+                break;
+            }
+            kindle_sleep_ms(10);
+        }
+    }
+    if (timed_out || !reaped) return false;
+    if (WIFEXITED(status)) {
+        if (out_exit_code) *out_exit_code = WEXITSTATUS(status);
+        return true;
+    }
+    return false;
+}
+
+bool kindle_wm_scan_proc_at(const char *proc_root, const char *comm_name,
+                            struct kindle_wm_scan_result *out) {
+    if (!proc_root || !comm_name || !*comm_name || !out) return false;
+    memset(out, 0, sizeof(*out));
+    DIR *dir = opendir(proc_root);
+    if (!dir) return false;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        pid_t pid = 0;
+        if (!kindle_parse_pid_strict(ent->d_name, &pid)) continue;
+        char comm_path[PATH_MAX];
+        int n = snprintf(comm_path, sizeof(comm_path), "%s/%d/comm", proc_root, (int)pid);
+        if (n <= 0 || (size_t)n >= sizeof(comm_path)) continue;
+        int fd = open(comm_path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        char comm_buf[64];
+        size_t len = 0;
+        bool ok = kindle_read_all_bounded(fd, comm_buf, sizeof(comm_buf), &len);
+        close(fd);
+        if (!ok) continue;
+        while (len > 0 && (comm_buf[len - 1] == '\n' || comm_buf[len - 1] == '\r')) {
+            comm_buf[--len] = '\0';
+        }
+        if (strcmp(comm_buf, comm_name) != 0) continue;
+
+        struct kindle_proc_info info;
+        if (!kindle_read_proc_info_at(proc_root, pid, &info)) continue;
+        if (info.state == 'Z' || info.state == 'X') continue;
+        if (info.state == 'T' || info.state == 't') {
+            out->any_stopped = true;
+        } else {
+            out->any_running = true;
+        }
+        if (out->count < KINDLE_LAUNCHER_MAX_PAUSED_WM) {
+            out->pids[out->count++] = pid;
+        }
+    }
+    closedir(dir);
+    return true;
+}
+
+bool kindle_wm_scan_proc(const char *comm_name, struct kindle_wm_scan_result *out) {
+    return kindle_wm_scan_proc_at("/proc", comm_name, out);
+}
+
+static bool valid_private_leaf(const char *name) {
+    if (!name || !*name || name[0] == '.') return false;
+    size_t len = strlen(name);
+    if (len > 64) return false;
+    for (size_t i = 0; i < len; ++i) {
+        if (name[i] == '/') return false;
+    }
+    return true;
+}
+
+bool kindle_private_dir_open(const char *path, struct kindle_private_dir *out) {
+    if (!path || !*path || !out) return false;
+    size_t len = strlen(path);
+    if (len >= sizeof(out->path)) return false;
+    memset(out, 0, sizeof(*out));
+    out->fd = -1;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0077) != 0) {
+        close(fd);
+        return false;
+    }
+    out->fd = fd;
+    out->dev = st.st_dev;
+    out->ino = st.st_ino;
+    memcpy(out->path, path, len + 1);
+    return true;
+}
+
+bool kindle_private_dir_is_current(const struct kindle_private_dir *dir) {
+    if (!dir || dir->fd < 0) return false;
+    struct stat st;
+    if (lstat(dir->path, &st) != 0 || !S_ISDIR(st.st_mode)) return false;
+    return st.st_dev == dir->dev && st.st_ino == dir->ino &&
+           st.st_uid == geteuid() && (st.st_mode & 0077) == 0;
+}
+
+bool kindle_private_dir_read_trimmed(const struct kindle_private_dir *dir,
+                                     const char *name, char *buf, size_t cap) {
+    if (!kindle_private_dir_is_current(dir) || !valid_private_leaf(name) || !buf || cap < 2) {
+        return false;
+    }
+    int fd = openat(dir->fd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0077) != 0) {
+        close(fd);
+        return false;
+    }
+    size_t len = 0;
+    bool ok = kindle_read_all_bounded(fd, buf, cap, &len);
+    close(fd);
+    if (!ok) return false;
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+        buf[--len] = '\0';
+    }
+    return true;
+}
+
+bool kindle_private_dir_write_atomic(const struct kindle_private_dir *dir,
+                                     const char *name, const char *value) {
+    if (!kindle_private_dir_is_current(dir) || !valid_private_leaf(name) || !value) {
+        return false;
+    }
+    char tmp_name[128];
+    int n = snprintf(tmp_name, sizeof(tmp_name), ".%s.pending.%d", name, (int)getpid());
+    if (n <= 0 || (size_t)n >= sizeof(tmp_name)) return false;
+    (void)unlinkat(dir->fd, tmp_name, 0);
+    int fd = openat(dir->fd, tmp_name,
+                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    size_t vlen = strlen(value);
+    bool ok = kindle_write_all_fd(fd, value, vlen) && kindle_write_all_fd(fd, "\n", 1);
+    if (ok) (void)fsync(fd);
+    if (close(fd) != 0) ok = false;
+    if (!ok || renameat(dir->fd, tmp_name, dir->fd, name) != 0) {
+        (void)unlinkat(dir->fd, tmp_name, 0);
+        return false;
+    }
+    return true;
+}
+
+void kindle_private_dir_close(struct kindle_private_dir *dir) {
+    if (!dir) return;
+    if (dir->fd >= 0) {
+        close(dir->fd);
+        dir->fd = -1;
+    }
 }

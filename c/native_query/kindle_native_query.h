@@ -58,6 +58,20 @@ struct kindle_nq_fb_info {
     uint32_t rotate;
 };
 
+struct kindle_nq_fb_full_info {
+    uint32_t xres;
+    uint32_t yres;
+    uint32_t xres_virtual;
+    uint32_t yres_virtual;
+    uint32_t xoffset;
+    uint32_t yoffset;
+    uint32_t bits_per_pixel;
+    uint32_t grayscale;
+    uint32_t rotate;
+    uint32_t line_length;
+    uint32_t smem_len;
+};
+
 /* Query canonical Kindle device properties in one pipelined D-Bus batch.
  * Optional properties that fail on older devices leave their `has_*` false.
  * Returns true if the batch transport succeeded (even if optional fields
@@ -86,6 +100,34 @@ int kindle_nq_poll_powerd(struct kindle_dbus_client *client,
  * probe using the stable 160-byte Linux `fb_var_screeninfo` ABI. */
 bool kindle_nq_probe_framebuffer(const char *fb_path,
                                  struct kindle_nq_fb_info *out);
+
+/* Full read-only `/dev/fb0` probe combining `FBIOGET_VSCREENINFO` +
+ * `FBIOGET_FSCREENINFO`, overflow-safe packed-pixel validation, and optional
+ * double-read stability recheck (`stable_recheck`). */
+bool kindle_nq_probe_framebuffer_full(const char *fb_path,
+                                      bool stable_recheck,
+                                      struct kindle_nq_fb_full_info *out);
+
+/* Validate that `info` describes a non-empty, zero-offset, overflow-safe
+ * packed framebuffer whose `line_length * yres` fits inside `smem_len`. */
+bool kindle_nq_validate_fb_full(const struct kindle_nq_fb_full_info *info);
+
+/* Read `info->yres` visible scanlines of `row_bytes` (`xres * (bpp / 8)`) from
+ * an open framebuffer descriptor via `pread(2)` into tightly packed `dst`. */
+bool kindle_nq_pread_framebuffer_rows(int fd,
+                                      const struct kindle_nq_fb_full_info *info,
+                                      uint8_t *dst, size_t dst_len);
+
+/* Map `com.lab126.winmgr accelerometer` replies (`U`/`L` -> 'U', `D`/`R` -> 'D',
+ * anything else -> '\0'). */
+char kindle_nq_map_portrait_direction(const char *raw);
+
+/* Parse `com.lab126.winmgr epdcMode`: returns 0 for `Y8`, 1 for `Y8INV`, -1 otherwise. */
+int kindle_nq_parse_epdc_mode(const char *raw);
+
+/* Return true iff `com.lab126.blanket load` advertises stock screensaver
+ * modules (`screensaver` or `adscreensaver`). */
+bool kindle_nq_parse_blanket_cover_sleep(const char *raw);
 
 #ifdef __cplusplus
 }

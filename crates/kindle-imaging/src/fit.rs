@@ -15,6 +15,8 @@ pub enum FitMode {
     FitHeight,
     /// Fill the entire viewport by center-cropping the source to viewport aspect.
     Cover,
+    /// Stretch the source to fill the entire viewport (`Page` mode).
+    Stretch,
     /// Keep native source dimensions centered in the viewport.
     Original,
 }
@@ -85,6 +87,13 @@ pub fn plan_image_fit(
     };
 
     match mode {
+        FitMode::Stretch => Some(FitPlan {
+            src_crop: full_src,
+            dst_width: viewport_w,
+            dst_height: viewport_h,
+            dst_x: 0,
+            dst_y: 0,
+        }),
         FitMode::Original => Some(FitPlan {
             src_crop: full_src,
             dst_width: src_w,
@@ -185,6 +194,91 @@ pub fn plan_image_fit(
     }
 }
 
+/// Compute a viewport-clamped reader fit plan with optional zoom (`zoom_pct`,
+/// clamped to `>= 100`) and normalized focus point `(focus_x, focus_y)` in
+/// `[0.0, 1.0]` (defaulting to centered `0.5, 0.5`).
+///
+/// Unlike [`plan_image_fit`], when the scaled image exceeds the viewport on an
+/// axis (e.g., `FitWidth`, `FitHeight`, `Original`, or `zoom_pct > 100`), this
+/// helper computes the exact visible `src_crop` sub-window so `dst_width <=
+/// viewport_w` and `dst_height <= viewport_h` always hold, avoiding allocating
+/// off-screen pixels.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_reader_fit(
+    src_w: u32,
+    src_h: u32,
+    viewport_w: u32,
+    viewport_h: u32,
+    mode: FitMode,
+    options: FitOptions,
+    zoom_pct: u16,
+    focus_x: f64,
+    focus_y: f64,
+) -> Option<FitPlan> {
+    let base = plan_image_fit(src_w, src_h, viewport_w, viewport_h, mode, options)?;
+    let zoom = f64::from(zoom_pct.max(100)) / 100.0;
+    let virtual_w = ((f64::from(base.dst_width) * zoom).round().max(1.0)) as u32;
+    let virtual_h = ((f64::from(base.dst_height) * zoom).round().max(1.0)) as u32;
+
+    let fx = if focus_x.is_finite() {
+        focus_x.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let fy = if focus_y.is_finite() {
+        focus_y.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+
+    let (crop_x, crop_w, dst_width, dst_x) = if virtual_w > viewport_w {
+        let visible_src_w = ((f64::from(base.src_crop.width) * f64::from(viewport_w)
+            / f64::from(virtual_w))
+            .round() as u32)
+            .clamp(1, base.src_crop.width);
+        let max_off = base.src_crop.width - visible_src_w;
+        let off = ((f64::from(max_off) * fx).round() as u32).min(max_off);
+        (base.src_crop.x + off, visible_src_w, viewport_w, 0)
+    } else {
+        (
+            base.src_crop.x,
+            base.src_crop.width,
+            virtual_w,
+            center_offset(viewport_w, virtual_w),
+        )
+    };
+
+    let (crop_y, crop_h, dst_height, dst_y) = if virtual_h > viewport_h {
+        let visible_src_h = ((f64::from(base.src_crop.height) * f64::from(viewport_h)
+            / f64::from(virtual_h))
+            .round() as u32)
+            .clamp(1, base.src_crop.height);
+        let max_off = base.src_crop.height - visible_src_h;
+        let off = ((f64::from(max_off) * fy).round() as u32).min(max_off);
+        (base.src_crop.y + off, visible_src_h, viewport_h, 0)
+    } else {
+        (
+            base.src_crop.y,
+            base.src_crop.height,
+            virtual_h,
+            center_offset(viewport_h, virtual_h),
+        )
+    };
+
+    Some(FitPlan {
+        src_crop: RectU32 {
+            x: crop_x,
+            y: crop_y,
+            width: crop_w,
+            height: crop_h,
+        },
+        dst_width,
+        dst_height,
+        dst_x,
+        dst_y,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +302,10 @@ mod tests {
         let up = plan_image_fit(200, 100, 1000, 1000, FitMode::Contain, FitOptions { allow_upscale: true }).unwrap();
         assert_eq!((up.dst_width, up.dst_height), (1000, 500));
 
+        // Stretch fills viewport regardless of aspect ratio.
+        let stretch = plan_image_fit(200, 100, 930, 1240, FitMode::Stretch, FitOptions::default()).unwrap();
+        assert_eq!((stretch.dst_width, stretch.dst_height, stretch.dst_x, stretch.dst_y), (930, 1240, 0, 0));
+
         // Cover crops wide source symmetrically before scaling to fill viewport.
         let cover = plan_image_fit(2000, 1000, 500, 500, FitMode::Cover, FitOptions::default()).unwrap();
         assert_eq!(cover.src_crop, RectU32 { x: 500, y: 0, width: 1000, height: 1000 });
@@ -217,5 +315,20 @@ mod tests {
         // FitWidth lets tall strip exceed viewport height.
         let strip = plan_image_fit(1000, 4000, 500, 800, FitMode::FitWidth, FitOptions::default()).unwrap();
         assert_eq!((strip.dst_width, strip.dst_height), (500, 2000));
+
+        // plan_reader_fit clamps output to viewport and crops source around focus.
+        let reader_strip = plan_reader_fit(
+            1000, 4000, 500, 800, FitMode::FitWidth, FitOptions { allow_upscale: true }, 100, 0.5, 0.5,
+        ).unwrap();
+        assert_eq!((reader_strip.dst_width, reader_strip.dst_height), (500, 800));
+        assert_eq!(reader_strip.src_crop, RectU32 { x: 0, y: 1200, width: 1000, height: 1600 });
+        assert_eq!((reader_strip.dst_x, reader_strip.dst_y), (0, 0));
+
+        // 200% zoom at top-left focus keeps crop anchored at (0, 0).
+        let zoomed = plan_reader_fit(
+            1000, 1000, 500, 500, FitMode::Contain, FitOptions { allow_upscale: true }, 200, 0.0, 0.0,
+        ).unwrap();
+        assert_eq!((zoomed.dst_width, zoomed.dst_height), (500, 500));
+        assert_eq!(zoomed.src_crop, RectU32 { x: 0, y: 0, width: 500, height: 500 });
     }
 }

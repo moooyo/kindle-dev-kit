@@ -178,6 +178,26 @@ int main(void) {
         }
     }
 
+    /* 11. Fast-mode 4-phase binary Bayer thresholding (Gray8 & RGB8). */
+    {
+        const uint8_t thresh4[4] = {8, 136, 40, 168};
+        uint8_t src_b[53];
+        uint8_t out_g[53];
+        uint8_t out_rgb[53 * 3];
+        for (size_t i = 0; i < 53; ++i) {
+            src_b[i] = (uint8_t)((i * 31u + 7u) & 0xffu);
+        }
+        kindle_neon_bayer4_threshold_gray8(out_g, src_b, 53, thresh4);
+        kindle_neon_bayer4_threshold_rgb8(out_rgb, src_b, 53, thresh4);
+        for (size_t i = 0; i < 53; ++i) {
+            uint8_t expect = src_b[i] > thresh4[i & 3u] ? 255u : 0u;
+            assert(out_g[i] == expect);
+            assert(out_rgb[3 * i] == expect);
+            assert(out_rgb[3 * i + 1] == expect);
+            assert(out_rgb[3 * i + 2] == expect);
+        }
+    }
+
     printf("test_imaging_neon: PASS\n");
     return 0;
 }

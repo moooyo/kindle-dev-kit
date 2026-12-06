@@ -89,6 +89,18 @@ impl StartupImage {
             pixels,
         })
     }
+
+    pub const fn width(&self) -> usize {
+        self.width
+    }
+
+    pub const fn height(&self) -> usize {
+        self.height
+    }
+
+    pub const fn pixels(&self) -> &'static [u8] {
+        self.pixels
+    }
 }
 
 /// Text is prepared from the application's translation resources at authoring time.

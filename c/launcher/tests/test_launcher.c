@@ -114,6 +114,74 @@ static void test_owned_child_and_wm_pause_resume(void) {
     assert(waitpid(child, &status, 0) == child);
 }
 
+static void test_nonce_profile_cmd_wm_scan_and_private_dir(const char *tmp_dir) {
+    char nonce[33];
+    assert(kindle_generate_nonce_hex32(nonce));
+    assert(kindle_valid_hex32(nonce));
+    assert(!kindle_valid_hex32("short"));
+    assert(!kindle_valid_hex32("0123456789abcdef0123456789abcdeg"));
+
+    char uptime[64];
+    assert(kindle_read_uptime_str(uptime, sizeof(uptime)));
+    assert(uptime[0] != '\0');
+
+    assert(strcmp(kindle_parse_device_profile("  KSC \n"), "scribe") == 0);
+    assert(strcmp(kindle_parse_device_profile("kpw6"), "paperwhite") == 0);
+    assert(kindle_parse_device_profile("unknown") == NULL);
+
+    char sh_bin[PATH_MAX];
+    assert(kindle_find_in_path("sh", sh_bin));
+    char *argv[] = { sh_bin, "-c", "printf 'hello-kdk'", NULL };
+    char out[64];
+    int exit_code = -1;
+    assert(kindle_run_cmd_capture(sh_bin, argv, out, sizeof(out), 2000, &exit_code));
+    assert(exit_code == 0);
+    assert(strcmp(out, "hello-kdk") == 0);
+
+    /* Fake /proc scan for awesome processes (1 running, 1 stopped). */
+    char fake_proc[PATH_MAX], p1[PATH_MAX], p2[PATH_MAX], fpath[PATH_MAX];
+    assert(kindle_join_path(fake_proc, tmp_dir, "fakeproc"));
+    assert(kindle_mkdir_p(fake_proc, 0700));
+    assert(kindle_join_path(p1, fake_proc, "101"));
+    assert(kindle_join_path(p2, fake_proc, "202"));
+    assert(kindle_mkdir_p(p1, 0700));
+    assert(kindle_mkdir_p(p2, 0700));
+    assert(kindle_write_record_atomic(p1, "comm", "awesome"));
+    assert(kindle_write_record_atomic(p1, "stat", "101 (awesome) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 500"));
+    assert(kindle_write_record_atomic(p2, "comm", "awesome"));
+    assert(kindle_write_record_atomic(p2, "stat", "202 (awesome) T 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 600"));
+
+    struct kindle_wm_scan_result scan;
+    assert(kindle_wm_scan_proc_at(fake_proc, "awesome", &scan));
+    assert(scan.count == 2);
+    assert(scan.any_running);
+    assert(scan.any_stopped);
+
+    /* dirfd-pinned private directory read/write. */
+    char pdir_path[PATH_MAX];
+    assert(kindle_join_path(pdir_path, tmp_dir, "privdir"));
+    assert(mkdir(pdir_path, 0700) == 0);
+    struct kindle_private_dir pdir;
+    assert(kindle_private_dir_open(pdir_path, &pdir));
+    assert(kindle_private_dir_is_current(&pdir));
+    assert(kindle_private_dir_write_atomic(&pdir, "mode", "Y8INV"));
+    char val[32];
+    assert(kindle_private_dir_read_trimmed(&pdir, "mode", val, sizeof(val)));
+    assert(strcmp(val, "Y8INV") == 0);
+    kindle_private_dir_close(&pdir);
+
+    /* Cleanup temp subdirs */
+    if (kindle_join_path(fpath, pdir_path, "mode")) unlink(fpath);
+    rmdir(pdir_path);
+    if (kindle_join_path(fpath, p1, "comm")) unlink(fpath);
+    if (kindle_join_path(fpath, p1, "stat")) unlink(fpath);
+    rmdir(p1);
+    if (kindle_join_path(fpath, p2, "comm")) unlink(fpath);
+    if (kindle_join_path(fpath, p2, "stat")) unlink(fpath);
+    rmdir(p2);
+    rmdir(fake_proc);
+}
+
 int main(void) {
     char tmpl[] = "/tmp/kindle-launcher-test.XXXXXX";
     char *tmp_dir = mkdtemp(tmpl);
@@ -124,6 +192,7 @@ int main(void) {
     test_prettyversion_and_allowlist(tmp_dir);
     test_lock_acquire_contention_and_stale_reclaim(tmp_dir);
     test_owned_child_and_wm_pause_resume();
+    test_nonce_profile_cmd_wm_scan_and_private_dir(tmp_dir);
 
     char pv[PATH_MAX], al[PATH_MAX];
     if (kindle_join_path(pv, tmp_dir, "prettyversion.txt")) unlink(pv);
