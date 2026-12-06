@@ -21,6 +21,13 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
 - `c/hot_pages/` — Static C11 `KHOT0001` sequential `pread(2)` prefetcher,
   FAT32-tolerant ext3 mirror, Kindle `/mnt/us` FUSE `stat`-based executable
   check, `mincore(2)` cold filtering, and `ioprio` control.
+- `crates/kindle-bench/` — Zero-external-dependency release benchmark harness
+  (`scripts/bench.sh`) covering startup (`Paginator`, font coverage, `KHOT0001`)
+  and reader page-turn (grayscale conversion, resizing, spatial dithering,
+  software Bayer scanout, `GrayMode`, pagination) hot paths with JSON snapshot
+  export (`--out`), baseline diffing (`--compare`), regression gates
+  (`--fail-regression-pct`), optional `--c-neon`, and ARMv7 NEON codegen check
+  (`--arm-asm`).
 - `crates/kindle-fonts/` — Shared two-stage startup/deferred font loading and
   OTF build helpers (`libc`-only): Unicode coverage range gates, read-only
   `O_NOFOLLOW` `mmap` font backing (`MappedFont`), zero-read metadata-checked
@@ -117,6 +124,14 @@ static cross-compile check) via:
 
 ```sh
 scripts/test-all.sh
+```
+
+Run the release performance regression suite (save/compare JSON baselines or
+check ARMv7 NEON codegen) via:
+
+```sh
+scripts/bench.sh --out baseline.json --arm-asm
+scripts/bench.sh --compare baseline.json --fail-regression-pct 10
 ```
 
 ## Submodule Integration
