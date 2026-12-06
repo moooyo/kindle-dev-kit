@@ -40,6 +40,17 @@ struct kindle_startup_snapshot_opts {
     bool allow_mock_evdev;
     /* Set to 0..3 in host tests to bypass FBIOGET_VSCREENINFO; -1 probes hardware. */
     int fb_rotate_override;
+    /* Skip `/proc` WM scan and assume WM is running for theme/portrait queries. */
+    bool skip_wm_scan;
+    /* Enforce strict stock blanket module allowlist (`screensaver` + optional
+     * `langpicker`, `blankwindow`, `usb`) instead of only rejecting `ad_screensaver`. */
+    bool strict_blanket_modules;
+    /* Re-query `com.lab126.winmgr/epdcMode` in the post-framebuffer verification
+     * batch and reject portrait / clear `epdc` if it changed mid-snapshot. */
+    bool verify_epdc_stable;
+    /* Override portrait sensor presence for test harnesses:
+     * 0 = probe hardware/mock evdev (default), 1 = force FIXED, 2 = force sensor. */
+    int sensor_override;
 };
 
 struct kindle_startup_snapshot_result {
@@ -47,6 +58,9 @@ struct kindle_startup_snapshot_result {
     pid_t wm_pids[KINDLE_SS_MAX_WM_PIDS];
     size_t wm_count;
     int cover_sleep; /* -1 skipped, 0 unsupported/ads, 1 supported */
+    int power_active; /* -1 not queried/error, 0 inactive, 1 active */
+    bool has_sensor; /* true if portrait calibration verified an accelerometer */
+    uint32_t fb_rotate; /* captured framebuffer rotation 0..3 when portrait calibrated */
     char epdc[16]; /* "Y8" | "Y8INV" | "" */
     char portrait[16]; /* "U:0".."D:3" | "FIXED:0".."FIXED:3" | "" */
 };

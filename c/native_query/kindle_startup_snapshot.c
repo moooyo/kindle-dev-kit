@@ -26,6 +26,8 @@ struct ss_sensor {
     int fd;
     bool has_sensor;
     bool used_fast_path;
+    bool used_sysfs_fast_path;
+    bool overridden;
     uint64_t fs_dev;
     uint64_t inode;
     dev_t rdev;
@@ -153,13 +155,164 @@ static void ss_release_sensor(struct ss_sensor *h) {
     }
 }
 
+static bool ss_read_small_file(const char *path, char *buf, size_t max_bytes, size_t *out_len) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    size_t total = 0;
+    for (;;) {
+        ssize_t got = read(fd, buf + total, max_bytes - total);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) {
+            close(fd);
+            return false;
+        }
+        if (got == 0) break;
+        total += (size_t)got;
+        if (total == max_bytes) {
+            char extra;
+            ssize_t more;
+            do {
+                more = read(fd, &extra, 1);
+            } while (more < 0 && errno == EINTR);
+            close(fd);
+            if (more != 0) return false;
+            *out_len = total;
+            return true;
+        }
+    }
+    close(fd);
+    *out_len = total;
+    return true;
+}
+
+static bool ss_parse_sysfs_bitmap(const char *buf, size_t len,
+                                  unsigned long *out, size_t out_words) {
+    memset(out, 0, out_words * sizeof(*out));
+    while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' ')) {
+        len--;
+    }
+    if (len == 0) return false;
+    unsigned long parsed[64];
+    size_t count = 0;
+    size_t pos = 0;
+    const size_t max_hex_digits = sizeof(unsigned long) * 2U;
+    while (pos < len) {
+        if (count >= sizeof(parsed) / sizeof(*parsed)) return false;
+        size_t start = pos;
+        unsigned long word = 0;
+        while (pos < len && buf[pos] != ' ') {
+            unsigned char c = (unsigned char)buf[pos];
+            unsigned long digit;
+            if (c >= '0' && c <= '9') digit = (unsigned long)(c - '0');
+            else if (c >= 'a' && c <= 'f') digit = (unsigned long)(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') digit = (unsigned long)(c - 'A' + 10);
+            else return false;
+            if (pos - start >= max_hex_digits) return false;
+            word = (word << 4) | digit;
+            pos++;
+        }
+        if (pos == start) return false;
+        parsed[count++] = word;
+        if (pos < len) {
+            if (buf[pos] != ' ') return false;
+            pos++;
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        size_t lsb_index = count - 1 - i;
+        if (lsb_index < out_words) out[lsb_index] = parsed[i];
+        else if (parsed[i] != 0) return false;
+    }
+    return true;
+}
+
+/* Verify capabilities of one name-matched candidate purely via kernel sysfs so
+ * we avoid opening/closing evdev (which blocks ~85 ms in Linux 4.9 RCU release).
+ * Returns 1 if verified portrait sensor, 0 if not matching, -1 if sysfs unreadable. */
+static int ss_verify_sensor_via_sysfs_caps(const struct kindle_startup_snapshot_opts *opts,
+                                           unsigned idx) {
+    char path[256], buf[512];
+    size_t len = 0;
+    unsigned long ev_bits[KINDLE_EVDEV_EV_WORDS];
+    unsigned long abs_bits[KINDLE_EVDEV_ABS_WORDS];
+    unsigned long key_bits[KINDLE_EVDEV_KEY_WORDS];
+    const char *sysfs_root = ss_sysfs_input_root(opts);
+
+    if (snprintf(path, sizeof(path), "%s/event%u/device/capabilities/ev", sysfs_root, idx) >=
+        (int)sizeof(path)) {
+        return -1;
+    }
+    if (!ss_read_small_file(path, buf, sizeof(buf), &len) ||
+        !ss_parse_sysfs_bitmap(buf, len, ev_bits, KINDLE_EVDEV_EV_WORDS)) {
+        return -1;
+    }
+    if (snprintf(path, sizeof(path), "%s/event%u/device/capabilities/abs", sysfs_root, idx) >=
+        (int)sizeof(path)) {
+        return -1;
+    }
+    if (!ss_read_small_file(path, buf, sizeof(buf), &len) ||
+        !ss_parse_sysfs_bitmap(buf, len, abs_bits, KINDLE_EVDEV_ABS_WORDS)) {
+        return -1;
+    }
+    if (snprintf(path, sizeof(path), "%s/event%u/device/capabilities/key", sysfs_root, idx) >=
+        (int)sizeof(path)) {
+        return -1;
+    }
+    if (!ss_read_small_file(path, buf, sizeof(buf), &len) ||
+        !ss_parse_sysfs_bitmap(buf, len, key_bits, KINDLE_EVDEV_KEY_WORDS)) {
+        return -1;
+    }
+    if (!kindle_evdev_has_bit(ev_bits, KINDLE_EVDEV_EV_WORDS, SS_EVENT_ABS) ||
+        kindle_evdev_has_bit(ev_bits, KINDLE_EVDEV_EV_WORDS, SS_EVENT_REL) ||
+        !kindle_evdev_pressure_only_axes(abs_bits, KINDLE_EVDEV_ABS_WORDS)) {
+        return 0;
+    }
+    if (kindle_evdev_has_bit(ev_bits, KINDLE_EVDEV_EV_WORDS, SS_EVENT_KEY) &&
+        kindle_evdev_has_digitizer_keys(key_bits, KINDLE_EVDEV_KEY_WORDS)) {
+        return 0;
+    }
+    return 1;
+}
+
 static bool ss_acquire_sensor(const struct kindle_startup_snapshot_opts *opts, struct ss_sensor *h) {
     memset(h, 0, sizeof(*h));
     h->fd = -1;
 
+    if (opts->sensor_override == 1 || opts->sensor_override == 2) {
+        h->has_sensor = (opts->sensor_override == 2);
+        h->overridden = true;
+        return true;
+    }
+
     struct kindle_evdev_snapshot snap;
     bool snap_ok = ss_capture_evdev_snapshot(opts, &snap);
     if (snap_ok) {
+        if (!opts->allow_mock_evdev) {
+            bool sysfs_ok = true;
+            size_t sysfs_matches = 0;
+            for (size_t i = 0; i < snap.count; ++i) {
+                if (!ss_trusted_sensor_name(snap.entries[i].name)) continue;
+                int v = ss_verify_sensor_via_sysfs_caps(opts, snap.entries[i].index);
+                if (v < 0) {
+                    sysfs_ok = false;
+                    break;
+                }
+                if (v == 1) sysfs_matches++;
+            }
+            if (sysfs_ok) {
+                if (sysfs_matches > 1) return false;
+                struct kindle_evdev_snapshot recheck;
+                if (ss_capture_evdev_snapshot(opts, &recheck) &&
+                    kindle_evdev_snapshots_equal(&snap, &recheck)) {
+                    h->has_sensor = (sysfs_matches == 1);
+                    h->used_fast_path = true;
+                    h->used_sysfs_fast_path = true;
+                    h->snapshot = snap;
+                    return true;
+                }
+            }
+        }
+
         int found_fd = -1;
         struct stat found_st;
         memset(&found_st, 0, sizeof(found_st));
@@ -253,6 +406,12 @@ static bool ss_acquire_sensor(const struct kindle_startup_snapshot_opts *opts, s
 
 static bool ss_reverify_sensor(const struct kindle_startup_snapshot_opts *opts,
                                const struct ss_sensor *h) {
+    if (h->overridden) return true;
+    if (h->used_sysfs_fast_path) {
+        struct kindle_evdev_snapshot current;
+        return ss_capture_evdev_snapshot(opts, &current) &&
+               kindle_evdev_snapshots_equal(&h->snapshot, &current);
+    }
     if (h->has_sensor) {
         struct stat st;
         if (h->fd < 0 || fstat(h->fd, &st) != 0 ||
@@ -336,12 +495,47 @@ static const char *ss_map_accel_direction(const char *raw, bool is_scribe) {
     return NULL;
 }
 
-static bool ss_parse_cover_sleep(const char *reply) {
-    if (!reply || strstr(reply, "ad_screensaver") != NULL) return false;
-    for (const char *c = reply; *c; ++c) {
-        if (!isspace((unsigned char)*c)) return true;
+static bool ss_parse_cover_sleep(const char *reply, bool strict) {
+    if (!reply) return false;
+    if (!strict) {
+        if (strstr(reply, "ad_screensaver") != NULL) return false;
+        for (const char *c = reply; *c; ++c) {
+            if (!isspace((unsigned char)*c)) return true;
+        }
+        return false;
     }
-    return false;
+    size_t len = strlen(reply);
+    if (len == 0) return false;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)reply[i];
+        if (!((c >= 'a' && c <= 'z') || c == '_' || c == ' ' ||
+              c == '\t' || c == '\r' || c == '\n')) {
+            return false;
+        }
+    }
+    bool screensaver = false;
+    size_t pos = 0;
+    while (pos < len) {
+        while (pos < len && (reply[pos] == ' ' || reply[pos] == '\t' ||
+                             reply[pos] == '\r' || reply[pos] == '\n')) {
+            pos++;
+        }
+        if (pos >= len) break;
+        size_t start = pos;
+        while (pos < len && reply[pos] != ' ' && reply[pos] != '\t' &&
+               reply[pos] != '\r' && reply[pos] != '\n') {
+            pos++;
+        }
+        size_t tok_len = pos - start;
+        if (tok_len == 11 && memcmp(reply + start, "screensaver", 11) == 0) {
+            screensaver = true;
+        } else if (!((tok_len == 10 && memcmp(reply + start, "langpicker", 10) == 0) ||
+                     (tok_len == 11 && memcmp(reply + start, "blankwindow", 11) == 0) ||
+                     (tok_len == 3 && memcmp(reply + start, "usb", 3) == 0))) {
+            return false;
+        }
+    }
+    return screensaver;
 }
 
 static bool ss_scan_wm_proc(const struct kindle_startup_snapshot_opts *opts,
@@ -401,9 +595,13 @@ static bool ss_calibrate_portrait(struct kindle_dbus_client *dbus,
                                   const struct kindle_startup_snapshot_opts *opts,
                                   bool is_scribe,
                                   const char *prefetched_power,
+                                  const char *prefetched_epdc,
                                   uint64_t deadline_ms,
-                                  char out[16]) {
+                                  struct kindle_startup_snapshot_result *out) {
     if (!prefetched_power || strcmp(prefetched_power, "active") != 0) {
+        return false;
+    }
+    if (opts->verify_epdc_stable && (!prefetched_epdc || !*prefetched_epdc)) {
         return false;
     }
 
@@ -438,42 +636,72 @@ static bool ss_calibrate_portrait(struct kindle_dbus_client *dbus,
         goto cleanup;
     }
 
+    struct kindle_lipc_query verify[3];
+    memset(verify, 0, sizeof(verify));
+    size_t vcount = 0;
+    int idx_vdir = -1, idx_vepdc = -1, idx_vpow = -1;
     if (sensor.has_sensor) {
-        struct kindle_lipc_query verify[2];
-        memset(verify, 0, sizeof(verify));
-        verify[0] = (struct kindle_lipc_query){
+        idx_vdir = (int)vcount;
+        verify[vcount++] = (struct kindle_lipc_query){
             .service = "com.lab126.winmgr",
             .property = "accelerometer",
             .trim = true,
             .optional = true,
             .max_len = SS_MAX_LIPC_REPLY,
         };
-        verify[1] = (struct kindle_lipc_query){
-            .service = "com.lab126.powerd",
-            .property = "state",
+    }
+    if (opts->verify_epdc_stable) {
+        idx_vepdc = (int)vcount;
+        verify[vcount++] = (struct kindle_lipc_query){
+            .service = "com.lab126.winmgr",
+            .property = "epdcMode",
             .trim = true,
             .optional = true,
             .max_len = SS_MAX_LIPC_REPLY,
         };
-        if (!kindle_dbus_lipc_query_batch(dbus, verify, 2, deadline_ms) ||
-            !verify[0].ok || !verify[1].ok) {
+    }
+    idx_vpow = (int)vcount;
+    verify[vcount++] = (struct kindle_lipc_query){
+        .service = "com.lab126.powerd",
+        .property = "state",
+        .trim = true,
+        .optional = true,
+        .max_len = SS_MAX_LIPC_REPLY,
+    };
+
+    if (!kindle_dbus_lipc_query_batch(dbus, verify, vcount, deadline_ms)) {
+        goto cleanup;
+    }
+    if (!verify[idx_vpow].ok) {
+        out->power_active = -1;
+        goto cleanup;
+    }
+    if (strcmp(verify[idx_vpow].value, "active") != 0) {
+        out->power_active = 0;
+        goto cleanup;
+    }
+    if (idx_vdir >= 0) {
+        if (!verify[idx_vdir].ok) goto cleanup;
+        const char *second_dir = ss_map_accel_direction(verify[idx_vdir].value, is_scribe);
+        if (!second_dir || strcmp(second_dir, first_dir) != 0) {
             goto cleanup;
         }
-        const char *second_dir = ss_map_accel_direction(verify[0].value, is_scribe);
-        if (!second_dir || strcmp(second_dir, first_dir) != 0 ||
-            strcmp(verify[1].value, "active") != 0) {
-            goto cleanup;
-        }
-    } else {
-        if (!kindle_dbus_lipc_get_string(dbus, "com.lab126.powerd", "state",
-                                         true, deadline_ms, reply, sizeof(reply), &rlen) ||
-            strcmp(reply, "active") != 0) {
+    }
+    if (idx_vepdc >= 0) {
+        if (!verify[idx_vepdc].ok || strcmp(verify[idx_vepdc].value, prefetched_epdc) != 0) {
+            out->epdc[0] = '\0';
             goto cleanup;
         }
     }
 
-    int n = snprintf(out, 16, "%s:%u", first_dir, (unsigned int)rot_before);
-    if (n > 0 && n < 16) ok = true;
+    char cal[16];
+    int n = snprintf(cal, sizeof(cal), "%s:%u", first_dir, (unsigned int)rot_before);
+    if (n > 0 && n < (int)sizeof(cal)) {
+        ss_copy_str(out->portrait, sizeof(out->portrait), cal);
+        out->has_sensor = sensor.has_sensor;
+        out->fb_rotate = rot_before;
+        ok = true;
+    }
 
 cleanup:
     ss_release_sensor(&sensor);
@@ -487,8 +715,13 @@ bool kindle_startup_snapshot_run(struct kindle_dbus_client *dbus,
     if (!dbus || dbus->fd < 0 || !opts || !opts->profile || !out) return false;
     memset(out, 0, sizeof(*out));
     out->cover_sleep = opts->with_cover_sleep ? 0 : -1;
+    out->power_active = -1;
 
-    if (!ss_scan_wm_proc(opts, out)) return false;
+    if (opts->skip_wm_scan) {
+        ss_copy_str(out->wm_state, sizeof(out->wm_state), "running");
+    } else if (!ss_scan_wm_proc(opts, out)) {
+        return false;
+    }
 
     bool is_scribe = (strcmp(opts->profile, "scribe") == 0);
     bool need_theme = (opts->with_native_theme && strcmp(out->wm_state, "running") == 0);
@@ -497,7 +730,7 @@ bool kindle_startup_snapshot_run(struct kindle_dbus_client *dbus,
     struct kindle_lipc_query batch[3];
     memset(batch, 0, sizeof(batch));
     size_t count = 0;
-    int idx_cover = -1, idx_epdc = -1, idx_power = -1;
+    int idx_cover = -1, idx_power = -1, idx_epdc = -1;
 
     if (opts->with_cover_sleep) {
         idx_cover = (int)count;
@@ -510,18 +743,18 @@ bool kindle_startup_snapshot_run(struct kindle_dbus_client *dbus,
         };
     }
     if (need_theme) {
-        idx_epdc = (int)count;
-        batch[count++] = (struct kindle_lipc_query){
-            .service = "com.lab126.winmgr",
-            .property = "epdcMode",
-            .trim = true,
-            .optional = true,
-            .max_len = SS_MAX_LIPC_REPLY,
-        };
         idx_power = (int)count;
         batch[count++] = (struct kindle_lipc_query){
             .service = "com.lab126.powerd",
             .property = "state",
+            .trim = true,
+            .optional = true,
+            .max_len = SS_MAX_LIPC_REPLY,
+        };
+        idx_epdc = (int)count;
+        batch[count++] = (struct kindle_lipc_query){
+            .service = "com.lab126.winmgr",
+            .property = "epdcMode",
             .trim = true,
             .optional = true,
             .max_len = SS_MAX_LIPC_REPLY,
@@ -532,7 +765,8 @@ bool kindle_startup_snapshot_run(struct kindle_dbus_client *dbus,
 
     if (opts->with_cover_sleep && idx_cover >= 0 && batch[idx_cover].ok &&
         batch[idx_cover].value_len > 0) {
-        out->cover_sleep = ss_parse_cover_sleep(batch[idx_cover].value) ? 1 : 0;
+        out->cover_sleep =
+            ss_parse_cover_sleep(batch[idx_cover].value, opts->strict_blanket_modules) ? 1 : 0;
     }
     if (need_theme) {
         if (idx_epdc >= 0 && batch[idx_epdc].ok &&
@@ -543,10 +777,11 @@ bool kindle_startup_snapshot_run(struct kindle_dbus_client *dbus,
         const char *power_state = (idx_power >= 0 && batch[idx_power].ok)
                                       ? batch[idx_power].value
                                       : NULL;
-        char cal[16] = { 0 };
-        if (ss_calibrate_portrait(dbus, opts, is_scribe, power_state, deadline_ms, cal)) {
-            ss_copy_str(out->portrait, sizeof(out->portrait), cal);
+        if (power_state) {
+            out->power_active = (strcmp(power_state, "active") == 0) ? 1 : 0;
         }
+        (void)ss_calibrate_portrait(dbus, opts, is_scribe, power_state, out->epdc,
+                                    deadline_ms, out);
     }
     return true;
 }

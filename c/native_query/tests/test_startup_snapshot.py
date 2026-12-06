@@ -267,6 +267,7 @@ class StartupSnapshotTests(unittest.TestCase):
             "wm_state": "running",
             "wm_count": "1",
             "cover_sleep": "1",
+            "power_active": "1",
             "epdc": "Y8INV",
             "portrait": "U:2",
         })
@@ -288,6 +289,7 @@ class StartupSnapshotTests(unittest.TestCase):
             "wm_state": "running",
             "wm_count": "1",
             "cover_sleep": "0",
+            "power_active": "1",
             "epdc": "Y8",
             "portrait": "FIXED:1",
         })
@@ -305,6 +307,7 @@ class StartupSnapshotTests(unittest.TestCase):
             "wm_state": "stopped",
             "wm_count": "1",
             "cover_sleep": "1",
+            "power_active": "-1",
             "epdc": "",
             "portrait": "",
         })
@@ -326,8 +329,32 @@ class StartupSnapshotTests(unittest.TestCase):
             "wm_state": "running",
             "wm_count": "1",
             "cover_sleep": "1",
+            "power_active": "0",
             "epdc": "Y8",
             "portrait": "",
+        })
+
+    def test_strict_blanket_skip_wm_and_verify_epdc(self) -> None:
+        got = self._run_case(
+            profile="scribe",
+            wm_state="none",
+            sensor=False,
+            fb_rot=3,
+            flags="cover,theme,skip_wm,strict_blanket,verify_epdc,force_sensor",
+            replies={
+                "getloadStr": "screensaver adviewer",
+                "getepdcModeStr": "Y8INV",
+                "getstateStr": "active",
+                "getaccelerometerStr": "R",
+            },
+        )
+        self.assertEqual(got, {
+            "wm_state": "running",
+            "wm_count": "0",
+            "cover_sleep": "0",
+            "power_active": "1",
+            "epdc": "Y8INV",
+            "portrait": "D:3",
         })
 
 

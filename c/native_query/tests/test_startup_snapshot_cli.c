@@ -41,6 +41,11 @@ int main(int argc, char **argv) {
         .fb_path = NULL,
         .allow_mock_evdev = true,
         .fb_rotate_override = fb_rot,
+        .skip_wm_scan = strstr(flags, "skip_wm") != NULL,
+        .strict_blanket_modules = strstr(flags, "strict_blanket") != NULL,
+        .verify_epdc_stable = strstr(flags, "verify_epdc") != NULL,
+        .sensor_override = strstr(flags, "force_fixed") != NULL ? 1
+                           : (strstr(flags, "force_sensor") != NULL ? 2 : 0),
     };
     struct kindle_startup_snapshot_result res;
     if (!kindle_startup_snapshot_run(&dbus, &opts, deadline, &res)) {
@@ -53,6 +58,7 @@ int main(int argc, char **argv) {
     printf("wm_state=%s\n", res.wm_state);
     printf("wm_count=%zu\n", res.wm_count);
     printf("cover_sleep=%d\n", res.cover_sleep);
+    printf("power_active=%d\n", res.power_active);
     printf("epdc=%s\n", res.epdc);
     printf("portrait=%s\n", res.portrait);
     return 0;
