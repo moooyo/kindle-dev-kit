@@ -43,22 +43,28 @@ ZIP) with fresh isolated `CARGO_TARGET_DIR`s. Incremental rebuild touches
 
 Config compared:
 - `release`: `opt-level = "z"` (hot crates `-O3`), `lto = "fat"`, `codegen-units = 1`, `strip = true`
-- `release-fast` (app repos): `inherits = "release"`, `lto = "thin"`, `codegen-units = 16`
+- `release-fast` (`cgu=1`, unified default across template and all four apps): `inherits = "release"`, `lto = "thin"`, `codegen-units = 1`
+- `release-fast` (`cgu=16`, evaluated variant): `inherits = "release"`, `lto = "thin"`, `codegen-units = 16`
 
-| Metric | `release` | `release-fast` (`cgu=16`) | Delta (`release-fast` vs `release`) |
+| Metric | `release` (`fat`, `cgu=1`) | `release-fast` (`thin`, `cgu=1`) | `release-fast` (`thin`, `cgu=16`) |
 | --- | --- | --- | --- |
-| Cold full build (`build-kindle.sh` + ZIP) | 148.08 s | 93.84 s | **-54.24 s (-36.6%, 1.58x faster)** |
-| Incremental rebuild (`touch src/main.rs` + ZIP) | 57.78 s | 22.73 s | **-35.05 s (-60.7%, 2.54x faster)** |
-| ARMv7 ELF `legado` size | 29.59 MiB (31,028,696 B) | 32.50 MiB (34,080,504 B) | **+2.91 MiB (+9.8%)** |
-| `.text` section size | 10.10 MiB (10,586,768 B) | 12.26 MiB (12,857,696 B) | **+2.17 MiB (+21.5%)** |
-| `.rodata` section size | 4.14 MiB (4,338,568 B) | 4.31 MiB (4,519,208 B) | **+0.17 MiB (+4.2%)** |
-| ZIP bundle size | 19.35 MiB (20,292,143 B) | 19.81 MiB (20,771,032 B) | **+0.46 MiB (+2.4%)** |
+| Cold full build (`build-kindle.sh`) | 148.08 s (incl. ZIP) | **115.52 s** (stage only) | 85.99 s (stage) / 93.84 s (incl. ZIP) |
+| Incremental rebuild (`touch src/main.rs`) | 57.78 s (incl. ZIP) | **23.52 s** (stage only) | 20.67 s (stage) / 22.73 s (incl. ZIP) |
+| ARMv7 ELF `legado` size | 29.59 MiB (31,028,696 B) | **30.68 MiB (32,172,120 B, +3.7%)** | 32.51 MiB (34,087,288 B, +9.9%) |
+| `.text` section size | 10.10 MiB (10,586,768 B) | **10.88 MiB (11,410,448 B, +7.8%)** | 12.27 MiB (12,862,816 B, +21.5%) |
+| `.rodata` section size | 4.14 MiB (4,338,568 B) | **4.26 MiB (4,468,584 B, +3.0%)** | 4.31 MiB (4,519,784 B, +4.2%) |
 
-> Note on template `codegen-units = 1`: `templates/new-kindle-app/Cargo.toml.example`
-> (commit `71c4d86`) sets `lto = "thin"` with `codegen-units = 1` for new apps
-> to avoid the ~21.5% `.text` growth while still parallelizing ThinLTO across
-> dependency crates. The four existing app repos currently use
-> `codegen-units = 16` for fastest single-crate incremental rebuilds.
+### Why `codegen-units = 1` Won for `release-fast`
+
+- **Nearly identical incremental rebuild speed**: `cgu=1` (23.52 s) is within
+  **2.85 s** of `cgu=16` (20.67 s) — still ~2.46x faster than `release` (57.78 s).
+- **Nearly 3x less `.text` bloat**: `+0.79 MiB (+7.8%)` vs `+2.17 MiB (+21.5%)`,
+  and only `+1.09 MiB (+3.7%)` total ELF overhead over `release`.
+- **No object-file FD explosion**: emits ~1 object per crate instead of ~2,100+,
+  avoiding `ProcessFdQuotaExceeded` even when `ulimit -n` is left at `1024`.
+- All four consuming repos (`aidokuForKindle`, `bilicomics`, `legado-kindle`,
+  `weread`) and `templates/new-kindle-app/Cargo.toml.example` are unified on
+  `lto = "thin"` + `codegen-units = 1`.
 
 ## Physical Kindle Cold-Start & Page-Turn Comparison (`legado-kindle`, Firmware 5.19.5)
 
