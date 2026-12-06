@@ -12,7 +12,7 @@ mod sleep_fence_tests;
 #[cfg(test)]
 mod test_support;
 
-use crate::dithering::{DitheringHandle, software_gray};
+use crate::dithering::{DitheringHandle, software_gray, software_gray_row};
 use crate::gray_target::ScenePixels;
 use crate::refresh::{RefreshWaveform, ResolvedRefresh, SwipeDirection};
 use crate::render_control::GrayMode;
@@ -668,10 +668,7 @@ impl Framebuffer {
                 }
             }
             1 => {
-                for (offset, (destination, &value)) in row_span.iter_mut().zip(pixels).enumerate() {
-                    let value = software_gray(value, x_range.start + offset, y);
-                    *destination = encode_native_gray(value, inverted_gray8);
-                }
+                software_gray_row(row_span, pixels, x_range.start, y, inverted_gray8);
             }
             _ => {
                 for (offset, (dst, &value)) in row_span.chunks_exact_mut(4).zip(pixels).enumerate()
@@ -996,6 +993,21 @@ impl Framebuffer {
         }
         let inverted = self.inverted_gray8.get();
         match scene.pixels {
+            FallbackPixels::Scene(ScenePixels::Gray(pixels))
+                if self.bytes_per_pixel == 1
+                    && !scene.mode.dark_mode
+                    && !scene.mode.black_and_white =>
+            {
+                let src_bytes = crate::gray_target::Gray8Pixel::as_u8_slice(pixels);
+                for y in 0..height {
+                    let src_row = &src_bytes[y * width..(y + 1) * width];
+                    // SAFETY: Coordinates remain within the owned visible mapping.
+                    let dst_row = unsafe {
+                        std::slice::from_raw_parts_mut(self.map.add(y * self.stride), width)
+                    };
+                    software_gray_row(dst_row, src_row, 0, y, inverted);
+                }
+            }
             FallbackPixels::Scene(pixels) => {
                 for y in 0..height {
                     for x in 0..width {

@@ -14,6 +14,17 @@ extern "C" {
 /* Bit-exact Rec.709 reader RGB8 -> Gray8: `(54*R + 183*G + 19*B + 128) >> 8`. */
 void kindle_neon_rgb8_luma_rec709(uint8_t *out, const uint8_t *src, size_t count);
 
+/* Bit-exact Rec.709 reader RGBA8 -> white-composited Gray8:
+ * `luma = (54*R + 183*G + 19*B + 128) >> 8`,
+ * `out  = (luma * A + 255 * (255 - A) + 127) / 255`.
+ */
+void kindle_neon_rgba8_luma_rec709_on_white(uint8_t *out, const uint8_t *src, size_t count);
+
+/* Bit-exact LumaA8 -> white-composited Gray8:
+ * `out = (Y * A + 255 * (255 - A) + 127) / 255`.
+ */
+void kindle_neon_lumaa8_on_white(uint8_t *out, const uint8_t *src, size_t count);
+
 /* Bit-exact `image` 0.25 RGB8 -> Gray8: `(2126*R + 7152*G + 722*B) / 10000`. */
 void kindle_neon_rgb8_luma_exact(uint8_t *out, const uint8_t *src, size_t count);
 

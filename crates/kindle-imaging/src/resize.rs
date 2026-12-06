@@ -6,6 +6,18 @@ use std::ops::Range;
 
 use crate::ImagingError;
 
+#[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+unsafe extern "C" {
+    fn kindle_neon_weighted_rows_init_f32(
+        out: *mut f32,
+        src: *const u8,
+        width: usize,
+        stride: usize,
+        weights: *const f32,
+        taps: usize,
+    );
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ResizeFilter {
     #[default]
@@ -133,16 +145,9 @@ pub fn resize_gray_with_cancel<E>(
             &mut vertical_weights,
             &mut check_cancel,
         )?;
-        scratch.fill(0.0);
-
         let v_weights = &vertical_weights[v_range];
         let source_rows = &src[first * sw..(first + v_weights.len()) * sw];
-        for (source_row, &weight) in source_rows.chunks_exact(sw).zip(v_weights) {
-            check_cancel().map_err(Err)?;
-            for (acc, &px) in scratch.iter_mut().zip(source_row) {
-                *acc += f32::from(px) * weight;
-            }
-        }
+        accumulate_vertical_f32(&mut scratch, source_rows, sw, v_weights);
 
         if dst_height == 1 {
             for (x, out) in output_row.iter_mut().enumerate() {
@@ -158,10 +163,7 @@ pub fn resize_gray_with_cancel<E>(
                 *out = horizontal_pixel(&scratch, h_first, &vertical_weights[h_range]);
             }
         } else {
-            for (x, (sample, out)) in horizontal.iter().zip(output_row.iter_mut()).enumerate() {
-                if x % 256 == 0 {
-                    check_cancel().map_err(Err)?;
-                }
+            for (sample, out) in horizontal.iter().zip(output_row.iter_mut()) {
                 *out = horizontal_pixel(
                     &scratch,
                     sample.first,
@@ -176,12 +178,53 @@ pub fn resize_gray_with_cancel<E>(
 }
 
 #[inline]
+fn accumulate_vertical_f32(scratch: &mut [f32], source_rows: &[u8], sw: usize, v_weights: &[f32]) {
+    #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+    {
+        if v_weights.is_empty() {
+            scratch.fill(0.0);
+            return;
+        }
+        assert!(scratch.len() >= sw && source_rows.len() >= v_weights.len() * sw);
+        // SAFETY: `scratch` holds `sw` floats and `source_rows` holds `v_weights.len()` rows of width `sw`.
+        unsafe {
+            kindle_neon_weighted_rows_init_f32(
+                scratch.as_mut_ptr(),
+                source_rows.as_ptr(),
+                sw,
+                sw,
+                v_weights.as_ptr(),
+                v_weights.len(),
+            );
+        }
+        return;
+    }
+    #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
+    {
+        let mut row_iter = source_rows.chunks_exact(sw).zip(v_weights);
+        let Some((first_row, &w0)) = row_iter.next() else {
+            scratch.fill(0.0);
+            return;
+        };
+        for (acc, &px) in scratch.iter_mut().zip(first_row) {
+            *acc = f32::from(px) * w0;
+        }
+        for (source_row, &weight) in row_iter {
+            for (acc, &px) in scratch.iter_mut().zip(source_row) {
+                *acc += f32::from(px) * weight;
+            }
+        }
+    }
+}
+
+#[inline]
 fn horizontal_pixel(row: &[f32], first: usize, weights: &[f32]) -> u8 {
     let mut sum = 0.0_f32;
     for (&val, &w) in row[first..first + weights.len()].iter().zip(weights) {
         sum += val * w;
     }
-    sum.clamp(0.0, 255.0).round() as u8
+    // Avoid per-pixel libm `roundf` calls on ARMv7 (clamped values are >= 0.0).
+    (sum.clamp(0.0, 255.0) + 0.5) as u8
 }
 
 fn append_weights<E>(

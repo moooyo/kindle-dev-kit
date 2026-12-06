@@ -41,12 +41,42 @@ pub fn convert_rgb_scanline_to_gray(
     dst: &mut [u8],
     mode: GrayMode,
 ) {
-    for (out, chunk) in dst.iter_mut().zip(rgb.chunks_exact(3)) {
-        let luma = ((77 * u32::from(chunk[0])
-            + 150 * u32::from(chunk[1])
-            + 29 * u32::from(chunk[2]))
-            >> 8) as u8;
-        *out = mode.grayscale(luma);
+    match (mode.dark_mode, mode.black_and_white) {
+        (false, false) => {
+            for (out, chunk) in dst.iter_mut().zip(rgb.chunks_exact(3)) {
+                *out = ((77 * u32::from(chunk[0])
+                    + 150 * u32::from(chunk[1])
+                    + 29 * u32::from(chunk[2]))
+                    >> 8) as u8;
+            }
+        }
+        (true, false) => {
+            for (out, chunk) in dst.iter_mut().zip(rgb.chunks_exact(3)) {
+                let luma = ((77 * u32::from(chunk[0])
+                    + 150 * u32::from(chunk[1])
+                    + 29 * u32::from(chunk[2]))
+                    >> 8) as u8;
+                *out = !luma;
+            }
+        }
+        (false, true) => {
+            for (out, chunk) in dst.iter_mut().zip(rgb.chunks_exact(3)) {
+                let luma = ((77 * u32::from(chunk[0])
+                    + 150 * u32::from(chunk[1])
+                    + 29 * u32::from(chunk[2]))
+                    >> 8) as u8;
+                *out = ((luma as i8) >> 7) as u8;
+            }
+        }
+        (true, true) => {
+            for (out, chunk) in dst.iter_mut().zip(rgb.chunks_exact(3)) {
+                let luma = ((77 * u32::from(chunk[0])
+                    + 150 * u32::from(chunk[1])
+                    + 29 * u32::from(chunk[2]))
+                    >> 8) as u8;
+                *out = !(((luma as i8) >> 7) as u8);
+            }
+        }
     }
 }
 
@@ -402,72 +432,63 @@ impl GrayMode {
     #[inline]
     pub fn transform_gray_span_rev(self, dst: &mut [u8], src: &[u8]) {
         debug_assert_eq!(dst.len(), src.len());
-        let n = src.len();
-        let chunks = n / 16;
+        let mut dst_chunks = dst.chunks_exact_mut(16);
+        let mut src_chunks = src.rchunks_exact(16);
         match (self.dark_mode, self.black_and_white) {
             (false, false) => {
-                for i in 0..chunks {
-                    let s_start = n - (i + 1) * 16;
-                    let d_start = i * 16;
-                    let mut block = [0u8; 16];
-                    block.copy_from_slice(&src[s_start..s_start + 16]);
-                    block.reverse();
-                    dst[d_start..d_start + 16].copy_from_slice(&block);
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        dc[i] = sc[15 - i];
+                    }
                 }
-                let rem = n - chunks * 16;
-                for i in 0..rem {
-                    dst[chunks * 16 + i] = src[rem - 1 - i];
+                for (d, &s) in dst_chunks
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(src_chunks.remainder().iter().rev())
+                {
+                    *d = s;
                 }
             }
             (true, false) => {
-                for i in 0..chunks {
-                    let s_start = n - (i + 1) * 16;
-                    let d_start = i * 16;
-                    let mut block = [0u8; 16];
-                    block.copy_from_slice(&src[s_start..s_start + 16]);
-                    block.reverse();
-                    for b in &mut block {
-                        *b = !*b;
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        dc[i] = !sc[15 - i];
                     }
-                    dst[d_start..d_start + 16].copy_from_slice(&block);
                 }
-                let rem = n - chunks * 16;
-                for i in 0..rem {
-                    dst[chunks * 16 + i] = !src[rem - 1 - i];
+                for (d, &s) in dst_chunks
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(src_chunks.remainder().iter().rev())
+                {
+                    *d = !s;
                 }
             }
             (false, true) => {
-                for i in 0..chunks {
-                    let s_start = n - (i + 1) * 16;
-                    let d_start = i * 16;
-                    let mut block = [0u8; 16];
-                    block.copy_from_slice(&src[s_start..s_start + 16]);
-                    block.reverse();
-                    for b in &mut block {
-                        *b = ((*b as i8) >> 7) as u8;
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        dc[i] = ((sc[15 - i] as i8) >> 7) as u8;
                     }
-                    dst[d_start..d_start + 16].copy_from_slice(&block);
                 }
-                let rem = n - chunks * 16;
-                for i in 0..rem {
-                    dst[chunks * 16 + i] = ((src[rem - 1 - i] as i8) >> 7) as u8;
+                for (d, &s) in dst_chunks
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(src_chunks.remainder().iter().rev())
+                {
+                    *d = ((s as i8) >> 7) as u8;
                 }
             }
             (true, true) => {
-                for i in 0..chunks {
-                    let s_start = n - (i + 1) * 16;
-                    let d_start = i * 16;
-                    let mut block = [0u8; 16];
-                    block.copy_from_slice(&src[s_start..s_start + 16]);
-                    block.reverse();
-                    for b in &mut block {
-                        *b = !(((*b as i8) >> 7) as u8);
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        dc[i] = !(((sc[15 - i] as i8) >> 7) as u8);
                     }
-                    dst[d_start..d_start + 16].copy_from_slice(&block);
                 }
-                let rem = n - chunks * 16;
-                for i in 0..rem {
-                    dst[chunks * 16 + i] = !(((src[rem - 1 - i] as i8) >> 7) as u8);
+                for (d, &s) in dst_chunks
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(src_chunks.remainder().iter().rev())
+                {
+                    *d = !(((s as i8) >> 7) as u8);
                 }
             }
         }
@@ -495,21 +516,41 @@ pub fn encode_native_gray_span(dst: &mut [u8], src: &[u8], inverted_gray8: bool)
 /// Return `true` iff every byte is strictly `0x00` or `0xFF` (binary-only DU
 /// safety guard: grayscale frames must never be routed to DU).
 ///
-/// Uses an 8-byte SWAR check: all 8 bits of a byte are equal iff adjacent bit
-/// pairs match (`((b ^ (b >> 1)) & 0x7F) == 0`).
+/// Uses a 16-byte SIMD-friendly identity: `(b.wrapping_add(1)) & 0xFE == 0`
+/// iff `b == 0x00` or `b == 0xFF`, reduced via `u128` per 256-byte block with
+/// zero inner branches so x86_64 SSE2/AVX2 and ARMv7 NEON run at DRAM bandwidth.
 #[inline]
 pub fn all_binary_bytes(bytes: &[u8]) -> bool {
-    const MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        if ((word ^ (word >> 1)) & MASK) != 0 {
+    let mut blocks = bytes.chunks_exact(256);
+    for block in &mut blocks {
+        let mut acc = [0u8; 16];
+        for chunk in block.chunks_exact(16) {
+            let mut lanes = [0u8; 16];
+            lanes.copy_from_slice(chunk);
+            for i in 0..16 {
+                acc[i] |= lanes[i].wrapping_add(1) & 0xFE;
+            }
+        }
+        if u128::from_ne_bytes(acc) != 0 {
             return false;
         }
     }
-    chunks.remainder().iter().all(|&b| b == 0 || b == 255)
+    let mut rem_chunks = blocks.remainder().chunks_exact(16);
+    let mut acc = [0u8; 16];
+    for chunk in &mut rem_chunks {
+        let mut lanes = [0u8; 16];
+        lanes.copy_from_slice(chunk);
+        for i in 0..16 {
+            acc[i] |= lanes[i].wrapping_add(1) & 0xFE;
+        }
+    }
+    if u128::from_ne_bytes(acc) != 0 {
+        return false;
+    }
+    rem_chunks
+        .remainder()
+        .iter()
+        .all(|&b| (b.wrapping_add(1) & 0xFE) == 0)
 }
 
 #[cfg(test)]

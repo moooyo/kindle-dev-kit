@@ -165,6 +165,81 @@ pub fn quantize_row_with_thresholds(src: &[u8], dst: &mut [u8], thresh16: &[u8; 
     dark
 }
 
+/// In-place 16-lane division-free row quantizer matching [`BAYER8_TABLES`] and
+/// [`OFF_TABLE`] bit-for-bit without dark-pixel counting overhead.
+///
+/// Copies 256-byte tiles through a non-aliasing stack buffer so LLVM reliably
+/// auto-vectorizes the 16-lane arithmetic to NEON/SSE2/AVX2 on every target.
+#[inline]
+fn quantize_row_in_place_with_thresholds(row: &mut [u8], thresh16: &[u8; 16]) {
+    let mut tile = [0u8; 256];
+    let mut blocks = row.chunks_exact_mut(256);
+    for block in &mut blocks {
+        tile.copy_from_slice(block);
+        for (sc, dc) in tile.chunks_exact(16).zip(block.chunks_exact_mut(16)) {
+            for i in 0..16 {
+                let v = sc[i];
+                let hi = v >> 4;
+                let hi17 = (hi << 4) | hi;
+                let under = u8::from(v < hi17);
+                let q = hi - under;
+                let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
+                let lvl = q + u8::from(r >= thresh16[i]);
+                dc[i] = (lvl << 4) | lvl;
+            }
+        }
+    }
+    let rem = blocks.into_remainder();
+    let rem_len = rem.len();
+    if rem_len > 0 {
+        tile[..rem_len].copy_from_slice(rem);
+        let mut src_chunks = tile[..rem_len].chunks_exact(16);
+        let mut dst_chunks = rem.chunks_exact_mut(16);
+        for (sc, dc) in (&mut src_chunks).zip(&mut dst_chunks) {
+            for i in 0..16 {
+                let v = sc[i];
+                let hi = v >> 4;
+                let hi17 = (hi << 4) | hi;
+                let under = u8::from(v < hi17);
+                let q = hi - under;
+                let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
+                let lvl = q + u8::from(r >= thresh16[i]);
+                dc[i] = (lvl << 4) | lvl;
+            }
+        }
+        for (i, (&v, d)) in src_chunks
+            .remainder()
+            .iter()
+            .zip(dst_chunks.into_remainder())
+            .enumerate()
+        {
+            let hi = v >> 4;
+            let hi17 = (hi << 4) | hi;
+            let under = u8::from(v < hi17);
+            let q = hi - under;
+            let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
+            let lvl = q + u8::from(r >= thresh16[i]);
+            *d = (lvl << 4) | lvl;
+        }
+    }
+}
+
+/// Branchless, division-free exact equivalent of
+/// `(value + 2176).div_euclid(4352).clamp(0, 15) * 17`.
+///
+/// Since `4352 == 17 << 8`, clamping `v = value + 2176` to `0..=65280` yields
+/// `u = (v >> 8) in 0..=255` with `(v / 4352) == (u / 17)`, computed purely in
+/// registers without division or table-load latency on the error-diffusion chain.
+#[inline(always)]
+fn quantize_floyd_steinberg_q8(value: i32) -> i32 {
+    let vc = (value + 2176).clamp(0, 65_280) as u32;
+    let u = vc >> 8;
+    let hi = u >> 4;
+    let hi17 = (hi << 4) | hi;
+    let lvl = hi - u32::from(u < hi17);
+    ((lvl << 4) | lvl) as i32
+}
+
 /// Apply in-place spatial dithering to a tightly packed Gray8 buffer (`width * height`).
 pub fn apply_spatial_dither(
     pixels: &mut [u8],
@@ -198,57 +273,109 @@ pub fn apply_spatial_dither_with_cancel<E>(
     let active = &mut pixels[..length];
     match algorithm {
         SpatialDither::Off => {
-            for chunk in active.chunks_mut(WORK_BLOCK) {
+            const OFF_THRESH16: [u8; 16] = [9; 16];
+            for chunk in active.chunks_mut(WORK_BLOCK * 8) {
                 check_cancel().map_err(Err)?;
-                for value in chunk {
-                    *value = OFF_TABLE[usize::from(*value)];
-                }
+                quantize_row_in_place_with_thresholds(chunk, &OFF_THRESH16);
             }
         }
         SpatialDither::Bayer8 => {
+            let mut row_thresh = [[0u8; 16]; 8];
+            for y in 0..8 {
+                let base = y * 8;
+                for x in 0..8 {
+                    let t = BAYER8_THRESHOLDS[base + x];
+                    row_thresh[y][x] = t;
+                    row_thresh[y][x + 8] = t;
+                }
+            }
             for (y, row) in active.chunks_exact_mut(width).enumerate() {
-                let row_phase = (y % 8) * 8;
-                for (block, chunk) in row.chunks_mut(WORK_BLOCK).enumerate() {
+                let thresh = &row_thresh[y & 7];
+                // `WORK_BLOCK` (256) is a multiple of 16 and 8, preserving exact Bayer phase.
+                for chunk in row.chunks_mut(WORK_BLOCK * 4) {
                     check_cancel().map_err(Err)?;
-                    for (offset, value) in chunk.iter_mut().enumerate() {
-                        let x = block * WORK_BLOCK + offset;
-                        *value = BAYER8_TABLES[row_phase + (x % 8)][usize::from(*value)];
-                    }
+                    quantize_row_in_place_with_thresholds(chunk, thresh);
                 }
             }
         }
         SpatialDither::FloydSteinberg => {
-            let mut current = vec![0_i32; width + 2];
-            let mut next = vec![0_i32; width + 2];
+            // Q8 diffused error per pixel stays bounded well inside `[-4096, 4096]`,
+            // so `i16` row buffers halve L1 cache traffic while staying bit-identical.
+            let mut current = vec![0_i16; width + 2];
+            let mut next = vec![0_i16; width + 2];
             for (y, row) in active.chunks_exact_mut(width).enumerate() {
-                let reverse = y % 2 != 0;
-                for position in 0..width {
-                    if position % WORK_BLOCK == 0 {
-                        check_cancel().map_err(Err)?;
+                check_cancel().map_err(Err)?;
+                let cur_mid = &current[1..width + 1];
+                if (y & 1) == 0 {
+                    // Forward pass: register-pipeline `carry_right` and `(n0, n1)`
+                    // so every `next[x]` element is written once with no `next.fill(0)`.
+                    let mut carry_right = 0_i32;
+                    let mut n0 = 0_i32;
+                    let mut n1 = 0_i32;
+                    let mut x = 0usize;
+                    while x < width {
+                        let block_end = (x + WORK_BLOCK).min(width);
+                        if x > 0 {
+                            check_cancel().map_err(Err)?;
+                        }
+                        for ((px, &cur_err), next_dst) in row[x..block_end]
+                            .iter_mut()
+                            .zip(&cur_mid[x..block_end])
+                            .zip(&mut next[x..block_end])
+                        {
+                            let value = (i32::from(*px) << 8) + i32::from(cur_err) + carry_right;
+                            let quantized = quantize_floyd_steinberg_q8(value);
+                            *px = quantized as u8;
+                            let error = value - (quantized << 8);
+                            let right = (error * 7) / 16;
+                            let lower_left = (error * 3) / 16;
+                            let lower = (error * 5) / 16;
+                            let lower_right = error - right - lower_left - lower;
+                            carry_right = right;
+                            *next_dst = (n0 + lower_left) as i16;
+                            n0 = n1 + lower;
+                            n1 = lower_right;
+                        }
+                        x = block_end;
                     }
-                    let x = if reverse { width - 1 - position } else { position };
-                    let value = i32::from(row[x]) * 256 + current[x + 1];
-                    let quantized = (value + 2176).div_euclid(4352).clamp(0, 15) * 17;
-                    row[x] = quantized as u8;
-                    let error = value - quantized * 256;
-                    let right = error * 7 / 16;
-                    let lower_left = error * 3 / 16;
-                    let lower = error * 5 / 16;
-                    let lower_right = error - right - lower_left - lower;
-                    if reverse {
-                        current[x] += right;
-                        next[x + 2] += lower_left;
-                        next[x + 1] += lower;
-                        next[x] += lower_right;
-                    } else {
-                        current[x + 2] += right;
-                        next[x] += lower_left;
-                        next[x + 1] += lower;
-                        next[x + 2] += lower_right;
+                    next[width] = n0 as i16;
+                    next[width + 1] = n1 as i16;
+                } else {
+                    // Reverse serpentine pass (`x = width - 1` down to `0`).
+                    let mut carry_right = 0_i32;
+                    let mut n0 = 0_i32;
+                    let mut n1 = 0_i32;
+                    let mut rem = width;
+                    while rem > 0 {
+                        let start = rem.saturating_sub(WORK_BLOCK);
+                        if rem < width {
+                            check_cancel().map_err(Err)?;
+                        }
+                        for ((px, &cur_err), next_dst) in row[start..rem]
+                            .iter_mut()
+                            .rev()
+                            .zip(cur_mid[start..rem].iter().rev())
+                            .zip(next[start + 2..rem + 2].iter_mut().rev())
+                        {
+                            let value = (i32::from(*px) << 8) + i32::from(cur_err) + carry_right;
+                            let quantized = quantize_floyd_steinberg_q8(value);
+                            *px = quantized as u8;
+                            let error = value - (quantized << 8);
+                            let right = (error * 7) / 16;
+                            let lower_left = (error * 3) / 16;
+                            let lower = (error * 5) / 16;
+                            let lower_right = error - right - lower_left - lower;
+                            carry_right = right;
+                            *next_dst = (n0 + lower_left) as i16;
+                            n0 = n1 + lower;
+                            n1 = lower_right;
+                        }
+                        rem = start;
                     }
+                    next[1] = n0 as i16;
+                    next[0] = n1 as i16;
                 }
                 std::mem::swap(&mut current, &mut next);
-                next.fill(0);
             }
         }
     }
@@ -317,5 +444,71 @@ mod tests {
         let mut fs: Vec<u8> = (0..(131 * 19)).map(|i| (i % 256) as u8).collect();
         apply_spatial_dither(&mut fs, 131, 19, SpatialDither::FloydSteinberg).unwrap();
         assert!(fs.iter().all(|&p| p % 17 == 0));
+    }
+
+    #[test]
+    fn floyd_steinberg_and_bayer8_match_reference_bit_for_bit() {
+        // Exhaustive check of division-free FS quantizer over full realistic Q8 range.
+        for v in -20_000..=85_000_i32 {
+            let expected = (v + 2176).div_euclid(4352).clamp(0, 15) * 17;
+            assert_eq!(quantize_floyd_steinberg_q8(v), expected, "mismatch at {v}");
+        }
+
+        // Exact reference implementation of serpentine Q8 Floyd-Steinberg.
+        fn fs_reference(pixels: &mut [u8], width: usize) {
+            let mut current = vec![0_i32; width + 2];
+            let mut next = vec![0_i32; width + 2];
+            for (y, row) in pixels.chunks_exact_mut(width).enumerate() {
+                let reverse = y % 2 != 0;
+                for position in 0..width {
+                    let x = if reverse { width - 1 - position } else { position };
+                    let value = i32::from(row[x]) * 256 + current[x + 1];
+                    let quantized = (value + 2176).div_euclid(4352).clamp(0, 15) * 17;
+                    row[x] = quantized as u8;
+                    let error = value - quantized * 256;
+                    let right = error * 7 / 16;
+                    let lower_left = error * 3 / 16;
+                    let lower = error * 5 / 16;
+                    let lower_right = error - right - lower_left - lower;
+                    if reverse {
+                        current[x] += right;
+                        next[x + 2] += lower_left;
+                        next[x + 1] += lower;
+                        next[x] += lower_right;
+                    } else {
+                        current[x + 2] += right;
+                        next[x] += lower_left;
+                        next[x + 1] += lower;
+                        next[x + 2] += lower_right;
+                    }
+                }
+                std::mem::swap(&mut current, &mut next);
+                next.fill(0);
+            }
+        }
+
+        for &(w, h) in &[(1, 1), (7, 5), (256, 4), (317, 29), (533, 17)] {
+            let src: Vec<u8> = (0..w * h)
+                .map(|i| ((i * 73 + (i >> 3) * 19 + 5) & 0xff) as u8)
+                .collect();
+            let mut got = src.clone();
+            let mut expected = src.clone();
+            apply_spatial_dither(&mut got, w, h, SpatialDither::FloydSteinberg).unwrap();
+            fs_reference(&mut expected, w);
+            assert_eq!(got, expected, "FS mismatch for {w}x{h}");
+
+            // Bayer8 bit-exact parity against 16KB LUT across odd widths > WORK_BLOCK.
+            let mut got_bayer = src.clone();
+            apply_spatial_dither(&mut got_bayer, w, h, SpatialDither::Bayer8).unwrap();
+            for y in 0..h {
+                for x in 0..w {
+                    assert_eq!(
+                        got_bayer[y * w + x],
+                        BAYER8_TABLES[(y % 8) * 8 + (x % 8)][usize::from(src[y * w + x])],
+                        "Bayer8 mismatch at ({x},{y}) for {w}x{h}"
+                    );
+                }
+            }
+        }
     }
 }

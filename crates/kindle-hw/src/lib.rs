@@ -40,7 +40,7 @@ pub use clipboard::{ClipboardKind, ClipboardStore};
 pub use dbus_powerd::{PowerdObserver, PowerdSignal, resolve_system_bus_socket};
 pub use dithering::{
     DitheringError, PhysicalImageRegion, RawImageRegion, read_supported_scribe, software_gray,
-    supported_scribe,
+    software_gray_row, supported_scribe,
 };
 pub use epdc::night_mode::{ModeIo, ModeSnapshot, NightModeApplied, NightModeConfig, NightModeState};
 pub use epdc::{

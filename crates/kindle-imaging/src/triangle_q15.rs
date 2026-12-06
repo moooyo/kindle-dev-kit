@@ -47,7 +47,9 @@ pub const fn using_c_neon_kernels() -> bool {
 }
 
 const Q15_SCALE: u32 = 1 << 15;
+#[cfg(any(test, not(any(feature = "c-neon", feature = "c-neon-extern"))))]
 const VERT_ROUND: u32 = 1 << 7;
+#[cfg(any(test, not(any(feature = "c-neon", feature = "c-neon-extern"))))]
 const VERT_SHIFT: u32 = 8;
 const HORIZ_ROUND: u32 = 1 << 21;
 const HORIZ_SHIFT: u32 = 22;
@@ -470,6 +472,10 @@ enum HorizPlan {
     Fixed2(FixedPlan),
     Fixed3(FixedPlan),
     Fixed4(FixedPlan),
+    Fixed5(FixedPlan),
+    Fixed6(FixedPlan),
+    Fixed7(FixedPlan),
+    Fixed8(FixedPlan),
     Var {
         taps: Vec<HorizTap>,
         weights: Vec<u16>,
@@ -593,6 +599,10 @@ pub fn resize_gray_triangle_q15_fused<E>(
         2 if cw >= 2 => HorizPlan::Fixed2(build_fixed_plan::<2>(&h_taps, &h_weights, cw)),
         3 if cw >= 3 => HorizPlan::Fixed3(build_fixed_plan::<3>(&h_taps, &h_weights, cw)),
         4 if cw >= 4 => HorizPlan::Fixed4(build_fixed_plan::<4>(&h_taps, &h_weights, cw)),
+        5 if cw >= 5 => HorizPlan::Fixed5(build_fixed_plan::<5>(&h_taps, &h_weights, cw)),
+        6 if cw >= 6 => HorizPlan::Fixed6(build_fixed_plan::<6>(&h_taps, &h_weights, cw)),
+        7 if cw >= 7 => HorizPlan::Fixed7(build_fixed_plan::<7>(&h_taps, &h_weights, cw)),
+        8 if cw >= 8 => HorizPlan::Fixed8(build_fixed_plan::<8>(&h_taps, &h_weights, cw)),
         _ => HorizPlan::Var {
             taps: h_taps,
             weights: h_weights,
@@ -635,6 +645,10 @@ pub fn resize_gray_triangle_q15_fused<E>(
             HorizPlan::Fixed2(p) => horiz_fixed_4rows::<2>(&v_packed, p, o0, o1, o2, o3),
             HorizPlan::Fixed3(p) => horiz_fixed_4rows::<3>(&v_packed, p, o0, o1, o2, o3),
             HorizPlan::Fixed4(p) => horiz_fixed_4rows::<4>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed5(p) => horiz_fixed_4rows::<5>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed6(p) => horiz_fixed_4rows::<6>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed7(p) => horiz_fixed_4rows::<7>(&v_packed, p, o0, o1, o2, o3),
+            HorizPlan::Fixed8(p) => horiz_fixed_4rows::<8>(&v_packed, p, o0, o1, o2, o3),
             HorizPlan::Var { taps, weights } => {
                 horiz_var_4rows(&v_packed, taps, weights, o0, o1, o2, o3)
             }
@@ -660,6 +674,10 @@ pub fn resize_gray_triangle_q15_fused<E>(
             HorizPlan::Fixed2(p) => horiz_fixed_1row::<2>(&v_rows[0], p, &mut out_rows[0]),
             HorizPlan::Fixed3(p) => horiz_fixed_1row::<3>(&v_rows[0], p, &mut out_rows[0]),
             HorizPlan::Fixed4(p) => horiz_fixed_1row::<4>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed5(p) => horiz_fixed_1row::<5>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed6(p) => horiz_fixed_1row::<6>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed7(p) => horiz_fixed_1row::<7>(&v_rows[0], p, &mut out_rows[0]),
+            HorizPlan::Fixed8(p) => horiz_fixed_1row::<8>(&v_rows[0], p, &mut out_rows[0]),
             HorizPlan::Var { taps, weights } => {
                 horiz_var_1row(&v_rows[0], taps, weights, &mut out_rows[0])
             }

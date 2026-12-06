@@ -27,6 +27,64 @@ void kindle_neon_rgb8_luma_rec709(uint8_t *restrict out, const uint8_t *restrict
     }
 }
 
+/* Exact division-free `t / 255` for all `0 <= t <= 65534`: `(t + 1 + (t >> 8)) >> 8`. */
+static inline uint8_t composite_on_white_scalar(uint8_t luma, uint8_t alpha) {
+    uint32_t a = alpha;
+    uint32_t t = (uint32_t)luma * a + 255u * (255u - a) + 127u;
+    return (uint8_t)((t + 1u + (t >> 8)) >> 8);
+}
+
+#if KINDLE_HAS_NEON
+static inline uint8x8_t composite_on_white_neon8(uint8x8_t luma, uint8x8_t alpha) {
+    const uint8x8_t white = vdup_n_u8(255);
+    const uint16x8_t c128 = vdupq_n_u16(128);
+    uint8x8_t inv = vsub_u8(white, alpha);
+    /* t = luma * alpha + 255 * inv + 127; t + 1 = luma * alpha + 255 * inv + 128. */
+    uint16x8_t t1 = vmlal_u8(c128, luma, alpha);
+    t1 = vmlal_u8(t1, white, inv);
+    /* Since 127 <= t <= 65152, ((t + 1 + (t >> 8)) >> 8) == ((t1 + ((t1 - 1) >> 8)) >> 8). */
+    uint16x8_t t = vsubq_u16(t1, vdupq_n_u16(1));
+    uint16x8_t q = vaddq_u16(t1, vshrq_n_u16(t, 8));
+    return vshrn_n_u16(q, 8);
+}
+#endif
+
+void kindle_neon_rgba8_luma_rec709_on_white(uint8_t *restrict out, const uint8_t *restrict src, size_t count) {
+    size_t x = 0;
+#if KINDLE_HAS_NEON
+    const uint8x8_t wr = vdup_n_u8(54);
+    const uint8x8_t wg = vdup_n_u8(183);
+    const uint8x8_t wb = vdup_n_u8(19);
+    for (; count - x >= 8; x += 8) {
+        uint8x8x4_t rgba = vld4_u8(src + 4 * x);
+        uint16x8_t sum = vmull_u8(rgba.val[0], wr);
+        sum = vmlal_u8(sum, rgba.val[1], wg);
+        sum = vmlal_u8(sum, rgba.val[2], wb);
+        uint8x8_t luma = vrshrn_n_u16(sum, 8);
+        vst1_u8(out + x, composite_on_white_neon8(luma, rgba.val[3]));
+    }
+#endif
+    for (; x < count; ++x) {
+        const uint8_t *p = src + 4 * x;
+        uint8_t luma = (uint8_t)((54u * p[0] + 183u * p[1] + 19u * p[2] + 128u) >> 8);
+        out[x] = composite_on_white_scalar(luma, p[3]);
+    }
+}
+
+void kindle_neon_lumaa8_on_white(uint8_t *restrict out, const uint8_t *restrict src, size_t count) {
+    size_t x = 0;
+#if KINDLE_HAS_NEON
+    for (; count - x >= 8; x += 8) {
+        uint8x8x2_t ya = vld2_u8(src + 2 * x);
+        vst1_u8(out + x, composite_on_white_neon8(ya.val[0], ya.val[1]));
+    }
+#endif
+    for (; x < count; ++x) {
+        const uint8_t *p = src + 2 * x;
+        out[x] = composite_on_white_scalar(p[0], p[1]);
+    }
+}
+
 #if KINDLE_HAS_NEON
 static inline uint16x4_t exact_luma4(uint16x4_t r, uint16x4_t g, uint16x4_t b) {
     uint32x4_t n = vmull_n_u16(r, 1063);
@@ -214,6 +272,61 @@ static inline void store_q15_horiz_4(uint32x4_t acc,
     out2[x] = vget_lane_u8(px, 2);
     out3[x] = vget_lane_u8(px, 3);
 }
+
+static inline uint8x8x2_t pack_q15_horiz_4cols(uint32x4_t a0, uint32x4_t a1,
+                                               uint32x4_t a2, uint32x4_t a3) {
+    uint16x8_t q01 = vcombine_u16(vqmovn_u32(vrshrq_n_u32(a0, 22)),
+                                  vqmovn_u32(vrshrq_n_u32(a1, 22)));
+    uint16x8_t q23 = vcombine_u16(vqmovn_u32(vrshrq_n_u32(a2, 22)),
+                                  vqmovn_u32(vrshrq_n_u32(a3, 22)));
+    return vuzp_u8(vqmovn_u16(q01), vqmovn_u16(q23));
+}
+
+static inline void store_q15_horiz_4x8(uint8x8x2_t u_lo, uint8x8x2_t u_hi,
+                                       uint8_t *out0, uint8_t *out1,
+                                       uint8_t *out2, uint8_t *out3,
+                                       size_t x) {
+    uint8x8x2_t r02 = vuzp_u8(u_lo.val[0], u_hi.val[0]);
+    uint8x8x2_t r13 = vuzp_u8(u_lo.val[1], u_hi.val[1]);
+    vst1_u8(out0 + x, r02.val[0]);
+    vst1_u8(out1 + x, r13.val[0]);
+    vst1_u8(out2 + x, r02.val[1]);
+    vst1_u8(out3 + x, r13.val[1]);
+}
+
+static inline uint32x4_t eval_q15_horiz_2(const uint16_t *src_packed4, uint32_t first,
+                                          const uint16_t *wp) {
+    const uint16_t *sp = src_packed4 + (size_t)first * 4u;
+    uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
+    return vmlal_n_u16(acc, vld1_u16(sp + 4), wp[1]);
+}
+
+static inline uint32x4_t eval_q15_horiz_3(const uint16_t *src_packed4, uint32_t first,
+                                          const uint16_t *wp) {
+    const uint16_t *sp = src_packed4 + (size_t)first * 4u;
+    uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
+    acc = vmlal_n_u16(acc, vld1_u16(sp + 4), wp[1]);
+    return vmlal_n_u16(acc, vld1_u16(sp + 8), wp[2]);
+}
+
+static inline uint32x4_t eval_q15_horiz_4(const uint16_t *src_packed4, uint32_t first,
+                                          const uint16_t *wp) {
+    const uint16_t *sp = src_packed4 + (size_t)first * 4u;
+    uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
+    acc = vmlal_n_u16(acc, vld1_u16(sp + 4), wp[1]);
+    acc = vmlal_n_u16(acc, vld1_u16(sp + 8), wp[2]);
+    return vmlal_n_u16(acc, vld1_u16(sp + 12), wp[3]);
+}
+
+static inline uint32x4_t eval_q15_horiz_n(const uint16_t *src_packed4, uint32_t first,
+                                          const uint16_t *wp, size_t fixed_taps) {
+    const uint16_t *sp = src_packed4 + (size_t)first * 4u;
+    uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
+    for (size_t t = 1; t < fixed_taps; ++t) {
+        acc = vmlal_n_u16(acc, vld1_u16(sp + 4u * t), wp[t]);
+    }
+    return acc;
+}
 #else
 static inline uint8_t finish_q15_horiz_u8(uint32_t total) {
     uint32_t v = (total + (1u << 21)) >> 22;
@@ -238,47 +351,87 @@ void kindle_neon_horiz_q15_4rows(uint8_t *restrict out0, uint8_t *restrict out1,
         return;
     }
 #if KINDLE_HAS_NEON
+    size_t x = 0;
     if (fixed_taps == 2) {
-        for (size_t x = 0; x < dst_width; ++x) {
-            const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
-            const uint16_t *wp = weights + x * 2u;
-            uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
-            acc = vmlal_n_u16(acc, vld1_u16(sp + 4), wp[1]);
-            store_q15_horiz_4(acc, out0, out1, out2, out3, x);
+        for (; dst_width - x >= 8; x += 8) {
+            uint8x8x2_t u_lo = pack_q15_horiz_4cols(
+                eval_q15_horiz_2(src_packed4, first_offsets[x], weights + x * 2u),
+                eval_q15_horiz_2(src_packed4, first_offsets[x + 1], weights + (x + 1) * 2u),
+                eval_q15_horiz_2(src_packed4, first_offsets[x + 2], weights + (x + 2) * 2u),
+                eval_q15_horiz_2(src_packed4, first_offsets[x + 3], weights + (x + 3) * 2u));
+            uint8x8x2_t u_hi = pack_q15_horiz_4cols(
+                eval_q15_horiz_2(src_packed4, first_offsets[x + 4], weights + (x + 4) * 2u),
+                eval_q15_horiz_2(src_packed4, first_offsets[x + 5], weights + (x + 5) * 2u),
+                eval_q15_horiz_2(src_packed4, first_offsets[x + 6], weights + (x + 6) * 2u),
+                eval_q15_horiz_2(src_packed4, first_offsets[x + 7], weights + (x + 7) * 2u));
+            store_q15_horiz_4x8(u_lo, u_hi, out0, out1, out2, out3, x);
+        }
+        for (; x < dst_width; ++x) {
+            store_q15_horiz_4(
+                eval_q15_horiz_2(src_packed4, first_offsets[x], weights + x * 2u),
+                out0, out1, out2, out3, x);
         }
         return;
     }
     if (fixed_taps == 3) {
-        for (size_t x = 0; x < dst_width; ++x) {
-            const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
-            const uint16_t *wp = weights + x * 3u;
-            uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
-            acc = vmlal_n_u16(acc, vld1_u16(sp + 4), wp[1]);
-            acc = vmlal_n_u16(acc, vld1_u16(sp + 8), wp[2]);
-            store_q15_horiz_4(acc, out0, out1, out2, out3, x);
+        for (; dst_width - x >= 8; x += 8) {
+            uint8x8x2_t u_lo = pack_q15_horiz_4cols(
+                eval_q15_horiz_3(src_packed4, first_offsets[x], weights + x * 3u),
+                eval_q15_horiz_3(src_packed4, first_offsets[x + 1], weights + (x + 1) * 3u),
+                eval_q15_horiz_3(src_packed4, first_offsets[x + 2], weights + (x + 2) * 3u),
+                eval_q15_horiz_3(src_packed4, first_offsets[x + 3], weights + (x + 3) * 3u));
+            uint8x8x2_t u_hi = pack_q15_horiz_4cols(
+                eval_q15_horiz_3(src_packed4, first_offsets[x + 4], weights + (x + 4) * 3u),
+                eval_q15_horiz_3(src_packed4, first_offsets[x + 5], weights + (x + 5) * 3u),
+                eval_q15_horiz_3(src_packed4, first_offsets[x + 6], weights + (x + 6) * 3u),
+                eval_q15_horiz_3(src_packed4, first_offsets[x + 7], weights + (x + 7) * 3u));
+            store_q15_horiz_4x8(u_lo, u_hi, out0, out1, out2, out3, x);
+        }
+        for (; x < dst_width; ++x) {
+            store_q15_horiz_4(
+                eval_q15_horiz_3(src_packed4, first_offsets[x], weights + x * 3u),
+                out0, out1, out2, out3, x);
         }
         return;
     }
     if (fixed_taps == 4) {
-        for (size_t x = 0; x < dst_width; ++x) {
-            const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
-            const uint16_t *wp = weights + x * 4u;
-            uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
-            acc = vmlal_n_u16(acc, vld1_u16(sp + 4), wp[1]);
-            acc = vmlal_n_u16(acc, vld1_u16(sp + 8), wp[2]);
-            acc = vmlal_n_u16(acc, vld1_u16(sp + 12), wp[3]);
-            store_q15_horiz_4(acc, out0, out1, out2, out3, x);
+        for (; dst_width - x >= 8; x += 8) {
+            uint8x8x2_t u_lo = pack_q15_horiz_4cols(
+                eval_q15_horiz_4(src_packed4, first_offsets[x], weights + x * 4u),
+                eval_q15_horiz_4(src_packed4, first_offsets[x + 1], weights + (x + 1) * 4u),
+                eval_q15_horiz_4(src_packed4, first_offsets[x + 2], weights + (x + 2) * 4u),
+                eval_q15_horiz_4(src_packed4, first_offsets[x + 3], weights + (x + 3) * 4u));
+            uint8x8x2_t u_hi = pack_q15_horiz_4cols(
+                eval_q15_horiz_4(src_packed4, first_offsets[x + 4], weights + (x + 4) * 4u),
+                eval_q15_horiz_4(src_packed4, first_offsets[x + 5], weights + (x + 5) * 4u),
+                eval_q15_horiz_4(src_packed4, first_offsets[x + 6], weights + (x + 6) * 4u),
+                eval_q15_horiz_4(src_packed4, first_offsets[x + 7], weights + (x + 7) * 4u));
+            store_q15_horiz_4x8(u_lo, u_hi, out0, out1, out2, out3, x);
+        }
+        for (; x < dst_width; ++x) {
+            store_q15_horiz_4(
+                eval_q15_horiz_4(src_packed4, first_offsets[x], weights + x * 4u),
+                out0, out1, out2, out3, x);
         }
         return;
     }
-    for (size_t x = 0; x < dst_width; ++x) {
-        const uint16_t *sp = src_packed4 + (size_t)first_offsets[x] * 4u;
-        const uint16_t *wp = weights + x * fixed_taps;
-        uint32x4_t acc = vmull_n_u16(vld1_u16(sp), wp[0]);
-        for (size_t t = 1; t < fixed_taps; ++t) {
-            acc = vmlal_n_u16(acc, vld1_u16(sp + 4u * t), wp[t]);
-        }
-        store_q15_horiz_4(acc, out0, out1, out2, out3, x);
+    for (; dst_width - x >= 8; x += 8) {
+        uint8x8x2_t u_lo = pack_q15_horiz_4cols(
+            eval_q15_horiz_n(src_packed4, first_offsets[x], weights + x * fixed_taps, fixed_taps),
+            eval_q15_horiz_n(src_packed4, first_offsets[x + 1], weights + (x + 1) * fixed_taps, fixed_taps),
+            eval_q15_horiz_n(src_packed4, first_offsets[x + 2], weights + (x + 2) * fixed_taps, fixed_taps),
+            eval_q15_horiz_n(src_packed4, first_offsets[x + 3], weights + (x + 3) * fixed_taps, fixed_taps));
+        uint8x8x2_t u_hi = pack_q15_horiz_4cols(
+            eval_q15_horiz_n(src_packed4, first_offsets[x + 4], weights + (x + 4) * fixed_taps, fixed_taps),
+            eval_q15_horiz_n(src_packed4, first_offsets[x + 5], weights + (x + 5) * fixed_taps, fixed_taps),
+            eval_q15_horiz_n(src_packed4, first_offsets[x + 6], weights + (x + 6) * fixed_taps, fixed_taps),
+            eval_q15_horiz_n(src_packed4, first_offsets[x + 7], weights + (x + 7) * fixed_taps, fixed_taps));
+        store_q15_horiz_4x8(u_lo, u_hi, out0, out1, out2, out3, x);
+    }
+    for (; x < dst_width; ++x) {
+        store_q15_horiz_4(
+            eval_q15_horiz_n(src_packed4, first_offsets[x], weights + x * fixed_taps, fixed_taps),
+            out0, out1, out2, out3, x);
     }
 #else
     if (fixed_taps == 2) {

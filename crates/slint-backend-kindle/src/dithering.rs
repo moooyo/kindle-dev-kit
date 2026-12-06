@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 pub use kindle_hw::dithering::RawImageRegion;
 #[cfg(any(not(test), test))]
-pub(crate) use kindle_hw::dithering::{read_supported_scribe, software_gray};
+pub(crate) use kindle_hw::dithering::{read_supported_scribe, software_gray, software_gray_row};
 #[cfg(test)]
 use kindle_hw::dithering::supported_scribe;
 

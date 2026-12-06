@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use kindle_fonts::ranges_cover_text;
 use kindle_hot_pages::{FileStamp, HotRun, decode, encode};
-use kindle_hw::dithering::software_gray;
+use kindle_hw::dithering::software_gray_row;
 use kindle_hw::epdc::{GrayMode, all_binary_bytes, convert_rgb_scanline_to_gray};
 use kindle_imaging::grayscale::{
     luma_a8_to_gray_with_cancel, rgb8_to_gray_with_cancel, rgba8_to_gray_with_cancel,
@@ -422,9 +422,7 @@ fn run_suite(opts: &CliOptions) -> Vec<BenchResult> {
             for y in 0..kpw_h {
                 let s = &kpw_src[y * kpw_w..(y + 1) * kpw_w];
                 let d = &mut kpw_dst[y * kpw_w..(y + 1) * kpw_w];
-                for x in 0..kpw_w {
-                    d[x] = software_gray(s[x], x, y);
-                }
+                software_gray_row(d, s, 0, y, false);
             }
             kpw_dst[0]
         },
@@ -438,9 +436,7 @@ fn run_suite(opts: &CliOptions) -> Vec<BenchResult> {
             for y in 0..ksc_h {
                 let s = &ksc_src[y * ksc_w..(y + 1) * ksc_w];
                 let d = &mut ksc_dst[y * ksc_w..(y + 1) * ksc_w];
-                for x in 0..ksc_w {
-                    d[x] = software_gray(s[x], x, y);
-                }
+                software_gray_row(d, s, 0, y, false);
             }
             ksc_dst[0]
         },

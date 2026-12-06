@@ -1342,6 +1342,7 @@ impl Platform for KindlePlatform {
             }
             let settle_elapsed = settle_started.map_or(Duration::ZERO, |start| start.elapsed());
             let write_started = measure_frame.then(Instant::now);
+            let check_binary = pending.is_nonflashing_du_repaint();
             let written = if let Some((fb_bytes, fb_stride, fb_inverted)) =
                 frame_buffer.native_gray8_surface_mut()
             {
@@ -1358,6 +1359,7 @@ impl Platform for KindlePlatform {
                             fb_bytes,
                             fb_stride,
                             fb_inverted,
+                            check_binary,
                         )
                         .unwrap_or_else(|| {
                             gray_renderer.write_scene_frame_native(
@@ -1368,6 +1370,7 @@ impl Platform for KindlePlatform {
                                 fb_bytes,
                                 fb_stride,
                                 fb_inverted,
+                                check_binary,
                             )
                         })
                 } else {
@@ -1379,6 +1382,7 @@ impl Platform for KindlePlatform {
                         fb_bytes,
                         fb_stride,
                         fb_inverted,
+                        check_binary,
                     )
                 }
             } else if let Some((frame, rotate_180)) = direct_write_frame.as_ref() {
@@ -1480,7 +1484,9 @@ impl Platform for KindlePlatform {
                 && pending.is_nonflashing_du_repaint()
                 && !rotation_changed
                 && !written.mode_changed
-                && matches!(scene.pixels(), crate::gray_target::ScenePixels::Gray(px) if kindle_hw::all_binary_bytes(crate::gray_target::Gray8Pixel::as_u8_slice(px)))
+                && (written.output_all_binary == Some(true)
+                    || (written.output_all_binary.is_none()
+                        && matches!(scene.pixels(), crate::gray_target::ScenePixels::Gray(px) if kindle_hw::all_binary_bytes(crate::gray_target::Gray8Pixel::as_u8_slice(px)))))
             {
                 let refresh = kindle_hw::ResolvedRefresh {
                     region: PhysicalRect {
@@ -1524,12 +1530,16 @@ impl Platform for KindlePlatform {
                 render_rotation,
             ) {
                 // Binary DU safety guard: never route non-binary direct Gray8
-                // frames onto non-flashing DU.
+                // frames onto non-flashing DU. Reuse the fused write-pass check
+                // when available so fast DU turns avoid a second 4.6 MiB DRAM scan.
                 if refresh.waveform == RefreshWaveform::Du
                     && !refresh.flashing
-                    && direct_write_frame
-                        .as_ref()
-                        .is_some_and(|(frame, _)| !frame.is_all_binary())
+                    && !output_mode.black_and_white
+                    && direct_write_frame.as_ref().is_some_and(|(frame, _)| {
+                        !written
+                            .output_all_binary
+                            .unwrap_or_else(|| frame.is_all_binary())
+                    })
                 {
                     refresh.waveform = RefreshWaveform::Auto;
                 }

@@ -336,74 +336,166 @@ impl GrayMode {
     #[inline]
     fn transform_gray_span_rev(self, dst: &mut [u8], src: &[u8]) {
         debug_assert_eq!(dst.len(), src.len());
-        let n = src.len();
-        let chunks = n / 16;
+        let mut dst_chunks = dst.chunks_exact_mut(16);
+        let mut src_chunks = src.rchunks_exact(16);
         match (self.dark_mode, self.black_and_white) {
             (false, false) => {
-                for i in 0..chunks {
-                    let s_start = n - (i + 1) * 16;
-                    let d_start = i * 16;
-                    let mut block = [0u8; 16];
-                    block.copy_from_slice(&src[s_start..s_start + 16]);
-                    block.reverse();
-                    dst[d_start..d_start + 16].copy_from_slice(&block);
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        dc[i] = sc[15 - i];
+                    }
                 }
-                let rem = n - chunks * 16;
-                for i in 0..rem {
-                    dst[chunks * 16 + i] = src[rem - 1 - i];
+                for (d, &s) in dst_chunks
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(src_chunks.remainder().iter().rev())
+                {
+                    *d = s;
                 }
             }
             (true, false) => {
-                for i in 0..chunks {
-                    let s_start = n - (i + 1) * 16;
-                    let d_start = i * 16;
-                    let mut block = [0u8; 16];
-                    block.copy_from_slice(&src[s_start..s_start + 16]);
-                    block.reverse();
-                    for b in &mut block {
-                        *b = !*b;
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        dc[i] = !sc[15 - i];
                     }
-                    dst[d_start..d_start + 16].copy_from_slice(&block);
                 }
-                let rem = n - chunks * 16;
-                for i in 0..rem {
-                    dst[chunks * 16 + i] = !src[rem - 1 - i];
+                for (d, &s) in dst_chunks
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(src_chunks.remainder().iter().rev())
+                {
+                    *d = !s;
                 }
             }
             (false, true) => {
-                for i in 0..chunks {
-                    let s_start = n - (i + 1) * 16;
-                    let d_start = i * 16;
-                    let mut block = [0u8; 16];
-                    block.copy_from_slice(&src[s_start..s_start + 16]);
-                    block.reverse();
-                    for b in &mut block {
-                        *b = ((*b as i8) >> 7) as u8;
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        dc[i] = ((sc[15 - i] as i8) >> 7) as u8;
                     }
-                    dst[d_start..d_start + 16].copy_from_slice(&block);
                 }
-                let rem = n - chunks * 16;
-                for i in 0..rem {
-                    dst[chunks * 16 + i] = ((src[rem - 1 - i] as i8) >> 7) as u8;
+                for (d, &s) in dst_chunks
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(src_chunks.remainder().iter().rev())
+                {
+                    *d = ((s as i8) >> 7) as u8;
                 }
             }
             (true, true) => {
-                for i in 0..chunks {
-                    let s_start = n - (i + 1) * 16;
-                    let d_start = i * 16;
-                    let mut block = [0u8; 16];
-                    block.copy_from_slice(&src[s_start..s_start + 16]);
-                    block.reverse();
-                    for b in &mut block {
-                        *b = !(((*b as i8) >> 7) as u8);
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        dc[i] = !(((sc[15 - i] as i8) >> 7) as u8);
                     }
-                    dst[d_start..d_start + 16].copy_from_slice(&block);
                 }
-                let rem = n - chunks * 16;
-                for i in 0..rem {
-                    dst[chunks * 16 + i] = !(((src[rem - 1 - i] as i8) >> 7) as u8);
+                for (d, &s) in dst_chunks
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(src_chunks.remainder().iter().rev())
+                {
+                    *d = !(((s as i8) >> 7) as u8);
                 }
             }
+        }
+    }
+
+    /// Transform `src` into `dst` while simultaneously verifying in-register
+    /// that every output byte is strictly binary (`0x00` or `0xFF`), avoiding a
+    /// second cold-DRAM pass over a 4.6 MiB framebuffer for non-flashing DU.
+    #[inline]
+    fn transform_gray_span_checked(self, dst: &mut [u8], src: &[u8]) -> bool {
+        if self.black_and_white {
+            self.transform_gray_span(dst, src);
+            return true;
+        }
+        let mut acc = [0u8; 16];
+        let mut dst_chunks = dst.chunks_exact_mut(16);
+        let mut src_chunks = src.chunks_exact(16);
+        if self.dark_mode {
+            for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                for i in 0..16 {
+                    let v = !sc[i];
+                    dc[i] = v;
+                    acc[i] |= v.wrapping_add(1) & 0xFE;
+                }
+            }
+            let mut rem_non_bin = 0u8;
+            for (d, &s) in dst_chunks
+                .into_remainder()
+                .iter_mut()
+                .zip(src_chunks.remainder())
+            {
+                let v = !s;
+                *d = v;
+                rem_non_bin |= v.wrapping_add(1) & 0xFE;
+            }
+            u128::from_ne_bytes(acc) == 0 && rem_non_bin == 0
+        } else {
+            for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                for i in 0..16 {
+                    let v = sc[i];
+                    dc[i] = v;
+                    acc[i] |= v.wrapping_add(1) & 0xFE;
+                }
+            }
+            let mut rem_non_bin = 0u8;
+            for (d, &s) in dst_chunks
+                .into_remainder()
+                .iter_mut()
+                .zip(src_chunks.remainder())
+            {
+                *d = s;
+                rem_non_bin |= s.wrapping_add(1) & 0xFE;
+            }
+            u128::from_ne_bytes(acc) == 0 && rem_non_bin == 0
+        }
+    }
+
+    #[inline]
+    fn transform_gray_span_rev_checked(self, dst: &mut [u8], src: &[u8]) -> bool {
+        if self.black_and_white {
+            self.transform_gray_span_rev(dst, src);
+            return true;
+        }
+        let mut acc = [0u8; 16];
+        let mut dst_chunks = dst.chunks_exact_mut(16);
+        let mut src_chunks = src.rchunks_exact(16);
+        if self.dark_mode {
+            for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                for i in 0..16 {
+                    let v = !sc[15 - i];
+                    dc[i] = v;
+                    acc[i] |= v.wrapping_add(1) & 0xFE;
+                }
+            }
+            let mut rem_non_bin = 0u8;
+            for (d, &s) in dst_chunks
+                .into_remainder()
+                .iter_mut()
+                .zip(src_chunks.remainder().iter().rev())
+            {
+                let v = !s;
+                *d = v;
+                rem_non_bin |= v.wrapping_add(1) & 0xFE;
+            }
+            u128::from_ne_bytes(acc) == 0 && rem_non_bin == 0
+        } else {
+            for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                for i in 0..16 {
+                    let v = sc[15 - i];
+                    dc[i] = v;
+                    acc[i] |= v.wrapping_add(1) & 0xFE;
+                }
+            }
+            let mut rem_non_bin = 0u8;
+            for (d, &s) in dst_chunks
+                .into_remainder()
+                .iter_mut()
+                .zip(src_chunks.remainder().iter().rev())
+            {
+                *d = s;
+                rem_non_bin |= s.wrapping_add(1) & 0xFE;
+            }
+            u128::from_ne_bytes(acc) == 0 && rem_non_bin == 0
         }
     }
 }
@@ -411,6 +503,9 @@ impl GrayMode {
 pub(crate) struct FrameWrite {
     pub(crate) region: Option<PhysicalRect>,
     pub(crate) mode_changed: bool,
+    /// When `Some`, records whether every written output pixel was strictly
+    /// binary (`0x00` or `0xFF`) during the fused framebuffer write pass.
+    pub(crate) output_all_binary: Option<bool>,
 }
 
 /// Keeps only a scanline of transformed output. Slint retains canonical scene
@@ -507,6 +602,7 @@ impl GrayRenderer {
         FrameWrite {
             region,
             mode_changed,
+            output_all_binary: mode.black_and_white.then_some(true),
         }
     }
 
@@ -609,13 +705,16 @@ impl GrayRenderer {
                 height: panel.1,
             }),
             mode_changed,
+            output_all_binary: mode.black_and_white.then_some(true),
         })
     }
 
     /// Single-pass fused direct write into a native 8-bit framebuffer mapping,
     /// combining `mode.dark_mode` with hardware `Y8INV` polarity so `dark_mode`
     /// on an inverted panel copies directly without double inversion or an
-    /// intermediate scanline buffer.
+    /// intermediate scanline buffer. When `check_binary` is `true`, also
+    /// verifies in-register whether every written pixel is strictly `0x00` or
+    /// `0xFF`, eliminating a second cold-DRAM pass before non-flashing DU.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_direct_gray_frame_native(
         &mut self,
@@ -629,6 +728,7 @@ impl GrayRenderer {
         fb: &mut [u8],
         stride: usize,
         fb_inverted_gray8: bool,
+        check_binary: bool,
     ) -> Option<FrameWrite> {
         let (sw, sh, pw, ph) = (
             src_w as usize,
@@ -668,6 +768,14 @@ impl GrayRenderer {
         }
         let left_pad = if !rotate_180 { x0 } else { right_margin };
         let right_start = left_pad + sw;
+        let has_margins = top_end > 0 || bottom_start < ph || left_pad > 0 || right_start < pw;
+        let mut tracked_binary = if effective.black_and_white {
+            Some(true)
+        } else if check_binary {
+            Some(!has_margins || (paper_native.wrapping_add(1) & 0xFE) == 0)
+        } else {
+            None
+        };
         for row in 0..sh {
             let dst_y = if !rotate_180 {
                 y0 + row
@@ -679,7 +787,17 @@ impl GrayRenderer {
             if left_pad > 0 {
                 dst_row[..left_pad].fill(paper_native);
             }
-            if !rotate_180 {
+            if !effective.black_and_white && tracked_binary == Some(true) {
+                let row_bin = if !rotate_180 {
+                    effective.transform_gray_span_checked(&mut dst_row[left_pad..right_start], src_row)
+                } else {
+                    effective
+                        .transform_gray_span_rev_checked(&mut dst_row[left_pad..right_start], src_row)
+                };
+                if !row_bin {
+                    tracked_binary = Some(false);
+                }
+            } else if !rotate_180 {
                 effective.transform_gray_span(&mut dst_row[left_pad..right_start], src_row);
             } else {
                 effective.transform_gray_span_rev(&mut dst_row[left_pad..right_start], src_row);
@@ -698,6 +816,7 @@ impl GrayRenderer {
                 height: panel.1,
             }),
             mode_changed,
+            output_all_binary: tracked_binary,
         })
     }
 
@@ -714,6 +833,7 @@ impl GrayRenderer {
         fb: &mut [u8],
         stride: usize,
         fb_inverted_gray8: bool,
+        check_binary: bool,
     ) -> FrameWrite {
         let mode_changed = mode != self.applied_mode;
         let region = if mode_changed {
@@ -725,6 +845,16 @@ impl GrayRenderer {
             })
         } else {
             dirty.and_then(|dirty| clip(dirty, panel))
+        };
+        let is_full_frame = region.is_some_and(|r| {
+            r.x == 0 && r.y == 0 && r.width == panel.0 && r.height == panel.1
+        });
+        let mut tracked_binary = if mode.black_and_white {
+            Some(true)
+        } else if check_binary && is_full_frame && matches!(scene, ScenePixels::Gray(_)) {
+            Some(true)
+        } else {
+            None
         };
         if let Some(region) = region {
             let width = panel.0 as usize;
@@ -741,10 +871,14 @@ impl GrayRenderer {
                 let dst = &mut fb[dst_off..dst_off + span];
                 match scene {
                     ScenePixels::Gray(gray) => {
-                        effective.transform_gray_span(
-                            dst,
-                            Gray8Pixel::as_u8_slice(&gray[start..start + span]),
-                        );
+                        let src_span = Gray8Pixel::as_u8_slice(&gray[start..start + span]);
+                        if !effective.black_and_white && tracked_binary == Some(true) {
+                            if !effective.transform_gray_span_checked(dst, src_span) {
+                                tracked_binary = Some(false);
+                            }
+                        } else {
+                            effective.transform_gray_span(dst, src_span);
+                        }
                     }
                     ScenePixels::Rgb(rgb) => {
                         for (destination, source) in dst.iter_mut().zip(&rgb[start..start + span]) {
@@ -758,6 +892,7 @@ impl GrayRenderer {
         FrameWrite {
             region,
             mode_changed,
+            output_all_binary: tracked_binary,
         }
     }
 }
@@ -1331,11 +1466,14 @@ mod tests {
                                     &mut native_panel.bytes,
                                     native_panel.stride,
                                     fb_inverted,
+                                    true,
                                 )
                                 .unwrap();
                             assert_eq!(ref_out.region, native_out.region);
                             assert_eq!(ref_out.mode_changed, native_out.mode_changed);
                             assert_eq!(ref_panel.bytes, native_panel.bytes);
+                            let expected_binary = kindle_hw::all_binary_bytes(&native_panel.visible());
+                            assert_eq!(native_out.output_all_binary, Some(expected_binary));
                             native_panel.assert_padding_untouched();
 
                             // Verify write_scene_frame_native matches RetainedScene + polarity.
@@ -1346,7 +1484,7 @@ mod tests {
                             let mut scene_panel = Panel::new(pw as usize, ph as usize);
                             let mut scene_renderer =
                                 GrayRenderer::new(pw as usize, GrayMode::default());
-                            scene_renderer.write_scene_frame_native(
+                            let scene_out = scene_renderer.write_scene_frame_native(
                                 scene.pixels(),
                                 (pw, ph),
                                 full(pw, ph),
@@ -1354,8 +1492,10 @@ mod tests {
                                 &mut scene_panel.bytes,
                                 scene_panel.stride,
                                 fb_inverted,
+                                true,
                             );
                             assert_eq!(ref_panel.bytes, scene_panel.bytes);
+                            assert_eq!(scene_out.output_all_binary, Some(expected_binary));
                             scene_panel.assert_padding_untouched();
                         }
                     }

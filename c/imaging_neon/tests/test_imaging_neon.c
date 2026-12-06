@@ -22,6 +22,31 @@ int main(void) {
         assert(out_exact[i] == (uint8_t)((2126u * r + 7152u * g + 722u * b) / 10000u));
     }
 
+    /* 1b. RGBA8 & LumaA8 white-composited parity across all (luma, alpha) edge values */
+    uint8_t rgba[4 * 35], lumaa[2 * 35], out_rgba[35], out_lumaa[35];
+    for (size_t i = 0; i < 35; ++i) {
+        uint8_t r = (uint8_t)((i * 59) & 0xff);
+        uint8_t g = (uint8_t)((i * 97 + 13) & 0xff);
+        uint8_t b = (uint8_t)((i * 29 + 191) & 0xff);
+        uint8_t a = (i == 0) ? 0u : (i == 1 ? 255u : (uint8_t)((i * 41 + 7) & 0xff));
+        rgba[4 * i] = r;
+        rgba[4 * i + 1] = g;
+        rgba[4 * i + 2] = b;
+        rgba[4 * i + 3] = a;
+        lumaa[2 * i] = r;
+        lumaa[2 * i + 1] = a;
+    }
+    kindle_neon_rgba8_luma_rec709_on_white(out_rgba, rgba, 35);
+    kindle_neon_lumaa8_on_white(out_lumaa, lumaa, 35);
+    for (size_t i = 0; i < 35; ++i) {
+        uint8_t r = rgba[4 * i], g = rgba[4 * i + 1], b = rgba[4 * i + 2], a = rgba[4 * i + 3];
+        uint32_t luma = (54u * r + 183u * g + 19u * b + 128u) >> 8;
+        uint32_t exp_rgba = (luma * a + 255u * (255u - a) + 127u) / 255u;
+        uint32_t exp_ya = ((uint32_t)r * a + 255u * (255u - a) + 127u) / 255u;
+        assert(out_rgba[i] == (uint8_t)exp_rgba);
+        assert(out_lumaa[i] == (uint8_t)exp_ya);
+    }
+
     /* 2. Weighted f32 rows + Q8 vertical strided */
     uint8_t rows[3 * 20];
     for (size_t i = 0; i < sizeof(rows); ++i) rows[i] = (uint8_t)((i * 17) & 0xff);

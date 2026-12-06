@@ -83,6 +83,9 @@ impl TargetPixel for Gray8Pixel {
 
     fn blend_slice(slice: &mut [Self], color: PremultipliedRgbaColor) {
         observe_color(color.red, color.green, color.blue);
+        if color.alpha == 0 && color.red == 0 {
+            return;
+        }
         if color.alpha == u8::MAX {
             slice.fill(Self(color.red));
         } else {
