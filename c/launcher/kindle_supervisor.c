@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define KINDLE_SUP_DEFAULT_MIN_FREE_BYTES (16ULL * 1024ULL * 1024ULL)
 
@@ -81,6 +83,186 @@ bool kindle_sup_prepare_executable(const struct kindle_sup_mirror_config *cfg,
         }
     }
     return true;
+}
+
+bool kindle_sup_cache_is_current(const char *cache_dir,
+                                 const struct kindle_sup_mirror_file *files,
+                                 size_t file_count) {
+    if (!cache_dir || !*cache_dir || !files || file_count == 0) return false;
+    struct stat dir_st;
+    if (lstat(cache_dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) return false;
+
+    for (size_t i = 0; i < file_count; ++i) {
+        const struct kindle_sup_mirror_file *f = &files[i];
+        if (!f->src_path || !*f->src_path || !f->dst_leaf || !*f->dst_leaf) {
+            if (f->required) return false;
+            continue;
+        }
+        struct kindle_hp_stamp src_stamp;
+        if (!kindle_hp_stat_file(f->src_path, &src_stamp)) {
+            if (f->required) return false;
+            continue;
+        }
+        char dst[PATH_MAX];
+        if (!kindle_join_path(dst, cache_dir, f->dst_leaf)) return false;
+        struct stat dst_lst;
+        struct kindle_hp_stamp dst_stamp;
+        if (lstat(dst, &dst_lst) != 0 || !S_ISREG(dst_lst.st_mode) ||
+            !kindle_hp_stat_file(dst, &dst_stamp) ||
+            !kindle_hp_stamp_matches(&src_stamp, &dst_stamp, true)) {
+            return false;
+        }
+        if ((f->mode & 0111) != 0 && !kindle_hp_is_fuse_executable(dst)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool kindle_sup_mirror_files(const char *cache_dir,
+                             const struct kindle_sup_mirror_file *files,
+                             size_t file_count,
+                             uint64_t min_free_bytes,
+                             bool *any_copied_out) {
+    if (any_copied_out) *any_copied_out = false;
+    if (!cache_dir || !*cache_dir || !files || file_count == 0) return false;
+    if (!kindle_mkdir_p(cache_dir, 0700)) return false;
+    struct stat dir_st;
+    if (lstat(cache_dir, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)) return false;
+
+    uint64_t min_free = min_free_bytes > 0 ? min_free_bytes : KINDLE_SUP_DEFAULT_MIN_FREE_BYTES;
+    bool any_copied = false;
+
+    for (size_t i = 0; i < file_count; ++i) {
+        const struct kindle_sup_mirror_file *f = &files[i];
+        if (!f->src_path || !*f->src_path || !f->dst_leaf || !*f->dst_leaf) {
+            if (f->required) return false;
+            continue;
+        }
+        struct kindle_hp_stamp src_stamp;
+        if (!kindle_hp_stat_file(f->src_path, &src_stamp)) {
+            if (f->required) return false;
+            continue;
+        }
+        char dst[PATH_MAX];
+        if (!kindle_join_path(dst, cache_dir, f->dst_leaf)) return false;
+        mode_t mode = f->mode ? f->mode : 0644;
+        bool copied = false;
+        if (!kindle_hp_mirror_file(f->src_path, dst, mode, min_free, true, &copied)) {
+            if (f->required) return false;
+            continue;
+        }
+        if (copied) any_copied = true;
+    }
+    if (any_copied_out) *any_copied_out = any_copied;
+    return true;
+}
+
+void kindle_sup_prefetch_run(const struct kindle_sup_prefetch_plan *plan) {
+    if (!plan) return;
+    if (plan->ioprio != KINDLE_HP_IOPRIO_NONE) {
+        kindle_hp_set_ioprio(plan->ioprio);
+    }
+
+    size_t pcount = plan->prefix_count;
+    if (pcount > KINDLE_SUP_MAX_PREFETCH_PREFIXES) {
+        pcount = KINDLE_SUP_MAX_PREFETCH_PREFIXES;
+    }
+    for (size_t i = 0; i < pcount; ++i) {
+        const struct kindle_sup_prefix_item *item = &plan->prefixes[i];
+        if (item->path && *item->path && item->max_bytes > 0) {
+            (void)kindle_hp_prefetch_prefix(
+                item->path, item->max_bytes, KINDLE_HP_DEFAULT_CHUNK_BYTES, item->use_mincore);
+        }
+    }
+
+    if (plan->exe_path && *plan->exe_path) {
+        struct kindle_hp_stamp exe_stamp;
+        if (kindle_hp_stat_file(plan->exe_path, &exe_stamp) && exe_stamp.size > 0) {
+            struct kindle_hp_run *runs = malloc(KINDLE_HP_MAX_RUNS * sizeof(*runs));
+            struct kindle_hp_run *cold = plan->filter_non_resident
+                                             ? malloc(KINDLE_HP_MAX_RUNS * sizeof(*cold))
+                                             : NULL;
+            if (runs && (!plan->filter_non_resident || cold)) {
+                size_t n_runs = 0;
+                bool loaded = false;
+                if (plan->hot_pages_path && *plan->hot_pages_path) {
+                    loaded = kindle_hp_load_file(plan->hot_pages_path, &exe_stamp, true, NULL,
+                                                 runs, KINDLE_HP_MAX_RUNS, &n_runs) &&
+                             n_runs > 0;
+                }
+                if (loaded) {
+                    n_runs = kindle_hp_coalesce_runs(
+                        runs, n_runs, KINDLE_HP_DEFAULT_COALESCE_GAP,
+                        KINDLE_HP_DEFAULT_MAX_BYTES);
+                } else if (plan->fallback_prefix_bytes > 0) {
+                    uint64_t fb = exe_stamp.size < plan->fallback_prefix_bytes
+                                      ? exe_stamp.size
+                                      : plan->fallback_prefix_bytes;
+                    if (fb > 0) {
+                        runs[0].offset = 0;
+                        runs[0].len = (uint32_t)fb;
+                        n_runs = 1U;
+                    }
+                }
+                if (n_runs > 0) {
+                    struct kindle_hp_run *target = runs;
+                    size_t target_count = n_runs;
+                    if (plan->filter_non_resident) {
+                        target_count = kindle_hp_filter_non_resident(
+                            plan->exe_path, runs, n_runs, cold, KINDLE_HP_MAX_RUNS);
+                        if (target_count > 1) {
+                            target_count = kindle_hp_coalesce_runs(
+                                cold, target_count, KINDLE_HP_DEFAULT_COALESCE_GAP,
+                                KINDLE_HP_DEFAULT_MAX_BYTES);
+                        }
+                        target = cold;
+                    }
+                    if (target_count > 0) {
+                        (void)kindle_hp_pread_runs(
+                            plan->exe_path, target, target_count, KINDLE_HP_DEFAULT_CHUNK_BYTES);
+                    }
+                }
+            }
+            free(cold);
+            free(runs);
+        }
+    }
+
+    if (plan->ioprio != KINDLE_HP_IOPRIO_NONE) {
+        kindle_hp_set_ioprio(KINDLE_HP_IOPRIO_NONE);
+    }
+}
+
+pid_t kindle_sup_prefetch_spawn(const struct kindle_sup_prefetch_plan *plan) {
+    if (!plan) return -1;
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        for (size_t i = 0; i < plan->close_fd_count; ++i) {
+            if (plan->close_fds && plan->close_fds[i] >= 0) {
+                close(plan->close_fds[i]);
+            }
+        }
+        kindle_sup_prefetch_run(plan);
+        _exit(0);
+    }
+    return pid;
+}
+
+void kindle_sup_prefetch_reap(pid_t *pid, bool force_kill) {
+    if (!pid || *pid <= 1) return;
+    int status = 0;
+    if (!force_kill) {
+        pid_t r = waitpid(*pid, &status, WNOHANG);
+        if (r == *pid || (r < 0 && errno == ECHILD)) {
+            *pid = 0;
+        }
+        return;
+    }
+    (void)kill(*pid, SIGKILL);
+    while (waitpid(*pid, &status, 0) < 0 && errno == EINTR) {}
+    *pid = 0;
 }
 
 void kindle_sup_sleep_init(struct kindle_sup_sleep_cycle *sc,

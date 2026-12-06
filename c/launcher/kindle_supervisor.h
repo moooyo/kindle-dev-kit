@@ -63,6 +63,62 @@ struct kindle_sup_mirror_result {
 bool kindle_sup_prepare_executable(const struct kindle_sup_mirror_config *cfg,
                                    struct kindle_sup_mirror_result *out);
 
+/* Multi-file ext3 cache mirror and async KHOT0001 prefetch helpers. */
+struct kindle_sup_mirror_file {
+    const char *src_path;
+    const char *dst_leaf;
+    mode_t mode;
+    bool required;
+};
+
+/* Check whether every present file in `files` already matches its mirrored
+ * copy in `cache_dir` (size + whole-second mtime + non-symlink regular file). */
+bool kindle_sup_cache_is_current(const char *cache_dir,
+                                 const struct kindle_sup_mirror_file *files,
+                                 size_t file_count);
+
+/* Mirror a batch of files into `cache_dir`, skipping up-to-date entries.
+ * Returns true if all required files are mirrored and current. */
+bool kindle_sup_mirror_files(const char *cache_dir,
+                             const struct kindle_sup_mirror_file *files,
+                             size_t file_count,
+                             uint64_t min_free_bytes,
+                             bool *any_copied_out);
+
+#define KINDLE_SUP_MAX_PREFETCH_PREFIXES 4U
+
+struct kindle_sup_prefix_item {
+    const char *path;
+    uint64_t max_bytes;
+    bool use_mincore;
+};
+
+struct kindle_sup_prefetch_plan {
+    /* Primary executable and optional KHOT0001 hot-pages profile. */
+    const char *exe_path;
+    const char *hot_pages_path;     /* NULL skips KHOT0001 lookup */
+    uint64_t fallback_prefix_bytes; /* used when hot_pages missing/invalid; 0 skips */
+    bool filter_non_resident;       /* filter via mincore(2) before pread */
+    /* Optional auxiliary files warmed before exe (helper binary, SQLite DB, etc.). */
+    struct kindle_sup_prefix_item prefixes[KINDLE_SUP_MAX_PREFETCH_PREFIXES];
+    size_t prefix_count;
+    int ioprio;                     /* e.g. KINDLE_HP_IOPRIO_RT0 / KINDLE_HP_IOPRIO_BE4 */
+    /* Optional fds closed in the forked child before performing I/O. */
+    const int *close_fds;
+    size_t close_fd_count;
+};
+
+/* Execute a prefetch plan synchronously in the current process. */
+void kindle_sup_prefetch_run(const struct kindle_sup_prefetch_plan *plan);
+
+/* Fork a background child running `kindle_sup_prefetch_run(plan)`.
+ * Returns child PID (> 0) on success, or -1 on fork error. */
+pid_t kindle_sup_prefetch_spawn(const struct kindle_sup_prefetch_plan *plan);
+
+/* Reap a prefetch child (`WNOHANG` when `!force_kill`, or `SIGKILL` + wait
+ * when `force_kill` is true) and clear `*pid` to 0 once exited. */
+void kindle_sup_prefetch_reap(pid_t *pid, bool force_kill);
+
 /* Cooperative sleep-cycle state machine (pure deterministic timing). */
 void kindle_sup_sleep_init(struct kindle_sup_sleep_cycle *sc,
                            uint64_t suspend_timeout_ms,

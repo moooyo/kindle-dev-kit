@@ -542,12 +542,14 @@ const char *kindle_parse_device_profile(const char *raw) {
 }
 
 bool kindle_find_in_path(const char *name, char out[PATH_MAX]) {
-    if (!name || !*name || !out) return false;
+    if (!name || !*name) return false;
+    char scratch[PATH_MAX];
+    char *dst = out ? out : scratch;
     if (strchr(name, '/')) {
         if (access(name, X_OK) != 0) return false;
         size_t n = strlen(name);
         if (n >= PATH_MAX) return false;
-        memcpy(out, name, n + 1);
+        memcpy(dst, name, n + 1);
         return true;
     }
     const char *path_env = getenv("PATH");
@@ -568,9 +570,9 @@ bool kindle_find_in_path(const char *name, char out[PATH_MAX]) {
         } else {
             dir[0] = '\0';
         }
-        if (dir[0] != '\0' && kindle_join_path(out, dir, name) && access(out, X_OK) == 0) {
+        if (dir[0] != '\0' && kindle_join_path(dst, dir, name) && access(dst, X_OK) == 0) {
             struct stat st;
-            if (stat(out, &st) == 0 && S_ISREG(st.st_mode)) {
+            if (stat(dst, &st) == 0 && S_ISREG(st.st_mode)) {
                 return true;
             }
         }

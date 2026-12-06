@@ -44,6 +44,22 @@ echo "==> C launcher supervisor host tests"
     -o "$TMP_BIN/test_supervisor"
 "$TMP_BIN/test_supervisor"
 
+echo "==> C launcher display_ctl + cover_sleep host tests"
+"$CC_BIN" "${CFLAGS[@]}" \
+    "$ROOT/c/launcher/kindle_launcher.c" \
+    "$ROOT/c/launcher/kindle_display_ctl.c" \
+    "$ROOT/c/launcher/tests/test_display_ctl.c" \
+    -o "$TMP_BIN/test_display_ctl"
+"$TMP_BIN/test_display_ctl"
+"$CC_BIN" "${CFLAGS[@]}" \
+    "$ROOT/c/dbus_lipc/kindle_dbus.c" \
+    "$ROOT/c/launcher/kindle_launcher.c" \
+    "$ROOT/c/launcher/kindle_display_ctl.c" \
+    "$ROOT/c/launcher/kindle_cover_sleep.c" \
+    "$ROOT/c/launcher/tests/test_cover_sleep.c" \
+    -o "$TMP_BIN/test_cover_sleep"
+"$TMP_BIN/test_cover_sleep"
+
 echo "==> POSIX shell launcher library tests"
 sh "$ROOT/sh/tests/test_launcher_lib.sh"
 
@@ -96,6 +112,10 @@ if command -v zig >/dev/null 2>&1; then
         -c "$ROOT/c/launcher/kindle_launcher.c" -o "$TMP_BIN/kindle_launcher.arm.o"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         -c "$ROOT/c/launcher/kindle_supervisor.c" -o "$TMP_BIN/kindle_supervisor.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -c "$ROOT/c/launcher/kindle_display_ctl.c" -o "$TMP_BIN/kindle_display_ctl.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -c "$ROOT/c/launcher/kindle_cover_sleep.c" -o "$TMP_BIN/kindle_cover_sleep.arm.o"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         -c "$ROOT/c/dbus_lipc/kindle_dbus.c" -o "$TMP_BIN/kindle_dbus.arm.o"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
