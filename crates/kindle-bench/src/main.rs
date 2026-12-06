@@ -698,6 +698,9 @@ fn run_codec_benchmarks(runner: &mut Runner, w: usize, h: usize) {
     runner.run(Category::PageTurn, "png::decode_rgba8_avg_1600x2400", 1, 5, || {
         decode_png(&png_rgba_avg, &mut out_rgba);
     });
+    runner.run(Category::PageTurn, "png::decode_rgba8_sub_1600x2400", 1, 5, || {
+        decode_png(&png_rgba_sub, &mut out_rgba);
+    });
     runner.run(Category::PageTurn, "png::decode_rgba8_up_1600x2400", 1, 5, || {
         decode_png(&png_rgba_up, &mut out_rgba);
     });

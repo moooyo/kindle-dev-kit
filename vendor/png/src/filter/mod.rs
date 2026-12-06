@@ -122,12 +122,6 @@ pub(crate) fn unfilter(
         NoFilter => {}
         Sub => match tbpp {
             BytesPerPixel::One => {
-                #[cfg(all(target_arch = "arm", target_feature = "neon"))]
-                {
-                    arm_neon::unfilter_sub_1bpp(current);
-                    return;
-                }
-                #[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
                 current.iter_mut().reduce(|&mut prev, curr| {
                     *curr = curr.wrapping_add(prev);
                     curr
@@ -157,24 +151,16 @@ pub(crate) fn unfilter(
                 }
             }
             BytesPerPixel::Four => {
-                #[cfg(all(target_arch = "arm", target_feature = "neon"))]
-                {
-                    arm_neon::unfilter_sub_4bpp(current);
-                    return;
-                }
-                #[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
-                {
-                    let mut prev = [0; 4];
-                    for chunk in current.chunks_exact_mut(4) {
-                        let new_chunk = [
-                            chunk[0].wrapping_add(prev[0]),
-                            chunk[1].wrapping_add(prev[1]),
-                            chunk[2].wrapping_add(prev[2]),
-                            chunk[3].wrapping_add(prev[3]),
-                        ];
-                        *TryInto::<&mut [u8; 4]>::try_into(chunk).unwrap() = new_chunk;
-                        prev = new_chunk;
-                    }
+                let mut prev = [0; 4];
+                for chunk in current.chunks_exact_mut(4) {
+                    let new_chunk = [
+                        chunk[0].wrapping_add(prev[0]),
+                        chunk[1].wrapping_add(prev[1]),
+                        chunk[2].wrapping_add(prev[2]),
+                        chunk[3].wrapping_add(prev[3]),
+                    ];
+                    *TryInto::<&mut [u8; 4]>::try_into(chunk).unwrap() = new_chunk;
+                    prev = new_chunk;
                 }
             }
             BytesPerPixel::Six => {
@@ -319,44 +305,28 @@ pub(crate) fn unfilter(
                 }
             }
             BytesPerPixel::Three => {
-                #[cfg(all(target_arch = "arm", target_feature = "neon"))]
-                {
-                    arm_neon::unfilter_avg_3bpp(previous, current);
-                    return;
-                }
-                #[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
-                {
-                    let mut lprev = [0; 3];
-                    for (chunk, above) in current.chunks_exact_mut(3).zip(previous.chunks_exact(3)) {
-                        let new_chunk = [
-                            chunk[0].wrapping_add(((above[0] as u16 + lprev[0] as u16) / 2) as u8),
-                            chunk[1].wrapping_add(((above[1] as u16 + lprev[1] as u16) / 2) as u8),
-                            chunk[2].wrapping_add(((above[2] as u16 + lprev[2] as u16) / 2) as u8),
-                        ];
-                        *TryInto::<&mut [u8; 3]>::try_into(chunk).unwrap() = new_chunk;
-                        lprev = new_chunk;
-                    }
+                let mut lprev = [0; 3];
+                for (chunk, above) in current.chunks_exact_mut(3).zip(previous.chunks_exact(3)) {
+                    let new_chunk = [
+                        chunk[0].wrapping_add(((above[0] as u16 + lprev[0] as u16) / 2) as u8),
+                        chunk[1].wrapping_add(((above[1] as u16 + lprev[1] as u16) / 2) as u8),
+                        chunk[2].wrapping_add(((above[2] as u16 + lprev[2] as u16) / 2) as u8),
+                    ];
+                    *TryInto::<&mut [u8; 3]>::try_into(chunk).unwrap() = new_chunk;
+                    lprev = new_chunk;
                 }
             }
             BytesPerPixel::Four => {
-                #[cfg(all(target_arch = "arm", target_feature = "neon"))]
-                {
-                    arm_neon::unfilter_avg_4bpp(previous, current);
-                    return;
-                }
-                #[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
-                {
-                    let mut lprev = [0; 4];
-                    for (chunk, above) in current.chunks_exact_mut(4).zip(previous.chunks_exact(4)) {
-                        let new_chunk = [
-                            chunk[0].wrapping_add(((above[0] as u16 + lprev[0] as u16) / 2) as u8),
-                            chunk[1].wrapping_add(((above[1] as u16 + lprev[1] as u16) / 2) as u8),
-                            chunk[2].wrapping_add(((above[2] as u16 + lprev[2] as u16) / 2) as u8),
-                            chunk[3].wrapping_add(((above[3] as u16 + lprev[3] as u16) / 2) as u8),
-                        ];
-                        *TryInto::<&mut [u8; 4]>::try_into(chunk).unwrap() = new_chunk;
-                        lprev = new_chunk;
-                    }
+                let mut lprev = [0; 4];
+                for (chunk, above) in current.chunks_exact_mut(4).zip(previous.chunks_exact(4)) {
+                    let new_chunk = [
+                        chunk[0].wrapping_add(((above[0] as u16 + lprev[0] as u16) / 2) as u8),
+                        chunk[1].wrapping_add(((above[1] as u16 + lprev[1] as u16) / 2) as u8),
+                        chunk[2].wrapping_add(((above[2] as u16 + lprev[2] as u16) / 2) as u8),
+                        chunk[3].wrapping_add(((above[3] as u16 + lprev[3] as u16) / 2) as u8),
+                    ];
+                    *TryInto::<&mut [u8; 4]>::try_into(chunk).unwrap() = new_chunk;
+                    lprev = new_chunk;
                 }
             }
             BytesPerPixel::Six => {

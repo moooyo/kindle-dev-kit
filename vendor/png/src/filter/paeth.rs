@@ -114,11 +114,6 @@ pub(super) fn unfilter(tbpp: BytesPerPixel, previous: &[u8], current: &mut [u8])
             }
         }
         BytesPerPixel::Three => {
-            #[cfg(all(target_arch = "arm", target_feature = "neon"))]
-            {
-                super::arm_neon::unfilter_paeth_3bpp(previous, current);
-                return;
-            }
             #[cfg(all(feature = "unstable", not(target_vendor = "apple")))]
             {
                 // Results in PR: https://github.com/image-rs/image-png/pull/632
