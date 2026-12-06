@@ -5,6 +5,19 @@
 
 use crate::ImagingError;
 
+#[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+unsafe extern "C" {
+    fn kindle_neon_quantize_row_in_place(row: *mut u8, len: usize, thresh16: *const u8);
+    fn kindle_neon_floyd_steinberg_q8_rows(
+        pixels: *mut u8,
+        width: usize,
+        height: usize,
+        start_row: usize,
+        cur_err: *mut i16,
+        next_err: *mut i16,
+    );
+}
+
 const WORK_BLOCK: usize = 256;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -172,54 +185,67 @@ pub fn quantize_row_with_thresholds(src: &[u8], dst: &mut [u8], thresh16: &[u8; 
 /// auto-vectorizes the 16-lane arithmetic to NEON/SSE2/AVX2 on every target.
 #[inline]
 fn quantize_row_in_place_with_thresholds(row: &mut [u8], thresh16: &[u8; 16]) {
-    let mut tile = [0u8; 256];
-    let mut blocks = row.chunks_exact_mut(256);
-    for block in &mut blocks {
-        tile.copy_from_slice(block);
-        for (sc, dc) in tile.chunks_exact(16).zip(block.chunks_exact_mut(16)) {
-            for i in 0..16 {
-                let v = sc[i];
-                let hi = v >> 4;
-                let hi17 = (hi << 4) | hi;
-                let under = u8::from(v < hi17);
-                let q = hi - under;
-                let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
-                let lvl = q + u8::from(r >= thresh16[i]);
-                dc[i] = (lvl << 4) | lvl;
+    #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+    {
+        if !row.is_empty() {
+            // SAFETY: `row` is valid for `row.len()` mutable bytes and `thresh16` has 16 bytes.
+            unsafe {
+                kindle_neon_quantize_row_in_place(row.as_mut_ptr(), row.len(), thresh16.as_ptr());
             }
         }
+        return;
     }
-    let rem = blocks.into_remainder();
-    let rem_len = rem.len();
-    if rem_len > 0 {
-        tile[..rem_len].copy_from_slice(rem);
-        let mut src_chunks = tile[..rem_len].chunks_exact(16);
-        let mut dst_chunks = rem.chunks_exact_mut(16);
-        for (sc, dc) in (&mut src_chunks).zip(&mut dst_chunks) {
-            for i in 0..16 {
-                let v = sc[i];
+    #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
+    {
+        let mut tile = [0u8; 256];
+        let mut blocks = row.chunks_exact_mut(256);
+        for block in &mut blocks {
+            tile.copy_from_slice(block);
+            for (sc, dc) in tile.chunks_exact(16).zip(block.chunks_exact_mut(16)) {
+                for i in 0..16 {
+                    let v = sc[i];
+                    let hi = v >> 4;
+                    let hi17 = (hi << 4) | hi;
+                    let under = u8::from(v < hi17);
+                    let q = hi - under;
+                    let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
+                    let lvl = q + u8::from(r >= thresh16[i]);
+                    dc[i] = (lvl << 4) | lvl;
+                }
+            }
+        }
+        let rem = blocks.into_remainder();
+        let rem_len = rem.len();
+        if rem_len > 0 {
+            tile[..rem_len].copy_from_slice(rem);
+            let mut src_chunks = tile[..rem_len].chunks_exact(16);
+            let mut dst_chunks = rem.chunks_exact_mut(16);
+            for (sc, dc) in (&mut src_chunks).zip(&mut dst_chunks) {
+                for i in 0..16 {
+                    let v = sc[i];
+                    let hi = v >> 4;
+                    let hi17 = (hi << 4) | hi;
+                    let under = u8::from(v < hi17);
+                    let q = hi - under;
+                    let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
+                    let lvl = q + u8::from(r >= thresh16[i]);
+                    dc[i] = (lvl << 4) | lvl;
+                }
+            }
+            for (i, (&v, d)) in src_chunks
+                .remainder()
+                .iter()
+                .zip(dst_chunks.into_remainder())
+                .enumerate()
+            {
                 let hi = v >> 4;
                 let hi17 = (hi << 4) | hi;
                 let under = u8::from(v < hi17);
                 let q = hi - under;
                 let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
                 let lvl = q + u8::from(r >= thresh16[i]);
-                dc[i] = (lvl << 4) | lvl;
+                *d = (lvl << 4) | lvl;
             }
-        }
-        for (i, (&v, d)) in src_chunks
-            .remainder()
-            .iter()
-            .zip(dst_chunks.into_remainder())
-            .enumerate()
-        {
-            let hi = v >> 4;
-            let hi17 = (hi << 4) | hi;
-            let under = u8::from(v < hi17);
-            let q = hi - under;
-            let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
-            let lvl = q + u8::from(r >= thresh16[i]);
-            *d = (lvl << 4) | lvl;
         }
     }
 }
@@ -230,6 +256,7 @@ fn quantize_row_in_place_with_thresholds(row: &mut [u8], thresh16: &[u8; 16]) {
 /// Since `4352 == 17 << 8`, clamping `v = value + 2176` to `0..=65280` yields
 /// `u = (v >> 8) in 0..=255` with `(v / 4352) == (u / 17)`, computed purely in
 /// registers without division or table-load latency on the error-diffusion chain.
+#[cfg(any(test, not(any(feature = "c-neon", feature = "c-neon-extern"))))]
 #[inline(always)]
 fn quantize_floyd_steinberg_q8(value: i32) -> i32 {
     let vc = (value + 2176).clamp(0, 65_280) as u32;
@@ -303,6 +330,31 @@ pub fn apply_spatial_dither_with_cancel<E>(
             // so `i16` row buffers halve L1 cache traffic while staying bit-identical.
             let mut current = vec![0_i16; width + 2];
             let mut next = vec![0_i16; width + 2];
+            #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+            {
+                const ROW_BATCH: usize = 8;
+                let mut y = 0usize;
+                while y < height {
+                    check_cancel().map_err(Err)?;
+                    let rows = (height - y).min(ROW_BATCH);
+                    // SAFETY: `active` covers `height * width` bytes and `current`/`next` hold `width + 2` i16s.
+                    unsafe {
+                        kindle_neon_floyd_steinberg_q8_rows(
+                            active.as_mut_ptr().add(y * width),
+                            width,
+                            rows,
+                            y,
+                            current.as_mut_ptr(),
+                            next.as_mut_ptr(),
+                        );
+                    }
+                    if (rows & 1) != 0 {
+                        std::mem::swap(&mut current, &mut next);
+                    }
+                    y += rows;
+                }
+            }
+            #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
             for (y, row) in active.chunks_exact_mut(width).enumerate() {
                 check_cancel().map_err(Err)?;
                 let cur_mid = &current[1..width + 1];
@@ -327,9 +379,10 @@ pub fn apply_spatial_dither_with_cancel<E>(
                             let quantized = quantize_floyd_steinberg_q8(value);
                             *px = quantized as u8;
                             let error = value - (quantized << 8);
-                            let right = (error * 7) / 16;
-                            let lower_left = (error * 3) / 16;
-                            let lower = (error * 5) / 16;
+                            let bias = (error >> 31) & 15;
+                            let right = (((error << 3) - error) + bias) >> 4;
+                            let lower_left = (((error << 1) + error) + bias) >> 4;
+                            let lower = (((error << 2) + error) + bias) >> 4;
                             let lower_right = error - right - lower_left - lower;
                             carry_right = right;
                             *next_dst = (n0 + lower_left) as i16;
@@ -361,9 +414,10 @@ pub fn apply_spatial_dither_with_cancel<E>(
                             let quantized = quantize_floyd_steinberg_q8(value);
                             *px = quantized as u8;
                             let error = value - (quantized << 8);
-                            let right = (error * 7) / 16;
-                            let lower_left = (error * 3) / 16;
-                            let lower = (error * 5) / 16;
+                            let bias = (error >> 31) & 15;
+                            let right = (((error << 3) - error) + bias) >> 4;
+                            let lower_left = (((error << 1) + error) + bias) >> 4;
+                            let lower = (((error << 2) + error) + bias) >> 4;
                             let lower_right = error - right - lower_left - lower;
                             carry_right = right;
                             *next_dst = (n0 + lower_left) as i16;

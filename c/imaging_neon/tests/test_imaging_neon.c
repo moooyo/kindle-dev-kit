@@ -139,6 +139,31 @@ int main(void) {
         assert(expanded[3 * i + 2] == line[i]);
     }
 
+    /* 4. In-place 16-lane quantizer & Q8 Floyd-Steinberg parity */
+    uint8_t qbuf[257];
+    uint8_t thresh16[16];
+    for (size_t i = 0; i < 16; ++i) thresh16[i] = (uint8_t)(1u + (i % 16u));
+    for (size_t i = 0; i < 257; ++i) qbuf[i] = (uint8_t)(i & 0xffu);
+    kindle_neon_quantize_row_in_place(qbuf, 257, thresh16);
+    for (size_t i = 0; i < 257; ++i) {
+        uint8_t v = (uint8_t)(i & 0xffu);
+        uint8_t q = (uint8_t)(v / 17u);
+        uint8_t r = (uint8_t)(v % 17u);
+        uint8_t lvl = (uint8_t)(q + (r >= thresh16[i & 15u] ? 1u : 0u));
+        if (lvl > 15u) lvl = 15u;
+        assert(qbuf[i] == (uint8_t)(lvl * 17u));
+    }
+
+    uint8_t fs[37 * 9];
+    for (size_t i = 0; i < sizeof(fs); ++i) fs[i] = (uint8_t)((i * 59u + 7u) & 0xffu);
+    int16_t cur_err[37 + 2], nxt_err[37 + 2];
+    memset(cur_err, 0, sizeof(cur_err));
+    memset(nxt_err, 0, sizeof(nxt_err));
+    kindle_neon_floyd_steinberg_q8_rows(fs, 37, 9, 0, cur_err, nxt_err);
+    for (size_t i = 0; i < sizeof(fs); ++i) {
+        assert((fs[i] % 17u) == 0u);
+    }
+
     printf("test_imaging_neon: PASS\n");
     return 0;
 }

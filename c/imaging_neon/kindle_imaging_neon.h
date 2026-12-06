@@ -81,6 +81,22 @@ size_t kindle_neon_find_last_below(const uint8_t *row, size_t len, uint8_t thres
 /* Expand `count` Gray8 pixels to packed RGB8 (`3 * count` bytes). */
 void kindle_neon_gray8_to_rgb8(uint8_t *out, const uint8_t *src, size_t count);
 
+/* In-place 16-level E-ink row quantization using a 16-lane threshold vector
+ * (matching `kindle_imaging::spatial_dither::BAYER8_TABLES` / `OFF_TABLE`
+ * bit-for-bit).
+ */
+void kindle_neon_quantize_row_in_place(uint8_t *row, size_t len, const uint8_t thresh16[16]);
+
+/* In-place serpentine Q8 16-level Floyd-Steinberg error diffusion matching
+ * `kindle_imaging::spatial_dither::SpatialDither::FloydSteinberg` bit-for-bit.
+ * `row_buf_a` and `row_buf_b` must each hold at least `width + 2` `int16_t`
+ * entries; `row_buf_a` is zero-initialized internally for `y == 0` when
+ * `start_row == 0`.
+ */
+void kindle_neon_floyd_steinberg_q8_rows(uint8_t *pixels, size_t width, size_t height,
+                                         size_t start_row,
+                                         int16_t *cur_err, int16_t *next_err);
+
 #ifdef __cplusplus
 }
 #endif
