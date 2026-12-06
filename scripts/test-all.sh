@@ -80,8 +80,8 @@ echo "==> C native_query evdev probe host tests"
 echo "==> Rust workspace tests (kindle-fonts + kindle-hot-pages + kindle-hw + kindle-imaging + kindle-ime + kindle-text-layout + kindle-ui-harness + slint-backend-kindle + kindle-ui-check)"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test --workspace --manifest-path "$ROOT/Cargo.toml"
 
-echo "==> Rust kindle-imaging c-neon FFI parity tests"
-CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test -p kindle-imaging --features c-neon --manifest-path "$ROOT/Cargo.toml"
+echo "==> Rust kindle-imaging c-neon + jpeg-luma FFI parity tests"
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" cargo test -p kindle-imaging --features c-neon,jpeg-luma --manifest-path "$ROOT/Cargo.toml"
 
 if command -v zig >/dev/null 2>&1; then
     echo "==> ARMv7 musl static cross-compile check (C libraries)"

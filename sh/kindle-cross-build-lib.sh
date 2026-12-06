@@ -60,3 +60,44 @@ kindle_stage_notices() {
         fi
     done
 }
+
+# Compose RUSTFLAGS for ARMv7 Kindle builds while guaranteeing `-C target-feature=+neon`.
+# Setting RUSTFLAGS in build scripts overrides `.cargo/config.toml`, so callers should
+# always pass linker arguments through this helper instead of concatenating raw strings.
+kindle_rustflags_neon() {
+    _kcb_flags="${RUSTFLAGS:-}"
+    case " $_kcb_flags " in
+        *" -C target-feature=+neon "*|*" -Ctarget-feature=+neon "*) ;;
+        *)
+            _kcb_flags="${_kcb_flags:+$_kcb_flags }-C target-feature=+neon"
+            ;;
+    esac
+    for _kcb_arg in "$@"; do
+        if [ -n "$_kcb_arg" ]; then
+            _kcb_flags="${_kcb_flags:+$_kcb_flags }$_kcb_arg"
+        fi
+    done
+    printf '%s\n' "$_kcb_flags"
+}
+
+# Compile a hardened static ARMv7 musl C11 helper using zig cc.
+kindle_cc_musl_static() {
+    _kcb_zig="$1"
+    shift
+    "$_kcb_zig" cc \
+        -target arm-linux-musleabihf \
+        -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+        -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong \
+        -static -s "$@"
+}
+
+# Compile a hardened PIE ARMv7 glibc 2.4 C11 helper (firmware ABI) using zig cc.
+kindle_cc_glibc_pie() {
+    _kcb_zig="$1"
+    shift
+    "$_kcb_zig" cc \
+        -target arm-linux-gnueabihf.2.4 \
+        -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+        -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong \
+        -fPIE -pie -Wl,-z,relro,-z,now -s "$@"
+}

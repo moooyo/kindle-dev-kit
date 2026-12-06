@@ -13,7 +13,7 @@ categories = ["embedded", "gui"]
 exclude = ["*.JPG", "*.jpg", "*.png", "*.webp", "examples"]
 
 [features]
-default = ["fontdb-stage"]
+default = []
 fontdb-stage = ["dep:fontdb"]
 startup-draw-diagnostics = []
 # Requires a patched `i-slint-core` exposing `Platform::default_font_data(&self) -> Option<&'static [u8]>`.

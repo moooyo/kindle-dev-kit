@@ -13,13 +13,13 @@ kindle = ["dep:slint-backend-kindle"]
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
 kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
-kindle-imaging = { path = "third_party/kindle-dev-kit/crates/kindle-imaging" }
+kindle-imaging = { path = "third_party/kindle-dev-kit/crates/kindle-imaging", features = ["c-neon"] }
 kindle-ime = { path = "third_party/kindle-dev-kit/crates/kindle-ime" }
 kindle-text-layout = { path = "third_party/kindle-dev-kit/crates/kindle-text-layout" }
 slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-slint-backend-kindle = { path = "third_party/kindle-dev-kit/crates/slint-backend-kindle", default-features = false, optional = true }
+slint-backend-kindle = { path = "third_party/kindle-dev-kit/crates/slint-backend-kindle", optional = true }
 
 [build-dependencies]
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
@@ -45,3 +45,7 @@ opt-level = 3
 
 [profile.release.package.i-slint-renderer-software]
 opt-level = 3
+
+[patch.crates-io]
+i-slint-renderer-software = { path = "third_party/kindle-dev-kit/vendor/i-slint-renderer-software" }
+zune-jpeg = { path = "third_party/kindle-dev-kit/vendor/zune-jpeg" }

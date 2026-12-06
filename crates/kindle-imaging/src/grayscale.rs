@@ -10,6 +10,10 @@ unsafe extern "C" {
     fn kindle_neon_rgb8_luma_rec709(out: *mut u8, src: *const u8, count: usize);
     fn kindle_neon_rgba8_luma_rec709_on_white(out: *mut u8, src: *const u8, count: usize);
     fn kindle_neon_lumaa8_on_white(out: *mut u8, src: *const u8, count: usize);
+    fn kindle_neon_rgb8_luma_exact(out: *mut u8, src: *const u8, count: usize);
+    fn kindle_neon_gray8_to_rgb8(out: *mut u8, src: *const u8, count: usize);
+    fn kindle_neon_find_first_below(row: *const u8, len: usize, threshold: u8) -> usize;
+    fn kindle_neon_find_last_below(row: *const u8, len: usize, threshold: u8) -> usize;
 }
 
 const CANCEL_CHUNK: usize = 4096;
@@ -19,6 +23,12 @@ const CANCEL_CHUNK: usize = 4096;
 #[inline]
 pub const fn rgb_to_luma(r: u8, g: u8, b: u8) -> u8 {
     ((54 * (r as u32) + 183 * (g as u32) + 19 * (b as u32) + 128) >> 8) as u8
+}
+
+/// Exact `image` 0.25 Rec.709 luma: `(2126 * R + 7152 * G + 722 * B) / 10000`.
+#[inline]
+pub const fn rgb_to_luma_exact(r: u8, g: u8, b: u8) -> u8 {
+    ((2126 * (r as u32) + 7152 * (g as u32) + 722 * (b as u32)) / 10000) as u8
 }
 
 /// Composite a straight-alpha grayscale sample onto solid white E-ink paper (`255`).
@@ -203,6 +213,91 @@ pub fn luma_a8_to_gray_with_cancel<E>(
     convert_packed_with_cancel::<2, E>(src, pixel_count, check_cancel, luma_a8_row_to_gray)
 }
 
+/// Convert packed RGB8 pixels to Gray8 using the exact `image` 0.25 formula
+/// `(2126 * R + 7152 * G + 722 * B) / 10000` (NEON-accelerated under `c-neon`).
+#[inline]
+pub fn rgb8_row_to_gray_exact(dst: &mut [u8], src: &[u8]) {
+    #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+    {
+        let count = dst.len().min(src.len() / 3);
+        if count > 0 {
+            // SAFETY: `dst` has at least `count` bytes and `src` has at least `3 * count` bytes.
+            unsafe {
+                kindle_neon_rgb8_luma_exact(dst.as_mut_ptr(), src.as_ptr(), count);
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
+    for (pixel, out) in src.chunks_exact(3).zip(dst.iter_mut()) {
+        *out = rgb_to_luma_exact(pixel[0], pixel[1], pixel[2]);
+    }
+}
+
+/// Expand Gray8 samples into packed RGB8 (`3 * count` bytes, NEON-accelerated
+/// under `c-neon`). Processes `min(src.len(), dst.len() / 3)` pixels.
+#[inline]
+pub fn gray8_to_rgb8_into(dst: &mut [u8], src: &[u8]) {
+    let count = src.len().min(dst.len() / 3);
+    #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+    {
+        if count > 0 {
+            // SAFETY: `dst` has at least `3 * count` bytes and `src` has at least `count` bytes.
+            unsafe {
+                kindle_neon_gray8_to_rgb8(dst.as_mut_ptr(), src.as_ptr(), count);
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
+    for (&v, out) in src[..count].iter().zip(dst.chunks_exact_mut(3)) {
+        out[0] = v;
+        out[1] = v;
+        out[2] = v;
+    }
+}
+
+/// Allocate and expand a Gray8 buffer into packed RGB8 (`3 * src.len()` bytes).
+pub fn gray8_to_rgb8(src: &[u8]) -> Vec<u8> {
+    let total = src
+        .len()
+        .checked_mul(3)
+        .expect("gray8_to_rgb8 output length overflow");
+    let mut out = vec![0u8; total];
+    gray8_to_rgb8_into(&mut out, src);
+    out
+}
+
+/// Return the first index in `0..row.len()` where `row[i] < threshold`, or
+/// `row.len()` if no sample is strictly below `threshold`.
+#[inline]
+pub fn find_first_below(row: &[u8], threshold: u8) -> usize {
+    #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+    {
+        // SAFETY: `row` is valid for `row.len()` readable bytes.
+        return unsafe { kindle_neon_find_first_below(row.as_ptr(), row.len(), threshold) };
+    }
+    #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
+    row.iter()
+        .position(|&v| v < threshold)
+        .unwrap_or(row.len())
+}
+
+/// Return the last index in `0..row.len()` where `row[i] < threshold`, or
+/// `row.len()` if no sample is strictly below `threshold`.
+#[inline]
+pub fn find_last_below(row: &[u8], threshold: u8) -> usize {
+    #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+    {
+        // SAFETY: `row` is valid for `row.len()` readable bytes.
+        return unsafe { kindle_neon_find_last_below(row.as_ptr(), row.len(), threshold) };
+    }
+    #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
+    row.iter()
+        .rposition(|&v| v < threshold)
+        .unwrap_or(row.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +353,39 @@ mod tests {
 
         let cancelled = rgba8_to_gray_with_cancel(&rgba, 3, || Err("stop"));
         assert_eq!(cancelled, Err(Err("stop")));
+    }
+
+    #[test]
+    fn exact_luma_gray8_expansion_and_below_scans_match_scalar() {
+        let n = 45usize;
+        let rgb_src: Vec<u8> = (0..n * 3).map(|i| ((i * 67 + 23) & 0xff) as u8).collect();
+        let mut exact_out = vec![0u8; n];
+        rgb8_row_to_gray_exact(&mut exact_out, &rgb_src);
+        for i in 0..n {
+            assert_eq!(
+                exact_out[i],
+                rgb_to_luma_exact(rgb_src[3 * i], rgb_src[3 * i + 1], rgb_src[3 * i + 2])
+            );
+        }
+
+        let gray: Vec<u8> = (0..n).map(|i| ((i * 19 + 5) & 0xff) as u8).collect();
+        let rgb = gray8_to_rgb8(&gray);
+        assert_eq!(rgb.len(), n * 3);
+        for (i, &g) in gray.iter().enumerate() {
+            assert_eq!(&rgb[3 * i..3 * i + 3], &[g, g, g]);
+        }
+
+        let mut row = vec![240u8; 53];
+        assert_eq!(find_first_below(&row, 200), 53);
+        assert_eq!(find_last_below(&row, 200), 53);
+        assert_eq!(find_first_below(&[], 200), 0);
+        assert_eq!(find_last_below(&[], 200), 0);
+
+        row[17] = 199;
+        row[39] = 120;
+        assert_eq!(find_first_below(&row, 200), 17);
+        assert_eq!(find_last_below(&row, 200), 39);
+        assert_eq!(find_first_below(&row, 150), 39);
+        assert_eq!(find_last_below(&row, 150), 39);
     }
 }

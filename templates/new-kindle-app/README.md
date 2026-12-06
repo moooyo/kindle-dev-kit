@@ -14,7 +14,8 @@ bloat and standard `test-env` / physical Kindle tooling.
    layer (`@kindle-ui/reader/text` for text apps or `@kindle-ui/reader/comic`
    for comic apps — Slint tree-shakes unused layers at compile time).
 3. Copy `scripts/kindle_device_lock.py` to serialize all physical Kindle access
-   through `test-env:/usr/local/lib/kindle-physical/device_lock.py`.
+   through `third_party/kindle-dev-kit/tools/device_lock.py`
+   (`/var/lib/kindle-physical/device.lock` via kernel-blocking `flock(2)`).
 4. Copy `packaging/kual/{menu.json,config.xml}` and replace `<APP_ID>` /
    `<APP_TITLE>`.
 5. Run all builds and tests on `test-env` inside

@@ -50,8 +50,10 @@ pub use admission::{
 pub use blend::{blend_gray8_pixel, blend_gray8_slice};
 pub use fit::{FitMode, FitOptions, FitPlan, RectU32, plan_image_fit};
 pub use grayscale::{
-    composite_on_white, luma_a8_row_to_gray, luma_a8_to_gray_with_cancel, rgb_to_luma,
-    rgb8_row_to_gray, rgb8_to_gray_with_cancel, rgba8_row_to_gray, rgba8_to_gray_with_cancel,
+    composite_on_white, find_first_below, find_last_below, gray8_to_rgb8, gray8_to_rgb8_into,
+    luma_a8_row_to_gray, luma_a8_to_gray_with_cancel, rgb_to_luma, rgb_to_luma_exact,
+    rgb8_row_to_gray, rgb8_row_to_gray_exact, rgb8_to_gray_with_cancel, rgba8_row_to_gray,
+    rgba8_to_gray_with_cancel,
 };
 #[cfg(feature = "jpeg-luma")]
 pub use jpeg::{JpegDecodeError, decode_jpeg_direct_luma};

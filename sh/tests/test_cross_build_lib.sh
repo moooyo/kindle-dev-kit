@@ -38,4 +38,32 @@ fi
 kindle_stage_notices "$ROOT" "$TMP/stage/licenses/kindle-dev-kit"
 [ -f "$TMP/stage/licenses/kindle-dev-kit/README.md" ]
 
+RF1=$(RUSTFLAGS= kindle_rustflags_neon "-C link-arg=-Wl,-T,/tmp/order.ld")
+[ "$RF1" = "-C target-feature=+neon -C link-arg=-Wl,-T,/tmp/order.ld" ]
+
+RF2=$(RUSTFLAGS="-C target-feature=+neon -C opt-level=3" kindle_rustflags_neon "-C link-arg=-Wl,-T,/tmp/order.ld")
+[ "$RF2" = "-C target-feature=+neon -C opt-level=3 -C link-arg=-Wl,-T,/tmp/order.ld" ]
+
+RF3=$(RUSTFLAGS="-C opt-level=3" kindle_rustflags_neon)
+[ "$RF3" = "-C opt-level=3 -C target-feature=+neon" ]
+
+cat >"$TMP/record-zig" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" >"$RECORD_OUT"
+EOF
+chmod 0755 "$TMP/record-zig"
+
+RECORD_OUT="$TMP/musl.args" kindle_cc_musl_static "$TMP/record-zig" -Os helper.c -o helper
+grep -qx 'cc' "$TMP/musl.args"
+grep -qx 'arm-linux-musleabihf' "$TMP/musl.args"
+grep -qx -- '-static' "$TMP/musl.args"
+grep -qx -- '-fstack-protector-strong' "$TMP/musl.args"
+grep -qx -- '-Os' "$TMP/musl.args"
+
+RECORD_OUT="$TMP/glibc.args" kindle_cc_glibc_pie "$TMP/record-zig" helper.c -ldl -o helper
+grep -qx 'arm-linux-gnueabihf.2.4' "$TMP/glibc.args"
+grep -qx -- '-fPIE' "$TMP/glibc.args"
+grep -qx -- '-pie' "$TMP/glibc.args"
+grep -qx -- '-Wl,-z,relro,-z,now' "$TMP/glibc.args"
+
 echo "kindle-cross-build-lib.sh tests passed"
