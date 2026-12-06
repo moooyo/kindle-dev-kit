@@ -176,7 +176,8 @@ static bool drain_statusbar_probe(struct kindle_statusbar_probe *probe,
 bool kindle_display_statusbar_quiesce(struct kindle_display_ctl *ctl,
                                       struct kindle_statusbar_probe *probe,
                                       unsigned timeout_ms,
-                                      bool strict_stop) {
+                                      bool strict_stop,
+                                      bool verify_quiesced) {
     if (!ctl) return false;
     ctl->statusbar_stopped = false;
     ctl->statusbar_quiesced = false;
@@ -214,7 +215,7 @@ bool kindle_display_statusbar_quiesce(struct kindle_display_ctl *ctl,
             ctl->statusbar_restore_required = true;
             if (strstr(stop_out, "stop/waiting") != NULL) {
                 ctl->statusbar_quiesced = true;
-            } else {
+            } else if (verify_quiesced) {
                 char check_out[256] = { 0 };
                 int check_rc = -1;
                 char *chk_argv[] = { status_bin, (char *)"statusbar", NULL };

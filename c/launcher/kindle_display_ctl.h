@@ -50,7 +50,8 @@ void kindle_display_statusbar_probe_abort(struct kindle_statusbar_probe *probe);
 bool kindle_display_statusbar_quiesce(struct kindle_display_ctl *ctl,
                                       struct kindle_statusbar_probe *probe,
                                       unsigned timeout_ms,
-                                      bool strict_stop);
+                                      bool strict_stop,
+                                      bool verify_quiesced);
 
 /* Restart `statusbar` if `ctl->statusbar_stopped || ctl->statusbar_restore_required`.
  * Returns true if restoration was unnecessary or `start statusbar` exited 0. */

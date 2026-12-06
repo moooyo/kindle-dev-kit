@@ -64,7 +64,7 @@ static void test_statusbar_async_probe_stop_restore_and_xrefresh(void) {
     kindle_display_ctl_init(&ctl);
     struct kindle_statusbar_probe probe;
     assert(kindle_display_statusbar_probe_start(&probe));
-    assert(kindle_display_statusbar_quiesce(&ctl, &probe, 2000, true));
+    assert(kindle_display_statusbar_quiesce(&ctl, &probe, 2000, true, true));
     assert(ctl.statusbar_stopped && ctl.statusbar_quiesced && ctl.statusbar_restore_required);
     assert(kindle_display_statusbar_restore(&ctl, 2000));
     assert(!ctl.statusbar_stopped && !ctl.statusbar_restore_required);
@@ -73,7 +73,7 @@ static void test_statusbar_async_probe_stop_restore_and_xrefresh(void) {
     /* Case 2: statusbar already stop/waiting -> skips stop and start. */
     assert(kindle_write_record_atomic(dir, "sb.state", "stop/waiting\n"));
     kindle_display_ctl_init(&ctl);
-    assert(kindle_display_statusbar_quiesce(&ctl, NULL, 2000, true));
+    assert(kindle_display_statusbar_quiesce(&ctl, NULL, 2000, true, true));
     assert(!ctl.statusbar_stopped && ctl.statusbar_quiesced && !ctl.statusbar_restore_required);
     assert(kindle_display_statusbar_restore(&ctl, 2000));
 
