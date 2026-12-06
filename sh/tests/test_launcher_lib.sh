@@ -49,4 +49,44 @@ kindle_check_allowlist scribe 5.18.6 "$TMP_DIR/allowlist"
 kindle_check_allowlist pw6 5.18.1 "$TMP_DIR/allowlist"
 ! kindle_check_allowlist pw5 5.18.6 "$TMP_DIR/allowlist"
 
+# 5. Upstart statusbar ownership helpers
+SB_STATE="$TMP_DIR/sb.state"
+printf 'running\n' >"$SB_STATE"
+cat >"$TMP_DIR/mock-status" <<EOF
+#!/bin/sh
+if [ "\$(cat "$SB_STATE")" = "running" ]; then
+    echo "statusbar start/running, process 1234"
+else
+    echo "statusbar stop/waiting"
+fi
+EOF
+cat >"$TMP_DIR/mock-stop" <<EOF
+#!/bin/sh
+printf 'stopped\n' >"$SB_STATE"
+EOF
+cat >"$TMP_DIR/mock-start" <<EOF
+#!/bin/sh
+printf 'running\n' >"$SB_STATE"
+EOF
+chmod 0755 "$TMP_DIR/mock-status" "$TMP_DIR/mock-stop" "$TMP_DIR/mock-start"
+KINDLE_UPSTART_STATUS="$TMP_DIR/mock-status"
+KINDLE_UPSTART_STOP="$TMP_DIR/mock-stop"
+KINDLE_UPSTART_START="$TMP_DIR/mock-start"
+export KINDLE_UPSTART_STATUS KINDLE_UPSTART_STOP KINDLE_UPSTART_START
+
+kindle_statusbar_running
+kindle_statusbar_stop_owned
+[ "$KINDLE_STATUSBAR_OWNED" = "1" ]
+! kindle_statusbar_running
+
+# Already stopped -> must NOT claim ownership
+kindle_statusbar_stop_owned
+[ "$KINDLE_STATUSBAR_OWNED" = "0" ]
+kindle_statusbar_restore_owned 0
+! kindle_statusbar_running
+
+# Restoring with owned=1 restarts statusbar
+kindle_statusbar_restore_owned 1
+kindle_statusbar_running
+
 printf 'test_launcher_lib.sh: PASS\n'

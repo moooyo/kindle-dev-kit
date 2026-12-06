@@ -6,6 +6,8 @@
 //! Cargo lockfile and can be shared by both the unified `slint-backend-kindle`
 //! layer and standalone Kindle probes/utilities.
 
+pub mod archive_guard;
+pub mod child_pool;
 pub mod clipboard;
 pub mod dbus_powerd;
 pub mod dithering;
@@ -24,10 +26,16 @@ pub mod sleep_presentation;
 pub mod sleep_runtime;
 pub mod storage_io;
 pub mod system;
+pub mod wake_gate;
 pub mod wake_guard;
 pub mod wake_pipe;
 pub mod weighted_lru;
 
+pub use archive_guard::{
+    ArchiveBudget, ArchiveBudgetTracker, ArchiveGuardError, decode_text_with_bom,
+    validate_archive_member_name,
+};
+pub use child_pool::ChildPermitPool;
 pub use clipboard::{ClipboardKind, ClipboardStore};
 pub use dbus_powerd::{PowerdObserver, PowerdSignal, resolve_system_bus_socket};
 pub use dithering::{
@@ -80,6 +88,7 @@ pub use system::{
     bounded_command, bounded_command_with_options, discover_local_ipv4, filesystem_free_bytes,
     filesystem_free_bytes_checked, format_local_hhmm, monotonic_nanos, parse_proc_stat_bytes,
 };
+pub use wake_gate::WakeGate;
 pub use wake_guard::{WakeGuard, WakeGuardConfig};
 pub use wake_pipe::{TouchPreemptGuard, WakePipe, drain_pipe, poke_pipe};
 pub use weighted_lru::{InsertOutcome, OversizePolicy, WeightedLru};

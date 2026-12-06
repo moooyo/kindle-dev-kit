@@ -106,7 +106,8 @@ if command -v zig >/dev/null 2>&1; then
         '-DKINDLE_CATALOG_DOCUMENT_PATH="/mnt/us/documents/Sample.sh"' \
         "$ROOT/c/catalog_client/kindle_catalog_client.c" \
         -ldl -lrt -o "$TMP_BIN/kindle_catalog_client.arm"
-    python3 "$ROOT/tools/arm_elf_check.py" "$TMP_BIN/test_native_query_cli.arm" "$TMP_BIN/kindle_catalog_client.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/test_native_query_cli.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-dynamic "$TMP_BIN/kindle_catalog_client.arm"
     echo "ARMv7 glibc catalog_client link + ELF check OK: $(ls -lh "$TMP_BIN/kindle_catalog_client.arm" | awk '{print $5}')"
 fi
 

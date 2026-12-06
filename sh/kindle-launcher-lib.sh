@@ -128,3 +128,45 @@ kindle_maybe_exec_native() {
         exec "$_kmn_app_bin" "$@"
     fi
 }
+
+# Upstart `statusbar` ownership helpers.
+# Override KINDLE_UPSTART_STATUS / KINDLE_UPSTART_STOP / KINDLE_UPSTART_START
+# in host unit tests.
+
+kindle_statusbar_running() {
+    _ksb_status_cmd="${KINDLE_UPSTART_STATUS:-status}"
+    command -v "$_ksb_status_cmd" >/dev/null 2>&1 || return 1
+    case "$("$_ksb_status_cmd" statusbar 2>/dev/null || true)" in
+        *start/running*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Stop Upstart `statusbar` only if it is currently running, recording ownership
+# into KINDLE_STATUSBAR_OWNED (1 = stopped by this session, 0 = already stopped
+# or failed to stop).
+kindle_statusbar_stop_owned() {
+    KINDLE_STATUSBAR_OWNED=0
+    _ksb_stop_cmd="${KINDLE_UPSTART_STOP:-stop}"
+    kindle_statusbar_running || return 0
+    command -v "$_ksb_stop_cmd" >/dev/null 2>&1 || return 1
+    if "$_ksb_stop_cmd" statusbar >/dev/null 2>&1 && ! kindle_statusbar_running; then
+        KINDLE_STATUSBAR_OWNED=1
+        return 0
+    fi
+    return 1
+}
+
+# Restore Upstart `statusbar` iff this session recorded ownership (owned=1).
+# Usage: kindle_statusbar_restore_owned [owned_flag]
+kindle_statusbar_restore_owned() {
+    _ksb_owned="${1:-${KINDLE_STATUSBAR_OWNED:-0}}"
+    _ksb_start_cmd="${KINDLE_UPSTART_START:-start}"
+    [ "$_ksb_owned" = "1" ] || return 0
+    KINDLE_STATUSBAR_OWNED=0
+    if kindle_statusbar_running; then
+        return 0
+    fi
+    command -v "$_ksb_start_cmd" >/dev/null 2>&1 || return 1
+    "$_ksb_start_cmd" statusbar >/dev/null 2>&1
+}

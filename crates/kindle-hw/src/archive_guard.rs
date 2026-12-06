@@ -1,0 +1,314 @@
+//! Zero-dependency archive member-name validation, archive-wide entry/byte
+//! budget tracking, and bounded UTF-8 / UTF-16 BOM text decoding.
+
+use std::fmt;
+
+/// Errors returned by archive admission and BOM text decoding helpers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ArchiveGuardError {
+    EmptyMemberName,
+    MemberNameTooLong { actual: usize, limit: usize },
+    InvalidMemberPath,
+    TooManyEntries { limit: usize },
+    EntryTooLarge { actual: u64, limit: u64 },
+    TotalBudgetExceeded { total: u64, limit: u64 },
+    OutputTooLarge { limit: usize },
+    InvalidTextEncoding,
+}
+
+impl fmt::Display for ArchiveGuardError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyMemberName => f.write_str("archive member name is empty"),
+            Self::MemberNameTooLong { actual, limit } => {
+                write!(f, "archive member name length {actual} exceeds limit {limit}")
+            }
+            Self::InvalidMemberPath => {
+                f.write_str("archive member name contains disallowed path segments or characters")
+            }
+            Self::TooManyEntries { limit } => {
+                write!(f, "archive entry count exceeds limit {limit}")
+            }
+            Self::EntryTooLarge { actual, limit } => {
+                write!(f, "archive entry size {actual} exceeds limit {limit}")
+            }
+            Self::TotalBudgetExceeded { total, limit } => {
+                write!(f, "archive total byte budget {total} exceeds limit {limit}")
+            }
+            Self::OutputTooLarge { limit } => {
+                write!(f, "decoded text output exceeds limit {limit} bytes")
+            }
+            Self::InvalidTextEncoding => f.write_str("text payload has invalid UTF-8/UTF-16 encoding"),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveGuardError {}
+
+/// Validate an archive-root member name (for example inside a CBZ or EPUB ZIP).
+///
+/// Rejects empty names, names exceeding `max_len`, leading slashes, backslashes,
+/// ASCII control characters, Windows drive prefixes (`C:`), empty path segments
+/// (`//`), and `.` / `..` segments. Relative EPUB href resolution should remain
+/// separate from archive-root member validation.
+pub fn validate_archive_member_name(name: &str, max_len: usize) -> Result<(), ArchiveGuardError> {
+    if name.is_empty() {
+        return Err(ArchiveGuardError::EmptyMemberName);
+    }
+    if name.len() > max_len {
+        return Err(ArchiveGuardError::MemberNameTooLong {
+            actual: name.len(),
+            limit: max_len,
+        });
+    }
+    if name.starts_with('/') || name.contains('\\') {
+        return Err(ArchiveGuardError::InvalidMemberPath);
+    }
+    if name
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(ArchiveGuardError::InvalidMemberPath);
+    }
+    let bytes = name.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Err(ArchiveGuardError::InvalidMemberPath);
+    }
+    for segment in name.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(ArchiveGuardError::InvalidMemberPath);
+        }
+    }
+    Ok(())
+}
+
+/// Caller-supplied archive admission limits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArchiveBudget {
+    pub max_entries: usize,
+    pub max_entry_bytes: u64,
+    pub max_total_bytes: u64,
+}
+
+/// Checked accounting for entry counts, declared uncompressed sizes, and actual
+/// bytes read across an entire archive import.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArchiveBudgetTracker {
+    budget: ArchiveBudget,
+    entries: usize,
+    declared_total: u64,
+    read_total: u64,
+}
+
+impl ArchiveBudgetTracker {
+    pub const fn new(budget: ArchiveBudget) -> Self {
+        Self {
+            budget,
+            entries: 0,
+            declared_total: 0,
+            read_total: 0,
+        }
+    }
+
+    pub const fn entries(&self) -> usize {
+        self.entries
+    }
+
+    pub const fn declared_total(&self) -> u64 {
+        self.declared_total
+    }
+
+    pub const fn read_total(&self) -> u64 {
+        self.read_total
+    }
+
+    /// Admit one archive entry with its declared uncompressed size.
+    pub fn admit_entry(&mut self, declared_bytes: u64) -> Result<(), ArchiveGuardError> {
+        let next_entries = self
+            .entries
+            .checked_add(1)
+            .ok_or(ArchiveGuardError::TooManyEntries {
+                limit: self.budget.max_entries,
+            })?;
+        if next_entries > self.budget.max_entries {
+            return Err(ArchiveGuardError::TooManyEntries {
+                limit: self.budget.max_entries,
+            });
+        }
+        if declared_bytes > self.budget.max_entry_bytes {
+            return Err(ArchiveGuardError::EntryTooLarge {
+                actual: declared_bytes,
+                limit: self.budget.max_entry_bytes,
+            });
+        }
+        let next_declared = self.declared_total.saturating_add(declared_bytes);
+        if next_declared > self.budget.max_total_bytes {
+            return Err(ArchiveGuardError::TotalBudgetExceeded {
+                total: next_declared,
+                limit: self.budget.max_total_bytes,
+            });
+        }
+        self.entries = next_entries;
+        self.declared_total = next_declared;
+        Ok(())
+    }
+
+    /// Account for actual bytes read/decompressed across the archive.
+    pub fn record_read_bytes(&mut self, bytes: u64) -> Result<(), ArchiveGuardError> {
+        let next_read = self.read_total.saturating_add(bytes);
+        if next_read > self.budget.max_total_bytes {
+            return Err(ArchiveGuardError::TotalBudgetExceeded {
+                total: next_read,
+                limit: self.budget.max_total_bytes,
+            });
+        }
+        self.read_total = next_read;
+        Ok(())
+    }
+}
+
+/// Decode UTF-8 (with optional BOM) or UTF-16 LE/BE (with BOM) text up to
+/// `max_output_bytes`.
+///
+/// When `strict` is `true`, malformed UTF-8 or unpaired UTF-16 surrogates fail
+/// with [`ArchiveGuardError::InvalidTextEncoding`]; when `false`, invalid
+/// sequences are replaced with `U+FFFD`.
+pub fn decode_text_with_bom(
+    bytes: &[u8],
+    max_output_bytes: usize,
+    strict: bool,
+) -> Result<String, ArchiveGuardError> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return decode_utf8(rest, max_output_bytes, strict);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true, max_output_bytes, strict);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false, max_output_bytes, strict);
+    }
+    decode_utf8(bytes, max_output_bytes, strict)
+}
+
+fn decode_utf8(
+    bytes: &[u8],
+    max_output_bytes: usize,
+    strict: bool,
+) -> Result<String, ArchiveGuardError> {
+    if strict {
+        if bytes.len() > max_output_bytes {
+            return Err(ArchiveGuardError::OutputTooLarge {
+                limit: max_output_bytes,
+            });
+        }
+        let text =
+            std::str::from_utf8(bytes).map_err(|_| ArchiveGuardError::InvalidTextEncoding)?;
+        Ok(text.to_owned())
+    } else {
+        let text = String::from_utf8_lossy(bytes);
+        if text.len() > max_output_bytes {
+            return Err(ArchiveGuardError::OutputTooLarge {
+                limit: max_output_bytes,
+            });
+        }
+        Ok(text.into_owned())
+    }
+}
+
+fn decode_utf16(
+    bytes: &[u8],
+    little_endian: bool,
+    max_output_bytes: usize,
+    strict: bool,
+) -> Result<String, ArchiveGuardError> {
+    if strict && bytes.len() % 2 != 0 {
+        return Err(ArchiveGuardError::InvalidTextEncoding);
+    }
+    let units = bytes.chunks_exact(2).map(|pair| {
+        if little_endian {
+            u16::from_le_bytes([pair[0], pair[1]])
+        } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+        }
+    });
+    let mut out = String::new();
+    for decoded in std::char::decode_utf16(units) {
+        let ch = match decoded {
+            Ok(c) => c,
+            Err(_) if strict => return Err(ArchiveGuardError::InvalidTextEncoding),
+            Err(_) => char::REPLACEMENT_CHARACTER,
+        };
+        if out.len() + ch.len_utf8() > max_output_bytes {
+            return Err(ArchiveGuardError::OutputTooLarge {
+                limit: max_output_bytes,
+            });
+        }
+        out.push(ch);
+    }
+    if !strict && bytes.len() % 2 != 0 {
+        if out.len() + char::REPLACEMENT_CHARACTER.len_utf8() > max_output_bytes {
+            return Err(ArchiveGuardError::OutputTooLarge {
+                limit: max_output_bytes,
+            });
+        }
+        out.push(char::REPLACEMENT_CHARACTER);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_archive_member_names_and_budgets() {
+        assert_eq!(validate_archive_member_name("OEBPS/ch01.xhtml", 256), Ok(()));
+        for bad in [
+            "",
+            "/etc/passwd",
+            "a\\b.txt",
+            "../escape.txt",
+            "dir/../escape.txt",
+            "dir/./file.txt",
+            "dir//file.txt",
+            "C:drive.txt",
+            "bad\0name",
+        ] {
+            assert!(validate_archive_member_name(bad, 256).is_err(), "expected rejection for {bad:?}");
+        }
+
+        let mut tracker = ArchiveBudgetTracker::new(ArchiveBudget {
+            max_entries: 2,
+            max_entry_bytes: 100,
+            max_total_bytes: 150,
+        });
+        assert_eq!(tracker.admit_entry(80), Ok(()));
+        assert_eq!(tracker.admit_entry(101), Err(ArchiveGuardError::EntryTooLarge { actual: 101, limit: 100 }));
+        assert_eq!(tracker.admit_entry(80), Err(ArchiveGuardError::TotalBudgetExceeded { total: 160, limit: 150 }));
+        assert_eq!(tracker.admit_entry(70), Ok(()));
+        assert_eq!(tracker.admit_entry(1), Err(ArchiveGuardError::TooManyEntries { limit: 2 }));
+        assert_eq!(tracker.record_read_bytes(150), Ok(()));
+        assert_eq!(tracker.record_read_bytes(1), Err(ArchiveGuardError::TotalBudgetExceeded { total: 151, limit: 150 }));
+    }
+
+    #[test]
+    fn decodes_utf8_and_utf16_bom_with_limits() {
+        assert_eq!(decode_text_with_bom(b"\xEF\xBB\xBFhello", 16, true).unwrap(), "hello");
+        // UTF-16 LE "中A"
+        let le = [0xFF, 0xFE, 0x2D, 0x4E, 0x41, 0x00];
+        assert_eq!(decode_text_with_bom(&le, 16, true).unwrap(), "中A");
+        // UTF-16 BE "中A"
+        let be = [0xFE, 0xFF, 0x4E, 0x2D, 0x00, 0x41];
+        assert_eq!(decode_text_with_bom(&be, 16, true).unwrap(), "中A");
+        assert_eq!(
+            decode_text_with_bom(&be, 3, true),
+            Err(ArchiveGuardError::OutputTooLarge { limit: 3 })
+        );
+        // Odd-length UTF-16 fails in strict mode and inserts replacement in lossy mode.
+        assert_eq!(
+            decode_text_with_bom(&[0xFF, 0xFE, 0x41], 16, true),
+            Err(ArchiveGuardError::InvalidTextEncoding)
+        );
+        assert_eq!(decode_text_with_bom(&[0xFF, 0xFE, 0x41], 16, false).unwrap(), "\u{FFFD}");
+    }
+}
