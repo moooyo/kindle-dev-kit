@@ -17,6 +17,17 @@ applications (`aidokuForKindle`, `weread`, `bilicomics`).
   consolidate code originally adapted from `slint-backend-kindle` (MIT OR
   Apache-2.0) and reviewed against KOReader / FBInk public references.
 
+## Shared Third-Party Assets and Licenses
+
+- `assets/pinyin/` — Canonical 65,105-entry AOSP PinyinIME dictionary TSV
+  (`dictionary.tsv`), deterministic generator (`generate_dictionary.py`), and
+  complete upstream Apache License 2.0 notice (`LICENSE-AOSP.txt`, Copyright
+  2009 The Android Open Source Project).
+- `assets/fonts/` — Canonical upstream SIL Open Font License 1.1 texts for Noto
+  Sans CJK SC (`NotoSansCJK-LICENSE.txt`) and Noto Serif CJK SC
+  (`NotoSerifCJK-LICENSE.txt`). Large `.otf.gz` font binaries remain outside
+  this repository.
+
 ## Provenance
 
 When consuming `kindle-dev-kit` as a pinned Git submodule, record the pinned

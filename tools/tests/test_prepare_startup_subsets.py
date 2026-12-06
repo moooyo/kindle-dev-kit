@@ -66,6 +66,19 @@ class PrepareStartupSubsetsTests(unittest.TestCase):
             self.assertIn(ord("漫"), cps)
             self.assertIn(ord("画"), cps)
 
+    def test_subset_face_signature_supports_full_charset_and_passthrough_mode(self) -> None:
+        import inspect
+
+        sig = inspect.signature(subsets.subset_face)
+        self.assertIn("horizontal_desubr_freq_order", sig.parameters)
+        self.assertTrue(sig.parameters["horizontal_desubr_freq_order"].default)
+        self.assertIn("hinting", sig.parameters)
+        self.assertIsNone(sig.parameters["hinting"].default)
+        self.assertEqual(sig.parameters["frame1_chars"].default, "")
+        self.assertIsNone(sig.parameters["ui_codepoints"].default)
+        self.assertIsNone(sig.parameters["freq_ranks"].default)
+        self.assertIsNone(sig.parameters["kana_codepoints"].default)
+
 
 if __name__ == "__main__":
     unittest.main()

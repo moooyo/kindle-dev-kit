@@ -149,15 +149,17 @@ def subset_face(
     style: str,
     postscript: str,
     weight: int | None,
-    target_points: set[int],
-    frame1_chars: str,
-    ui_codepoints: set[int],
-    freq_ranks: dict[int, int],
-    kana_codepoints: set[int],
+    target_points: set[int] | None,
+    frame1_chars: str = "",
+    ui_codepoints: set[int] | None = None,
+    freq_ranks: dict[int, int] | None = None,
+    kana_codepoints: set[int] | None = None,
+    horizontal_desubr_freq_order: bool = True,
+    hinting: bool | None = None,
     license_name: str = "",
     license_file: str = "",
 ) -> dict[str, object]:
-    """Subset, desubroutinize, and frequency-reorder one OpenType/TrueType face."""
+    """Subset, optionally desubroutinize, and optionally frequency-reorder one font face."""
     from fontTools import subset
     from fontTools.ttLib import TTFont
     from fontTools.ttLib.reorderGlyphs import reorderGlyphs
@@ -171,28 +173,40 @@ def subset_face(
     options.name_IDs = ["*"]
     options.name_languages = ["*"]
     options.name_legacy = True
-    options.layout_features = ["kern", "liga", "ccmp", "palt", "halt"]
-    options.drop_tables += ["vhea", "vmtx", "VORG"]
-    options.desubroutinize = True
+    if horizontal_desubr_freq_order:
+        options.layout_features = ["kern", "liga", "ccmp", "palt", "halt"]
+        options.drop_tables += ["vhea", "vmtx", "VORG"]
+        options.desubroutinize = True
+    else:
+        options.layout_features = ["*"]
     options.notdef_glyph = True
     options.notdef_outline = True
     options.recommended_glyphs = True
-    options.hinting = False
+    if hinting is None:
+        options.hinting = (
+            False
+            if horizontal_desubr_freq_order
+            else (source_path.name.endswith(".ttf.gz") or source_path.suffix == ".ttf")
+        )
+    else:
+        options.hinting = hinting
 
     subsetter = subset.Subsetter(options=options)
     avail = set(font.getBestCmap())
-    subsetter.populate(unicodes=target_points & avail)
+    selected = avail if target_points is None else (target_points & avail)
+    subsetter.populate(unicodes=selected)
     subsetter.subset(font)
 
-    new_order = build_glyph_order(
-        font.getBestCmap(),
-        font.getGlyphOrder(),
-        frame1_chars,
-        freq_ranks,
-        ui_codepoints,
-        kana_codepoints,
-    )
-    reorderGlyphs(font, new_order)
+    if horizontal_desubr_freq_order:
+        new_order = build_glyph_order(
+            font.getBestCmap(),
+            font.getGlyphOrder(),
+            frame1_chars,
+            freq_ranks or {},
+            ui_codepoints or set(),
+            kana_codepoints or set(),
+        )
+        reorderGlyphs(font, new_order)
     _rename_family(font, family, style, postscript)
     if weight is not None and "OS/2" in font:
         actual = int(font["OS/2"].usWeightClass)

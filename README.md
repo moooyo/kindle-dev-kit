@@ -5,6 +5,10 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
 
 ## Layout
 
+- `assets/pinyin/` — Canonical 65,105-entry AOSP PinyinIME `dictionary.tsv`,
+  deterministic `generate_dictionary.py`, and verbatim `LICENSE-AOSP.txt`.
+- `assets/fonts/` — Canonical shared Noto CJK OFL-1.1 license notices
+  (`NotoSansCJK-LICENSE.txt`, `NotoSerifCJK-LICENSE.txt`).
 - `tools/device_lock.py` — Canonical OS-level exclusive physical Kindle lock
   (`/var/lib/kindle-physical/device.lock` via `fcntl.flock`, fork/symlink/owner
   verified).
