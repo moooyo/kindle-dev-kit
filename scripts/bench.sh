@@ -28,7 +28,7 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-6}" \
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" \
     cargo run --release --manifest-path "$ROOT/Cargo.toml" \
     -p kindle-bench "${FEATURES[@]}" -- "${PASS_ARGS[@]}"
 

@@ -8,7 +8,7 @@ TMP=$(mktemp -d "${TMPDIR:-/tmp}/kindle-cross-build-test.XXXXXX")
 trap 'rm -rf "$TMP"' EXIT
 
 [ "$KINDLE_RUST_TARGET" = "armv7-unknown-linux-musleabihf" ]
-[ "$(CARGO_BUILD_JOBS= kindle_cargo_build_jobs)" = "6" ]
+[ "$(CARGO_BUILD_JOBS= kindle_cargo_build_jobs)" = "10" ]
 [ "$(CARGO_BUILD_JOBS=4 kindle_cargo_build_jobs)" = "4" ]
 
 kindle_require_cmd sh

@@ -8,7 +8,7 @@
 KINDLE_RUST_TARGET="${KINDLE_RUST_TARGET:-armv7-unknown-linux-musleabihf}"
 
 kindle_cargo_build_jobs() {
-    printf '%s\n' "${CARGO_BUILD_JOBS:-6}"
+    printf '%s\n' "${CARGO_BUILD_JOBS:-10}"
 }
 
 kindle_require_cmd() {

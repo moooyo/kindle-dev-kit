@@ -19,6 +19,8 @@ bloat and standard `test-env` / physical Kindle tooling.
 4. Copy `packaging/kual/{menu.json,config.xml}` and replace `<APP_ID>` /
    `<APP_TITLE>`.
 5. Run all builds and tests on `test-env` inside
-   `/opt/kindle-toolchain/ubuntu-run` with `CARGO_BUILD_JOBS=6`, and package
+   `/opt/kindle-toolchain/ubuntu-run` with `CARGO_BUILD_JOBS=10` (use
+   `--profile release-fast` for faster parallel day-to-day iteration, and keep
+   `--release` for cold-start benchmarks and official bundles), and package
    official `main` bundles with
    `third_party/kindle-dev-kit/tools/byte_verified_zip.py --byte-verified`.
