@@ -23,6 +23,8 @@ pub mod qr;
 pub mod resize;
 pub mod spatial_dither;
 pub mod triangle_q15;
+#[cfg(feature = "webp-luma")]
+pub mod webp;
 
 use std::fmt;
 
@@ -58,6 +60,8 @@ pub use grayscale::{
 };
 #[cfg(feature = "jpeg-luma")]
 pub use jpeg::{JpegDecodeError, decode_jpeg_direct_luma};
+#[cfg(feature = "webp-luma")]
+pub use webp::{WebpDecodeError, decode_webp_direct_luma};
 pub use pool::PixelBufferPool;
 pub use qr::render_qr_matrix_gray8;
 pub use resize::{ResizeFilter, resize_gray, resize_gray_with_cancel};

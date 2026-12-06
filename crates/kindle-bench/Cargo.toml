@@ -9,10 +9,13 @@ description = "Zero-external-dependency release benchmark harness for kindle-dev
 [features]
 default = []
 c-neon = ["kindle-imaging/c-neon"]
+codecs = ["kindle-imaging/webp-luma", "dep:image-webp", "dep:png"]
 
 [dependencies]
+image-webp = { version = "0.2", optional = true }
 kindle-fonts = { path = "../kindle-fonts" }
 kindle-hot-pages = { path = "../kindle-hot-pages" }
 kindle-hw = { path = "../kindle-hw" }
 kindle-imaging = { path = "../kindle-imaging" }
 kindle-text-layout = { path = "../kindle-text-layout" }
+png = { version = "0.18", optional = true }

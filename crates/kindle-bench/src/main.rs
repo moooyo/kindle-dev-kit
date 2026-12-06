@@ -596,7 +596,179 @@ fn run_suite(opts: &CliOptions) -> Vec<BenchResult> {
         decode(&encoded, Some(&stamp), true).unwrap()
     });
 
+    #[cfg(feature = "codecs")]
+    run_codec_benchmarks(&mut runner, w_src, h_src);
+
     runner.results
+}
+
+#[cfg(feature = "codecs")]
+fn run_codec_benchmarks(runner: &mut Runner, w: usize, h: usize) {
+    use kindle_imaging::rgb8_row_to_gray;
+    use std::io::Cursor;
+
+    fn encode_png(
+        pixels: &[u8],
+        w: u32,
+        h: u32,
+        color: png::ColorType,
+        filter: png::Filter,
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w, h);
+            enc.set_color(color);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_compression(png::Compression::Fastest);
+            enc.set_filter(filter);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(pixels).unwrap();
+        }
+        out
+    }
+
+    fn decode_png(encoded: &[u8], dst: &mut [u8]) {
+        let mut dec = png::Decoder::new(Cursor::new(encoded)).read_info().unwrap();
+        let info = dec.next_frame(dst).unwrap();
+        assert_eq!(info.buffer_size(), dst.len());
+    }
+
+    // Manga-like grayscale & color patterns (smooth gradients + sharp line art)
+    let gray: Vec<u8> = (0..w * h)
+        .map(|i| {
+            let x = i % w;
+            let y = i / w;
+            if (x % 64 < 3) || (y % 96 < 2) {
+                24
+            } else {
+                ((x.wrapping_mul(3) ^ y.wrapping_mul(5)) & 0x3f) as u8 + 190
+            }
+        })
+        .collect();
+    let rgb: Vec<u8> = gray
+        .iter()
+        .enumerate()
+        .flat_map(|(i, &g)| [g, g.wrapping_sub((i & 15) as u8), g.wrapping_add((i & 7) as u8)])
+        .collect();
+    let rgba: Vec<u8> = rgb
+        .chunks_exact(3)
+        .flat_map(|p| [p[0], p[1], p[2], 255])
+        .collect();
+
+    let png_gray_sub = encode_png(&gray, w as u32, h as u32, png::ColorType::Grayscale, png::Filter::Sub);
+    let png_rgb_paeth = encode_png(&rgb, w as u32, h as u32, png::ColorType::Rgb, png::Filter::Paeth);
+    let png_rgb_avg = encode_png(&rgb, w as u32, h as u32, png::ColorType::Rgb, png::Filter::Avg);
+    let png_rgba_paeth = encode_png(&rgba, w as u32, h as u32, png::ColorType::Rgba, png::Filter::Paeth);
+    let png_rgba_avg = encode_png(&rgba, w as u32, h as u32, png::ColorType::Rgba, png::Filter::Avg);
+    let png_rgba_sub = encode_png(&rgba, w as u32, h as u32, png::ColorType::Rgba, png::Filter::Sub);
+    let png_rgba_up = encode_png(&rgba, w as u32, h as u32, png::ColorType::Rgba, png::Filter::Up);
+
+    let mut out_gray = vec![0u8; gray.len()];
+    let mut out_rgb = vec![0u8; rgb.len()];
+    let mut out_rgba = vec![0u8; rgba.len()];
+
+    // Bit-exact self-checks before timing (covers all 7 ARMv7 NEON PNG unfilter kernels)
+    decode_png(&png_gray_sub, &mut out_gray);
+    assert_eq!(out_gray, gray, "PNG Gray8 Sub mismatch");
+    decode_png(&png_rgb_paeth, &mut out_rgb);
+    assert_eq!(out_rgb, rgb, "PNG RGB8 Paeth mismatch");
+    decode_png(&png_rgb_avg, &mut out_rgb);
+    assert_eq!(out_rgb, rgb, "PNG RGB8 Avg mismatch");
+    decode_png(&png_rgba_paeth, &mut out_rgba);
+    assert_eq!(out_rgba, rgba, "PNG RGBA8 Paeth mismatch");
+    decode_png(&png_rgba_avg, &mut out_rgba);
+    assert_eq!(out_rgba, rgba, "PNG RGBA8 Avg mismatch");
+    decode_png(&png_rgba_sub, &mut out_rgba);
+    assert_eq!(out_rgba, rgba, "PNG RGBA8 Sub mismatch");
+    decode_png(&png_rgba_up, &mut out_rgba);
+    assert_eq!(out_rgba, rgba, "PNG RGBA8 Up mismatch");
+
+    runner.run(Category::PageTurn, "png::decode_gray8_sub_1600x2400", 1, 6, || {
+        decode_png(&png_gray_sub, &mut out_gray);
+    });
+    runner.run(Category::PageTurn, "png::decode_rgb8_paeth_1600x2400", 1, 5, || {
+        decode_png(&png_rgb_paeth, &mut out_rgb);
+    });
+    runner.run(Category::PageTurn, "png::decode_rgb8_avg_1600x2400", 1, 5, || {
+        decode_png(&png_rgb_avg, &mut out_rgb);
+    });
+    runner.run(Category::PageTurn, "png::decode_rgba8_paeth_1600x2400", 1, 5, || {
+        decode_png(&png_rgba_paeth, &mut out_rgba);
+    });
+    runner.run(Category::PageTurn, "png::decode_rgba8_avg_1600x2400", 1, 5, || {
+        decode_png(&png_rgba_avg, &mut out_rgba);
+    });
+    runner.run(Category::PageTurn, "png::decode_rgba8_up_1600x2400", 1, 5, || {
+        decode_png(&png_rgba_up, &mut out_rgba);
+    });
+
+    // Lossless WebP (VP8L) 1200x1800 comparison
+    let (ww, wh) = (1200usize, 1800usize);
+    let webp_rgb_src: Vec<u8> = (0..ww * wh)
+        .flat_map(|i| {
+            let g = if (i % ww) % 48 < 2 { 20u8 } else { 235u8 };
+            [g, g, g]
+        })
+        .collect();
+    let mut vp8l_bytes = Vec::new();
+    image_webp::WebPEncoder::new(&mut vp8l_bytes)
+        .encode(&webp_rgb_src, ww as u32, wh as u32, image_webp::ColorType::Rgb8)
+        .unwrap();
+    let mut vp8l_rgb_out = vec![0u8; ww * wh * 3];
+    let mut vp8l_gray_from_rgb = vec![0u8; ww * wh];
+    {
+        let mut dec = image_webp::WebPDecoder::new(Cursor::new(&vp8l_bytes)).unwrap();
+        dec.read_image(&mut vp8l_rgb_out).unwrap();
+        rgb8_row_to_gray(&mut vp8l_gray_from_rgb, &vp8l_rgb_out);
+        let (_, _, direct) = kindle_imaging::decode_webp_direct_luma(
+            &vp8l_bytes,
+            ww,
+            wh,
+            ww * wh,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(direct, vp8l_gray_from_rgb, "VP8L direct-luma mismatch");
+    }
+    runner.run(Category::PageTurn, "webp::vp8l_rgb_plus_gray_1200x1800", 1, 5, || {
+        let mut dec = image_webp::WebPDecoder::new(Cursor::new(&vp8l_bytes)).unwrap();
+        dec.read_image(&mut vp8l_rgb_out).unwrap();
+        rgb8_row_to_gray(&mut vp8l_gray_from_rgb, &vp8l_rgb_out);
+    });
+    runner.run(Category::PageTurn, "webp::vp8l_direct_luma_1200x1800", 1, 5, || {
+        kindle_imaging::decode_webp_direct_luma(&vp8l_bytes, ww, wh, ww * wh)
+            .unwrap()
+            .unwrap()
+    });
+
+    // Optional real lossy VP8 WebP file from KINDLE_BENCH_WEBP env var
+    if let Ok(path) = std::env::var("KINDLE_BENCH_WEBP") {
+        let bytes = std::fs::read(&path).expect("read KINDLE_BENCH_WEBP");
+        let (lw, lh) = {
+            let dec = image_webp::WebPDecoder::new(Cursor::new(&bytes)).unwrap();
+            dec.dimensions()
+        };
+        let (lw_u, lh_u) = (lw as usize, lh as usize);
+        let mut rgb_out = vec![0u8; lw_u * lh_u * 3];
+        let mut gray_out = vec![0u8; lw_u * lh_u];
+        runner.run(Category::PageTurn, "webp::vp8_lossy_rgb_plus_gray", 1, 5, || {
+            let mut dec = image_webp::WebPDecoder::new(Cursor::new(&bytes)).unwrap();
+            dec.read_image(&mut rgb_out).unwrap();
+            rgb8_row_to_gray(&mut gray_out, &rgb_out);
+        });
+        runner.run(Category::PageTurn, "webp::vp8_lossy_direct_luma", 1, 5, || {
+            kindle_imaging::decode_webp_direct_luma(&bytes, lw_u, lh_u, lw_u * lh_u)
+                .unwrap()
+                .unwrap()
+        });
+        if let Ok(dump) = std::env::var("KINDLE_BENCH_WEBP_DUMP") {
+            let (_, _, luma) =
+                kindle_imaging::decode_webp_direct_luma(&bytes, lw_u, lh_u, lw_u * lh_u)
+                    .unwrap()
+                    .unwrap();
+            std::fs::write(&dump, &luma).expect("write KINDLE_BENCH_WEBP_DUMP");
+        }
+    }
 }
 
 fn json_escape(input: &str) -> String {

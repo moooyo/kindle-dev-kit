@@ -14,9 +14,13 @@ members = [
 ]
 exclude = [
     "vendor/i-slint-renderer-software",
+    "vendor/image-webp",
+    "vendor/png",
     "vendor/zune-jpeg",
 ]
 
 [patch.crates-io]
 i-slint-renderer-software = { path = "vendor/i-slint-renderer-software" }
+image-webp = { path = "vendor/image-webp" }
+png = { path = "vendor/png" }
 zune-jpeg = { path = "vendor/zune-jpeg" }
