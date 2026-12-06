@@ -319,6 +319,19 @@ struct CompositionCommit {
     scalars: usize,
 }
 
+/// Single-call UI snapshot for binding `KindleTouchKeyboard` in Slint without
+/// duplicating candidate slicing or pagination logic across apps.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImeViewSnapshot {
+    pub query: String,
+    pub composition: String,
+    pub language: InputLanguage,
+    pub caps: bool,
+    pub candidates: Vec<String>,
+    pub page: usize,
+    pub page_count: usize,
+}
+
 /// Core offline Pinyin input state machine supporting configurable candidate
 /// page sizes and optional atomic Unicode scalar limits.
 #[derive(Clone, Debug)]
@@ -356,6 +369,20 @@ impl PinyinInput {
     pub fn new(query: impl Into<String>) -> Self {
         Self {
             query: query.into(),
+            ..Self::default()
+        }
+    }
+
+    /// Construct a `PinyinInput` with an enforced Unicode scalar limit. If
+    /// `query` already exceeds `limit`, the initial text is preserved but
+    /// `is_admitted()` returns `false` until cleared or replaced with valid text.
+    pub fn new_with_limit(query: impl Into<String>, limit: usize) -> Self {
+        let query = query.into();
+        let initialization_rejected = checked_scalar_count(&query, limit).is_none();
+        Self {
+            query,
+            scalar_limit: Some(limit),
+            initialization_rejected,
             ..Self::default()
         }
     }
@@ -492,19 +519,65 @@ impl PinyinInput {
         self.candidate_page_count_with(|comp| dictionary.suggestions(comp))
     }
 
-    /// Returns a 1-based `(current_page, total_pages)` pair.
-    pub fn candidate_pagination(&self, dictionary: &Dictionary) -> (usize, usize) {
-        let count = self.candidate_page_count(dictionary);
+    /// Returns a 1-based `(current_page, total_pages)` pair without touching the
+    /// dictionary when `composition` has no ASCII letters.
+    pub fn candidate_pagination_with(
+        &self,
+        lookup: impl FnOnce(&str) -> Vec<Candidate>,
+    ) -> (usize, usize) {
+        let count = self.candidate_page_count_with(lookup);
         (self.candidate_page.min(count - 1) + 1, count)
     }
 
-    /// Step candidate pagination by a signed delta, clamped to `[0, last]`.
-    pub fn step_candidate_page(&mut self, delta: i32, dictionary: &Dictionary) {
-        let last = self.candidate_page_count(dictionary).saturating_sub(1);
+    /// Returns a 1-based `(current_page, total_pages)` pair.
+    pub fn candidate_pagination(&self, dictionary: &Dictionary) -> (usize, usize) {
+        self.candidate_pagination_with(|comp| dictionary.suggestions(comp))
+    }
+
+    /// Step candidate pagination by a signed delta, clamped to `[0, last]`,
+    /// without touching the dictionary when `composition` has no ASCII letters.
+    pub fn step_candidate_page_with(
+        &mut self,
+        delta: i32,
+        lookup: impl FnOnce(&str) -> Vec<Candidate>,
+    ) {
+        let last = self.candidate_page_count_with(lookup).saturating_sub(1);
         self.candidate_page = self
             .candidate_page
             .saturating_add_signed(delta as isize)
             .min(last);
+    }
+
+    /// Step candidate pagination by a signed delta, clamped to `[0, last]`.
+    pub fn step_candidate_page(&mut self, delta: i32, dictionary: &Dictionary) {
+        self.step_candidate_page_with(delta, |comp| dictionary.suggestions(comp))
+    }
+
+    /// Single-call view projection for binding `KindleTouchKeyboard` in Slint.
+    pub fn snapshot_with(&self, lookup: impl FnOnce(&str) -> Vec<Candidate>) -> ImeViewSnapshot {
+        let all = self.lookup_candidates(lookup);
+        let page_count = all.len().div_ceil(self.page_size).max(1);
+        let current_page = self.candidate_page.min(page_count - 1);
+        let candidates = all
+            .into_iter()
+            .skip(current_page * self.page_size)
+            .take(self.page_size)
+            .map(|c| c.text)
+            .collect();
+        ImeViewSnapshot {
+            query: self.query.clone(),
+            composition: self.composition.clone(),
+            language: self.language,
+            caps: self.caps,
+            candidates,
+            page: current_page + 1,
+            page_count,
+        }
+    }
+
+    /// Single-call view projection using a loaded [`Dictionary`].
+    pub fn snapshot(&self, dictionary: &Dictionary) -> ImeViewSnapshot {
+        self.snapshot_with(|comp| dictionary.suggestions(comp))
     }
 
     pub fn choose(&mut self, text: &str, dictionary: &Dictionary) -> bool {
@@ -585,6 +658,20 @@ impl PinyinInput {
                 };
                 self.caps = false;
             }
+            "pinyin" | "zh" => {
+                if !self.commit_with_character(None, false, lookup) {
+                    return InputIntent::Rejected;
+                }
+                self.language = InputLanguage::Chinese;
+                self.caps = false;
+            }
+            "english" | "en" => {
+                if !self.commit_with_character(None, false, lookup) {
+                    return InputIntent::Rejected;
+                }
+                self.language = InputLanguage::English;
+                self.caps = false;
+            }
             "numeric" | "numbers" => {
                 if !self.commit_with_character(None, false, lookup) {
                     return InputIntent::Rejected;
@@ -663,13 +750,14 @@ impl PinyinInput {
                         || character == '\''
                         || character == '\u{00fc}')
                 {
-                    if self.composition.len() < MAX_COMPOSITION {
-                        self.composition.push(if character == '\u{00fc}' {
-                            'v'
-                        } else {
-                            character.to_ascii_lowercase()
-                        });
+                    if !self.is_admitted() || self.composition.len() >= MAX_COMPOSITION {
+                        return InputIntent::Rejected;
                     }
+                    self.composition.push(if character == '\u{00fc}' {
+                        'v'
+                    } else {
+                        character.to_ascii_lowercase()
+                    });
                 } else if !self.commit_with_character(Some(character), self.caps, lookup) {
                     return InputIntent::Rejected;
                 }
@@ -901,5 +989,34 @@ shujia\t书架\t2
         assert_eq!(input.candidate_pagination(&d), (total, total));
         input.step_candidate_page(-99, &d);
         assert_eq!(input.candidate_pagination(&d), (1, total));
+    }
+
+    #[test]
+    fn new_with_limit_direct_mode_keys_and_view_snapshot() {
+        let d = dict();
+        let mut rejected = PinyinInput::new_with_limit("abcdef", 3);
+        assert!(!rejected.is_admitted());
+        assert_eq!(rejected.press("n", &d), InputIntent::Rejected);
+        rejected.clear();
+        assert!(rejected.is_admitted());
+
+        let mut input = PinyinInput::new_with_limit("", 16).with_page_size(2);
+        assert_eq!(input.press("english", &d), InputIntent::Changed);
+        assert_eq!(input.language, InputLanguage::English);
+        assert_eq!(input.press("pinyin", &d), InputIntent::Changed);
+        assert_eq!(input.language, InputLanguage::Chinese);
+        assert_eq!(input.press("n", &d), InputIntent::Changed);
+        assert_eq!(input.press("i", &d), InputIntent::Changed);
+        let snap = input.snapshot(&d);
+        assert_eq!(snap.composition, "ni");
+        assert_eq!(snap.page, 1);
+        assert!(!snap.candidates.is_empty());
+
+        // Lazy candidate pagination does not invoke lookup when composition has no ASCII letters.
+        let idle = PinyinInput::default();
+        assert_eq!(
+            idle.candidate_pagination_with(|_| panic!("should not query dictionary")),
+            (1, 1)
+        );
     }
 }

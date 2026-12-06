@@ -700,3 +700,155 @@ export component KindleToast inherits Rectangle {
         horizontal-alignment: center;
     }
 }
+
+export struct KindlePopoverItem {
+    id: string,
+    label: string,
+    detail: string,
+    enabled: bool,
+}
+
+// Sharp-bordered top-right anchored overflow menu with transparent dismiss scrim.
+export component KindlePopoverMenu inherits Rectangle {
+    in property <[KindlePopoverItem]> items;
+    in property <length> anchor-top: KindleTheme.header-height + 4px;
+    in property <length> anchor-right: KindleTheme.margin;
+    in property <length> menu-width: KindleTheme.scribe ? 280px : 230px;
+    callback item-selected(string);
+    callback dismissed();
+
+    background: transparent;
+
+    TouchArea {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.dismissed(); }
+    }
+
+    Rectangle {
+        property <length> row-h: KindleTheme.touch;
+        x: max(KindleTheme.margin, parent.width - root.anchor-right - root.menu-width);
+        y: root.anchor-top;
+        width: min(root.menu-width, max(120px, parent.width - KindleTheme.margin * 2));
+        height: self.row-h * max(1, root.items.length) + KindleTheme.popup-border * 2;
+        background: KindleTheme.paper;
+        border-width: KindleTheme.popup-border;
+        border-color: KindleTheme.ink;
+        border-radius: KindleTheme.control-radius;
+
+        VerticalLayout {
+            x: KindleTheme.popup-border;
+            y: KindleTheme.popup-border;
+            width: max(0px, parent.width - KindleTheme.popup-border * 2);
+            spacing: 0px;
+
+            for entry[idx] in root.items: Rectangle {
+                height: KindleTheme.touch;
+                background: pop-touch.pressed && entry.enabled ? KindleTheme.ink : KindleTheme.paper;
+                accessible-role: button;
+                accessible-label: entry.label;
+                accessible-enabled: entry.enabled;
+
+                KindleText {
+                    x: 16px;
+                    y: 0px;
+                    width: max(0px, parent.width - (entry.detail != "" ? 112px : 32px));
+                    height: parent.height;
+                    text: entry.label;
+                    font-size: KindleTheme.caption-size;
+                    font-weight: 700;
+                    color: !entry.enabled ? KindleTheme.disabled : (pop-touch.pressed ? KindleTheme.paper : KindleTheme.ink);
+                }
+
+                if entry.detail != "": KindleCaption {
+                    x: parent.width - 96px;
+                    y: 0px;
+                    width: 80px;
+                    height: parent.height;
+                    text: entry.detail;
+                    font-size: KindleTheme.meta-size;
+                    horizontal-alignment: right;
+                    color: !entry.enabled ? KindleTheme.disabled : (pop-touch.pressed ? KindleTheme.paper : KindleTheme.secondary);
+                }
+
+                if idx + 1 < root.items.length: Rectangle {
+                    x: 0px;
+                    y: parent.height - KindleTheme.rule-width;
+                    width: parent.width;
+                    height: KindleTheme.rule-width;
+                    background: KindleTheme.weak-line;
+                }
+
+                pop-touch := TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    enabled: entry.enabled;
+                    clicked => { root.item-selected(entry.id); }
+                }
+            }
+        }
+    }
+}
+
+export struct KindleSelectionAction {
+    id: string,
+    label: string,
+    enabled: bool,
+    primary: bool,
+}
+
+// Contextual batch-selection action bar (replaces bottom nav or sits above lists).
+export component KindleSelectionBar inherits Rectangle {
+    in property <string> summary: "";
+    in property <[KindleSelectionAction]> actions;
+    in property <string> done-label: "Done";
+    in property <length> edge: KindleTheme.margin;
+    callback action-clicked(string);
+    callback done-clicked();
+
+    height: KindleTheme.bottom-nav-height;
+    background: KindleTheme.paper;
+
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 2px;
+        background: KindleTheme.ink;
+    }
+
+    HorizontalLayout {
+        x: root.edge;
+        y: 2px;
+        width: max(0px, parent.width - root.edge * 2);
+        height: max(0px, parent.height - 2px);
+        spacing: KindleTheme.gap-sm;
+        alignment: stretch;
+
+        KindleText {
+            horizontal-stretch: 1;
+            text: root.summary;
+            font-size: KindleTheme.caption-size;
+            font-weight: 700;
+        }
+
+        for act in root.actions: KindleActionButton {
+            width: self.preferred-width;
+            text: act.label;
+            enabled: act.enabled;
+            primary: act.primary;
+            clicked => { root.action-clicked(act.id); }
+        }
+
+        if root.done-label != "": KindleActionButton {
+            width: self.preferred-width;
+            text: root.done-label;
+            primary: false;
+            clicked => { root.done-clicked(); }
+        }
+    }
+}

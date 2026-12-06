@@ -16,6 +16,9 @@ pub struct LayoutConfig {
     pub width: f32,
     /// Available text-area height in logical pixels (excluding header/footer/margins).
     pub height: f32,
+    /// Optional reduced text-area height for page 0 (e.g. to reserve space for a
+    /// chapter heading banner on the opening page).
+    pub first_page_height: Option<f32>,
     /// Body font size in logical pixels.
     pub font_size: f32,
     /// Line-height multiplier (for example `1.5`..`1.8`).
@@ -33,6 +36,7 @@ impl Default for LayoutConfig {
         Self {
             width: 560.0,
             height: 700.0,
+            first_page_height: None,
             font_size: 22.0,
             line_height_multiplier: 1.6,
             paragraph_spacing: 12.0,
@@ -43,6 +47,15 @@ impl Default for LayoutConfig {
 }
 
 impl LayoutConfig {
+    #[inline]
+    pub fn page_height(&self, page_index: usize) -> f32 {
+        let h = if page_index == 0 {
+            self.first_page_height.unwrap_or(self.height)
+        } else {
+            self.height
+        };
+        h.max(self.line_height())
+    }
     #[inline]
     pub fn line_height(&self) -> f32 {
         (self.font_size.max(1.0) * self.line_height_multiplier.max(1.0)).max(1.0)
@@ -432,7 +445,7 @@ impl<M: GlyphMeasurer> Iterator for Paginator<'_, M> {
         }
         let line_h = self.config.line_height();
         let para_gap = self.config.paragraph_spacing.max(0.0);
-        let max_h = self.config.height.max(line_h);
+        let max_h = self.config.page_height(self.next_page_index);
         let cap = self.config.estimated_lines_per_page();
 
         let mut page_lines = Vec::with_capacity(cap);
@@ -508,7 +521,6 @@ pub fn paginate_paragraphs(
 ) -> DocumentPages {
     let line_h = config.line_height();
     let para_gap = config.paragraph_spacing.max(0.0);
-    let max_h = config.height.max(line_h);
     let cap = config.estimated_lines_per_page();
 
     let mut pages = Vec::new();
@@ -536,6 +548,7 @@ pub fn paginate_paragraphs(
                 measurer,
                 &mut clusters,
                 |mut line| {
+                    let max_h = config.page_height(pages.len());
                     if !current_lines.is_empty() && y + line_h > max_h + 0.01 {
                         let page_index = pages.len();
                         let byte_start = current_lines.first().map_or(0, |l| l.byte_start);
@@ -645,6 +658,7 @@ mod tests {
             paragraph_spacing: 10.0,
             first_line_indent_em: 2.0,
             justify: true,
+            ..LayoutConfig::default()
         };
         let doc = paginate(&full, &cfg, &EstimateMeasurer);
         assert!(doc.page_count() >= 3);
@@ -692,6 +706,7 @@ mod tests {
             paragraph_spacing: 8.0,
             first_line_indent_em: 2.0,
             justify: true,
+            ..LayoutConfig::default()
         };
 
         let eager = paginate(&joined, &cfg, &EstimateMeasurer);

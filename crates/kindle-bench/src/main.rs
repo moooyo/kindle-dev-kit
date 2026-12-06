@@ -539,6 +539,7 @@ fn run_suite(opts: &CliOptions) -> Vec<BenchResult> {
         paragraph_spacing: 14.0,
         first_line_indent_em: 2.0,
         justify: true,
+        ..LayoutConfig::default()
     };
 
     runner.run(

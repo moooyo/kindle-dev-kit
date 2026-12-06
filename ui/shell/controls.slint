@@ -138,10 +138,12 @@ export component KindleRadioRow inherits Rectangle {
 }
 
 export component KindleChoiceTile inherits Rectangle {
-    in property <string> title;
+    in property <string> title: "";
     in property <string> subtitle: "";
     in property <bool> selected: false;
     in property <bool> enabled: true;
+    // Set `custom-content: true` to supply bespoke card body markup via `@children`.
+    in property <bool> custom-content: false;
     callback clicked();
 
     property <bool> inverted: root.enabled && (root.selected != tile-touch.pressed);
@@ -149,6 +151,7 @@ export component KindleChoiceTile inherits Rectangle {
     background: root.inverted ? KindleTheme.ink : KindleTheme.paper;
     border-width: root.selected ? 2px : KindleTheme.control-border;
     border-color: root.enabled ? KindleTheme.ink : KindleTheme.line;
+    border-radius: KindleTheme.control-radius;
     accessible-role: button;
     accessible-label: root.subtitle != "" ? root.title + " · " + root.subtitle : root.title;
     accessible-enabled: root.enabled;
@@ -158,7 +161,7 @@ export component KindleChoiceTile inherits Rectangle {
         if root.enabled { root.clicked(); }
     }
 
-    KindleText {
+    if !root.custom-content: KindleText {
         x: 12px;
         y: root.subtitle == "" ? 0px : 10px;
         width: max(0px, parent.width - 24px);
@@ -170,7 +173,7 @@ export component KindleChoiceTile inherits Rectangle {
         horizontal-alignment: root.subtitle == "" ? center : left;
     }
 
-    if root.subtitle != "": KindleCaption {
+    if !root.custom-content && root.subtitle != "": KindleCaption {
         x: 12px;
         y: parent.height * 0.54;
         width: max(0px, parent.width - 24px);
@@ -178,6 +181,16 @@ export component KindleChoiceTile inherits Rectangle {
         text: root.subtitle;
         font-size: KindleTheme.meta-size;
         color: !root.enabled ? KindleTheme.disabled : root.inverted ? KindleTheme.paper : KindleTheme.secondary;
+    }
+
+    Rectangle {
+        visible: root.custom-content;
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: transparent;
+        @children
     }
 
     tile-touch := TouchArea {

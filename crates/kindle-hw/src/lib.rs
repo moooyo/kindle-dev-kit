@@ -33,7 +33,7 @@ pub mod weighted_lru;
 
 pub use archive_guard::{
     ArchiveBudget, ArchiveBudgetTracker, ArchiveGuardError, decode_text_with_bom,
-    validate_archive_member_name,
+    percent_decode_strict, resolve_archive_href, validate_archive_member_name,
 };
 pub use child_pool::ChildPermitPool;
 pub use clipboard::{ClipboardKind, ClipboardStore};
@@ -86,12 +86,14 @@ pub use sleep_runtime::{
 };
 pub use storage_io::{
     CommitDurabilityError, RollingLogConfig, RollingRecordLog, commit_staged_file_durable,
-    is_fat_permission_error, read_bounded_stream, read_utf8_tail,
+    ensure_private_dir, is_fat_filesystem_fd, is_fat_filesystem_path, is_fat_permission_error,
+    open_regular_nofollow, read_bounded_stream, read_utf8_tail, write_file_atomic,
 };
 pub use system::{
-    BoundedCommandOptions, ProcStatSummary, abort_own_outbound_tcp, abort_tcp_descriptors,
-    bounded_command, bounded_command_with_options, discover_local_ipv4, filesystem_free_bytes,
-    filesystem_free_bytes_checked, format_local_hhmm, monotonic_nanos, parse_proc_stat_bytes,
+    BoundedCommandOptions, CommandPool, ProcStatSummary, abort_own_outbound_tcp,
+    abort_tcp_descriptors, bounded_command, bounded_command_with_options, discover_local_ipv4,
+    filesystem_free_bytes, filesystem_free_bytes_checked, find_system_command, format_local_hhmm,
+    monotonic_nanos, parse_proc_stat_bytes,
 };
 pub use wake_gate::WakeGate;
 pub use wake_guard::{WakeGuard, WakeGuardConfig};

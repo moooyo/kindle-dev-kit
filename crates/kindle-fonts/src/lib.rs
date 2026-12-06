@@ -21,6 +21,7 @@ use std::{
 };
 
 pub mod bootstrap;
+pub mod build_support;
 pub mod otf;
 
 pub use bootstrap::{FontBootstrap, FontFaceRole, FontFaceSpec};

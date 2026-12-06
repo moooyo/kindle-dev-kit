@@ -19,6 +19,11 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
 - `tools/prepare_startup_subsets.py` — Config-driven, frequency-reordered,
   desubroutinized CJK startup font subset generator with Unicode coverage
   manifests.
+- `tools/prepare_startup_splash.py` — Config-driven pre-rasterized `.gray`
+  startup splash generator matching `slint-backend-kindle::StartupImage`.
+- `tools/package_dev_bundle.py` — Unified deterministic Kindle development
+  packager combining `arm_elf_check`, `byte_verified_zip`, and SHA-256 JSON
+  manifests.
 - `linker/` — Shared three-bucket `.rodata` linker fragment
   (`kindle-rodata-buckets.ld`), parameterized `.text`/`.rodata` linker script
   generator (`generate_linker_script.py`), and LLD `--symbol-ordering-file`

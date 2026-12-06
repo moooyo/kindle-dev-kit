@@ -57,6 +57,8 @@ mod tests {
             ("shell-splash", "frontlight", "", "all", "toc", "pinyin"),
             ("shell-t7a-controls", "frontlight", "", "all", "toc", "pinyin"),
             ("shell-t7c-rows", "frontlight", "", "all", "toc", "pinyin"),
+            ("shell-wave4-detail", "frontlight", "", "all", "toc", "pinyin"),
+            ("shell-wave4-settings-popover", "frontlight", "", "all", "toc", "pinyin"),
             ("sleep", "frontlight", "", "all", "toc", "pinyin"),
         ];
 

@@ -2,9 +2,11 @@
 
 import {
     KindleTheme,
+    KindleGlyph,
     KindleText,
     KindleCaption,
     KindleTitle,
+    KindleProgressTrack,
     KindleActionButton,
     KindleIconButton,
 } from "../base/index.slint";
@@ -191,11 +193,14 @@ export component KindleCoverCard inherits Rectangle {
 }
 
 export component KindleEmptyState inherits Rectangle {
+    in property <string> icon: "";
     in property <string> title: "";
     in property <string> message: "";
     in property <string> action-label: "";
     in property <bool> primary-action: true;
+    in property <string> secondary-action-label: "";
     callback action-clicked();
+    callback secondary-action-clicked();
 
     background: transparent;
 
@@ -205,6 +210,15 @@ export component KindleEmptyState inherits Rectangle {
         width: max(0px, parent.width - KindleTheme.margin * 2);
         spacing: KindleTheme.scribe ? 14px : 10px;
         alignment: center;
+
+        if root.icon != "": HorizontalLayout {
+            alignment: center;
+            KindleGlyph {
+                width: KindleTheme.scribe ? 44px : 36px;
+                name: root.icon;
+                foreground: KindleTheme.muted;
+            }
+        }
 
         if root.title != "": KindleTitle {
             text: root.title;
@@ -219,14 +233,21 @@ export component KindleEmptyState inherits Rectangle {
             horizontal-alignment: center;
         }
 
-        if root.action-label != "": HorizontalLayout {
+        if root.action-label != "" || root.secondary-action-label != "": HorizontalLayout {
             alignment: center;
+            spacing: KindleTheme.gap-md;
             padding-top: 6px;
-            KindleActionButton {
+            if root.action-label != "": KindleActionButton {
                 width: max(self.preferred-width, KindleTheme.scribe ? 180px : 148px);
                 text: root.action-label;
                 primary: root.primary-action;
                 clicked => { root.action-clicked(); }
+            }
+            if root.secondary-action-label != "": KindleActionButton {
+                width: max(self.preferred-width, KindleTheme.scribe ? 160px : 132px);
+                text: root.secondary-action-label;
+                primary: false;
+                clicked => { root.secondary-action-clicked(); }
             }
         }
     }
@@ -592,5 +613,286 @@ export component KindleStorageMeter inherits Rectangle {
         width: parent.width;
         height: 24px;
         text: root.status-text;
+    }
+}
+
+// Continue-reading hero banner pinned above a library grid or list.
+export component KindleResumeCard inherits Rectangle {
+    in property <image> cover;
+    in property <string> eyebrow: "";
+    in property <string> title: "";
+    in property <string> subtitle: "";
+    in property <float> progress: -1;
+    in property <string> action-label: "Continue";
+    callback opened();
+    callback resume-clicked();
+
+    height: KindleTheme.scribe ? 132px : 104px;
+    background: KindleTheme.paper;
+    border-width: KindleTheme.control-border;
+    border-color: KindleTheme.ink;
+    border-radius: KindleTheme.control-radius;
+
+    property <length> pad: KindleTheme.scribe ? 14px : 10px;
+    property <length> cover-h: max(48px, root.height - root.pad * 2);
+    property <length> cover-w: root.cover-h * 0.72;
+    property <length> btn-w: max(resume-btn.preferred-width, KindleTheme.scribe ? 132px : 104px);
+
+    Rectangle {
+        x: root.pad;
+        y: root.pad;
+        width: root.cover-w;
+        height: root.cover-h;
+        border-width: KindleTheme.rule-width;
+        border-color: KindleTheme.ink;
+        background: KindleTheme.pale;
+        clip: true;
+
+        if root.cover.width > 0: Image {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            source: root.cover;
+            image-fit: ImageFit.cover;
+        }
+    }
+
+    Rectangle {
+        x: root.pad + root.cover-w + (KindleTheme.scribe ? 16px : 12px);
+        y: root.pad;
+        width: max(0px, parent.width - self.x - root.btn-w - root.pad * 2);
+        height: root.cover-h;
+
+        VerticalLayout {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            spacing: 4px;
+            alignment: center;
+
+            if root.eyebrow != "": KindleCaption {
+                text: root.eyebrow;
+                font-size: KindleTheme.meta-size;
+                color: KindleTheme.muted;
+            }
+            KindleText {
+                text: root.title;
+                font-size: KindleTheme.scribe ? 22px : 18px;
+                font-weight: 700;
+            }
+            if root.subtitle != "": KindleCaption {
+                text: root.subtitle;
+                color: KindleTheme.secondary;
+            }
+            if root.progress >= 0: KindleProgressTrack {
+                height: 6px;
+                value: root.progress;
+            }
+        }
+
+        TouchArea {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            clicked => { root.opened(); }
+        }
+    }
+
+    resume-btn := KindleActionButton {
+        x: parent.width - root.pad - root.btn-w;
+        y: (parent.height - self.height) / 2;
+        width: root.btn-w;
+        text: root.action-label;
+        primary: true;
+        clicked => { root.resume-clicked(); }
+    }
+}
+
+// Responsive two-pane book/comic detail shell:
+// - Kindle Scribe: left summary column (cover + title/author/meta + actions + description) beside right `@children` pane.
+// - Paperwhite 6: compact horizontal header (thumbnail cover + meta + action row) stacked above `@children` pane.
+export component KindleDetailShell inherits Rectangle {
+    in property <image> cover;
+    in property <string> title: "";
+    in property <string> author: "";
+    in property <string> meta: "";
+    in property <string> description: "";
+    in property <string> primary-action-label: "Read";
+    in property <string> secondary-action-label: "";
+    in property <bool> secondary-selected: false;
+    in property <length> side-width: 290px;
+    callback primary-clicked();
+    callback secondary-clicked();
+
+    background: KindleTheme.paper;
+
+    property <length> pw-summary-h: 198px;
+
+    if KindleTheme.scribe: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: root.side-width;
+        height: parent.height;
+        background: KindleTheme.paper;
+
+        VerticalLayout {
+            x: KindleTheme.margin;
+            y: 16px;
+            width: max(0px, parent.width - KindleTheme.margin - 20px);
+            spacing: 12px;
+
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 156px;
+                    height: 216px;
+                    border-width: KindleTheme.control-border;
+                    border-color: KindleTheme.ink;
+                    background: KindleTheme.pale;
+                    clip: true;
+
+                    if root.cover.width > 0: Image {
+                        x: 0px;
+                        y: 0px;
+                        width: parent.width;
+                        height: parent.height;
+                        source: root.cover;
+                        image-fit: ImageFit.cover;
+                    }
+                }
+            }
+
+            KindleTitle {
+                text: root.title;
+                font-size: 24px;
+                wrap: word-wrap;
+            }
+            if root.author != "": KindleCaption {
+                text: root.author;
+                color: KindleTheme.secondary;
+            }
+            if root.meta != "": KindleCaption {
+                text: root.meta;
+                font-size: KindleTheme.meta-size;
+                color: KindleTheme.muted;
+            }
+
+            KindleActionButton {
+                text: root.primary-action-label;
+                primary: true;
+                clicked => { root.primary-clicked(); }
+            }
+            if root.secondary-action-label != "": KindleActionButton {
+                text: root.secondary-action-label;
+                primary: root.secondary-selected;
+                clicked => { root.secondary-clicked(); }
+            }
+            if root.description != "": KindleCaption {
+                text: root.description;
+                wrap: word-wrap;
+                color: KindleTheme.secondary;
+            }
+        }
+
+        Rectangle {
+            x: parent.width - KindleTheme.rule-width;
+            y: 0px;
+            width: KindleTheme.rule-width;
+            height: parent.height;
+            background: KindleTheme.ink;
+        }
+    }
+
+    if !KindleTheme.scribe: Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: root.pw-summary-h;
+        background: KindleTheme.paper;
+
+        Rectangle {
+            x: KindleTheme.margin;
+            y: 12px;
+            width: 84px;
+            height: 114px;
+            border-width: KindleTheme.rule-width;
+            border-color: KindleTheme.ink;
+            background: KindleTheme.pale;
+            clip: true;
+
+            if root.cover.width > 0: Image {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                source: root.cover;
+                image-fit: ImageFit.cover;
+            }
+        }
+
+        VerticalLayout {
+            x: KindleTheme.margin + 96px;
+            y: 12px;
+            width: max(0px, parent.width - self.x - KindleTheme.margin);
+            height: 114px;
+            spacing: 4px;
+            alignment: start;
+
+            KindleTitle {
+                text: root.title;
+                font-size: 20px;
+                wrap: word-wrap;
+            }
+            if root.author != "": KindleCaption {
+                text: root.author;
+                color: KindleTheme.secondary;
+            }
+            if root.meta != "": KindleCaption {
+                text: root.meta;
+                font-size: KindleTheme.meta-size;
+                color: KindleTheme.muted;
+            }
+        }
+
+        HorizontalLayout {
+            x: KindleTheme.margin;
+            y: 136px;
+            width: max(0px, parent.width - KindleTheme.margin * 2);
+            height: KindleTheme.touch;
+            spacing: 10px;
+
+            KindleActionButton {
+                horizontal-stretch: 1;
+                text: root.primary-action-label;
+                primary: true;
+                clicked => { root.primary-clicked(); }
+            }
+            if root.secondary-action-label != "": KindleActionButton {
+                horizontal-stretch: 1;
+                text: root.secondary-action-label;
+                primary: root.secondary-selected;
+                clicked => { root.secondary-clicked(); }
+            }
+        }
+
+        Rectangle {
+            x: 0px;
+            y: parent.height - KindleTheme.rule-width;
+            width: parent.width;
+            height: KindleTheme.rule-width;
+            background: KindleTheme.ink;
+        }
+    }
+
+    Rectangle {
+        x: KindleTheme.scribe ? root.side-width : 0px;
+        y: KindleTheme.scribe ? 0px : root.pw-summary-h;
+        width: KindleTheme.scribe ? max(0px, parent.width - root.side-width) : parent.width;
+        height: KindleTheme.scribe ? parent.height : max(0px, parent.height - root.pw-summary-h);
+        clip: true;
+        @children
     }
 }

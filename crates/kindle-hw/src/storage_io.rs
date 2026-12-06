@@ -4,8 +4,12 @@
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::RawFd;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Failure modes for [`commit_staged_file_durable`], explicitly distinguishing
 /// unpublished failures from a rename that succeeded before parent-dir `fsync`.
@@ -77,6 +81,150 @@ pub fn is_fat_permission_error(err: &io::Error) -> bool {
         err.raw_os_error(),
         Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS)
     )
+}
+
+/// Return `true` if the open file descriptor resides on a Linux FAT/VFAT
+/// (`MSDOS_SUPER_MAGIC = 0x4d44`) or exFAT (`EXFAT_SUPER_MAGIC = 0x2011_bab0`)
+/// filesystem. Always returns `false` on non-Linux hosts.
+pub fn is_fat_filesystem_fd(fd: RawFd) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `st` points to valid stack storage.
+        if unsafe { libc::fstatfs(fd, st.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: `fstatfs` succeeded.
+        let magic = unsafe { st.assume_init().f_type } as u64;
+        matches!(magic, 0x4d44 | 0x2011_bab0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+        false
+    }
+}
+
+/// Return `true` if `path` resides on a Linux FAT/VFAT or exFAT filesystem.
+pub fn is_fat_filesystem_path(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `c_path` is NUL-terminated and `st` is valid stack storage.
+        if unsafe { libc::statfs(c_path.as_ptr(), st.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        // SAFETY: `statfs` succeeded.
+        let magic = unsafe { st.assume_init().f_type } as u64;
+        matches!(magic, 0x4d44 | 0x2011_bab0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Ensure `path` exists as a real non-symlink directory with `0o700` permissions
+/// (tolerating FAT/exFAT permission errors on Kindle `/mnt/us`).
+pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "private directory path is a symlink or non-directory",
+                ));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(path)?;
+        }
+        Err(err) => return Err(err),
+    }
+    if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o700)) {
+        if !is_fat_permission_error(&err) && !is_fat_filesystem_path(path) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Open an existing regular non-symlink file using `O_NOFOLLOW | O_CLOEXEC`.
+pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "path is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+/// Atomically write `bytes` to `path` via a unique sibling temp file
+/// (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, `mode` with FAT tolerance)
+/// followed by atomic `rename`. When `durable` is `true`, calls `fsync` on both
+/// the staged file and destination parent directory via [`commit_staged_file_durable`].
+pub fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32, durable: bool) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "atomic write path has no parent")
+    })?;
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "atomic write path has invalid file name")
+        })?;
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp_path)?;
+
+    if let Err(err) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if durable {
+        match commit_staged_file_durable(file, &tmp_path, path) {
+            Ok(()) => {}
+            Err(err) => {
+                if !err.was_published() {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+                return Err(io::Error::new(err.io_error().kind(), err.to_string()));
+            }
+        }
+    } else {
+        drop(file);
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    }
+
+    if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
+        if !is_fat_permission_error(&err) && !is_fat_filesystem_path(path) {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
 /// Read up to `max_bytes` from `reader`, failing with `ErrorKind::InvalidData`
@@ -229,6 +377,19 @@ mod tests {
         assert!(is_fat_permission_error(&io::Error::from_raw_os_error(libc::EPERM)));
         assert!(is_fat_permission_error(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
         assert!(!is_fat_permission_error(&io::Error::from_raw_os_error(libc::ENOENT)));
+
+        let priv_dir = base.join("priv");
+        ensure_private_dir(&priv_dir).unwrap();
+        let atomic_path = priv_dir.join("state.json");
+        write_file_atomic(&atomic_path, br#"{"ok":true}"#, 0o600, true).unwrap();
+        let mut opened = open_regular_nofollow(&atomic_path).unwrap();
+        let mut text = String::new();
+        opened.read_to_string(&mut text).unwrap();
+        assert_eq!(text, r#"{"ok":true}"#);
+
+        let sym = priv_dir.join("link.json");
+        std::os::unix::fs::symlink(&atomic_path, &sym).unwrap();
+        assert!(open_regular_nofollow(&sym).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

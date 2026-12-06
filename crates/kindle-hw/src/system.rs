@@ -446,6 +446,135 @@ pub fn parse_proc_stat_bytes(bytes: &[u8]) -> Option<ProcStatSummary> {
     })
 }
 
+/// Locate an executable system command by searching canonical Kindle system
+/// directories (`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`) first and then `PATH`.
+pub fn find_system_command(name: &str) -> Option<std::path::PathBuf> {
+    if name.is_empty() {
+        return None;
+    }
+    if name.contains('/') {
+        let p = Path::new(name);
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Bounded, pre-sleep-quiesceable subprocess runner backed by
+/// [`crate::child_pool::ChildPermitPool`].
+///
+/// Caps concurrent system commands (such as `lipc-get-prop` / `lipc-set-prop`),
+/// kills process groups on timeout or cancellation, and exposes [`Self::quiesce`]
+/// so sleep entry can cleanly stop and drain in-flight subprocesses.
+pub struct CommandPool {
+    permits: crate::child_pool::ChildPermitPool,
+    quiescing: std::sync::atomic::AtomicBool,
+    retired: std::sync::Mutex<Vec<std::process::Child>>,
+}
+
+impl CommandPool {
+    pub const fn new(max_children: u32) -> Self {
+        Self {
+            permits: crate::child_pool::ChildPermitPool::new(max_children),
+            quiescing: std::sync::atomic::AtomicBool::new(false),
+            retired: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn active_count(&self) -> u32 {
+        self.permits.active_count()
+    }
+
+    pub fn in_flight_count(&self) -> u32 {
+        self.permits.in_flight_count()
+    }
+
+    /// Reap any previously retired children that have already exited.
+    pub fn reap_retired(&self) -> usize {
+        let mut guard = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reaped = 0usize;
+        let mut i = 0usize;
+        while i < guard.len() {
+            match guard[i].try_wait() {
+                Ok(Some(_)) | Err(_) => {
+                    guard.swap_remove(i);
+                    self.permits.mark_retired_reaped();
+                    reaped += 1;
+                }
+                Ok(None) => i += 1,
+            }
+        }
+        reaped
+    }
+
+    /// Run a bounded command under a pool permit, respecting both `cancelled`
+    /// and pool-wide [`Self::quiesce`].
+    pub fn run<F>(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout: Duration,
+        options: BoundedCommandOptions,
+        cancelled: F,
+    ) -> io::Result<String>
+    where
+        F: Fn() -> bool,
+    {
+        use std::sync::atomic::Ordering;
+        self.reap_retired();
+        if self.quiescing.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "command pool is quiescing",
+            ));
+        }
+        if !self.permits.try_acquire() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "command pool capacity reached",
+            ));
+        }
+        let result = bounded_command_with_options(program, args, timeout, options, || {
+            self.quiescing.load(Ordering::Acquire) || cancelled()
+        });
+        self.permits.release_active_reaped();
+        result
+    }
+
+    /// Signal all active commands to cancel and wait up to `timeout` for both
+    /// active and retired children to drain before resuming normal admissions.
+    pub fn quiesce(&self, timeout: Duration) -> bool {
+        use std::sync::atomic::Ordering;
+        self.quiescing.store(true, Ordering::Release);
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.reap_retired();
+            if self.permits.is_quiescent() {
+                self.quiescing.store(false, Ordering::Release);
+                return true;
+            }
+            if Instant::now() >= deadline {
+                self.quiescing.store(false, Ordering::Release);
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,6 +624,22 @@ mod tests {
         let out = bounded_command("sh", &["-c", "printf ok"], Duration::from_secs(2), || false)
             .expect("simple command succeeds");
         assert_eq!(out, "ok");
+        assert!(find_system_command("sh").is_some());
+        assert!(find_system_command("__nonexistent_kindle_cmd__").is_none());
+
+        let pool = CommandPool::new(2);
+        let pooled = pool
+            .run(
+                "sh",
+                &["-c", "printf pooled"],
+                Duration::from_secs(2),
+                BoundedCommandOptions::default(),
+                || false,
+            )
+            .expect("pooled command succeeds");
+        assert_eq!(pooled, "pooled");
+        assert!(pool.quiesce(Duration::from_millis(100)));
+        assert_eq!(pool.in_flight_count(), 0);
 
         let timed_out = bounded_command(
             "sh",

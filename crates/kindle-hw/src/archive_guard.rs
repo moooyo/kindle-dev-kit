@@ -82,6 +82,87 @@ pub fn validate_archive_member_name(name: &str, max_len: usize) -> Result<(), Ar
     Ok(())
 }
 
+#[inline]
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decode a URI component or EPUB href into UTF-8.
+/// Rejects malformed `%` escapes, embedded NUL bytes (`%00`), and invalid UTF-8.
+pub fn percent_decode_strict(input: &str) -> Result<String, ArchiveGuardError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ArchiveGuardError::InvalidMemberPath);
+            }
+            let hi = hex_nibble(bytes[i + 1]).ok_or(ArchiveGuardError::InvalidMemberPath)?;
+            let lo = hex_nibble(bytes[i + 2]).ok_or(ArchiveGuardError::InvalidMemberPath)?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return Err(ArchiveGuardError::InvalidMemberPath);
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| ArchiveGuardError::InvalidTextEncoding)
+}
+
+/// Resolve a relative EPUB/ZIP `href` against `base_member` (e.g. `OEBPS/content.opf`),
+/// stripping `#fragment` and `?query`, percent-decoding strictly, collapsing `.` and
+/// `..` segments without escaping archive root, and validating the final path via
+/// [`validate_archive_member_name`].
+pub fn resolve_archive_href(
+    base_member: &str,
+    href: &str,
+    max_len: usize,
+) -> Result<String, ArchiveGuardError> {
+    let stripped = href
+        .split(['#', '?'])
+        .next()
+        .unwrap_or("");
+    if stripped.is_empty() {
+        return Err(ArchiveGuardError::EmptyMemberName);
+    }
+    let decoded = percent_decode_strict(stripped)?;
+    if decoded.starts_with('/') || decoded.contains('\\') {
+        return Err(ArchiveGuardError::InvalidMemberPath);
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some((dir, _)) = base_member.rsplit_once('/') {
+        for seg in dir.split('/') {
+            if !seg.is_empty() {
+                parts.push(seg);
+            }
+        }
+    }
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(ArchiveGuardError::InvalidMemberPath);
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let resolved = parts.join("/");
+    validate_archive_member_name(&resolved, max_len)?;
+    Ok(resolved)
+}
+
 /// Caller-supplied archive admission limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ArchiveBudget {
@@ -289,6 +370,16 @@ mod tests {
         assert_eq!(tracker.admit_entry(1), Err(ArchiveGuardError::TooManyEntries { limit: 2 }));
         assert_eq!(tracker.record_read_bytes(150), Ok(()));
         assert_eq!(tracker.record_read_bytes(1), Err(ArchiveGuardError::TotalBudgetExceeded { total: 151, limit: 150 }));
+
+        assert_eq!(percent_decode_strict("ch%2001%2F%E4%B8%AD.xhtml").unwrap(), "ch 01/中.xhtml");
+        assert!(percent_decode_strict("bad%2").is_err());
+        assert!(percent_decode_strict("bad%00x").is_err());
+        assert_eq!(
+            resolve_archive_href("OEBPS/text/ch01.xhtml", "../images/fig%201.png#top", 256).unwrap(),
+            "OEBPS/images/fig 1.png"
+        );
+        assert!(resolve_archive_href("OEBPS/content.opf", "../../escape.txt", 256).is_err());
+        assert!(resolve_archive_href("OEBPS/content.opf", "/abs/path.xhtml", 256).is_err());
     }
 
     #[test]

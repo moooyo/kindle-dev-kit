@@ -70,10 +70,12 @@ import { KindleTouchKeyboard } from "@kindle-ui/keyboard/index.slint";
 
 import {
     KindleNavTab,
+    KindleSettingsCategory,
     KindlePageHeader,
     KindlePageBar,
     KindleBottomNav,
     KindleStartupSplash,
+    KindleSettingsShell,
     KindleFilterChip,
     KindleRadioRow,
     KindleChoiceTile,
@@ -86,8 +88,12 @@ import {
     KindleQrCard,
     KindleStorageSegment,
     KindleStorageMeter,
+    KindleResumeCard,
+    KindleDetailShell,
     KindleTabItem,
     KindleActionSheetItem,
+    KindlePopoverItem,
+    KindleSelectionAction,
     KindleSearchBar,
     KindleTabStrip,
     KindleBookListRow,
@@ -96,6 +102,8 @@ import {
     KindleActionSheet,
     KindleBanner,
     KindleToast,
+    KindlePopoverMenu,
+    KindleSelectionBar,
 } from "@kindle-ui/shell/index.slint";
 
 export { KindleTheme, KindleSleepModel }
@@ -908,6 +916,138 @@ export component KindleUiSmokeWindow inherits Window {
             confirm-label: "Remove";
             confirmed => { root.last-action = "t7c:confirm"; }
             dismissed => { root.active-scene = "shell-library"; }
+        }
+    }
+
+    if root.active-scene == "shell-wave4-detail": Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: KindleTheme.paper;
+
+        w4-hdr := KindlePageHeader {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            title: "Book Detail";
+            show-back: true;
+        }
+
+        KindleDetailShell {
+            x: 0px;
+            y: w4-hdr.height;
+            width: parent.width;
+            height: max(0px, parent.height - w4-hdr.height - w4-sel.height);
+            title: "Three-Body Problem";
+            author: "Liu Cixin";
+            meta: "Completed · 36 Chapters";
+            description: "Responsive two-pane detail shell verified across KSC and KPW6.";
+            primary-action-label: "Read";
+            secondary-action-label: "In Library";
+            secondary-selected: true;
+
+            VerticalLayout {
+                padding: KindleTheme.margin;
+                spacing: KindleTheme.gap-md;
+
+                KindleResumeCard {
+                    eyebrow: "CONTINUE READING";
+                    title: "Chapter 12";
+                    subtitle: "Page 42 of 68";
+                    progress: 0.62;
+                    action-label: "Resume";
+                }
+
+                HorizontalLayout {
+                    spacing: KindleTheme.gap-sm;
+                    KindleGlyph { name: "filter"; }
+                    KindleGlyph { name: "sort"; }
+                    KindleGlyph { name: "lock"; }
+                    KindleGlyph { name: "warning"; }
+                    KindleGlyph { name: "picture"; }
+                    KindleGlyph { name: "sync"; }
+                    KindleGlyph { name: "phone"; }
+                    KindleGlyph { name: "book"; }
+                    KindleGlyph { name: "power"; }
+                    KindleGlyph { name: "star"; }
+                    KindleGlyph { name: "notes"; }
+                    KindleGlyph { name: "publication"; }
+                    KindleGlyph { name: "stats"; }
+                }
+            }
+        }
+
+        w4-sel := KindleSelectionBar {
+            x: 0px;
+            y: parent.height - self.height;
+            width: parent.width;
+            summary: "Selected 3";
+            actions: [
+                { id: "dl", label: "Download", enabled: true, primary: true },
+                { id: "rm", label: "Remove", enabled: false, primary: false },
+            ];
+            done-label: "Done";
+        }
+    }
+
+    if root.active-scene == "shell-wave4-settings-popover": Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        background: KindleTheme.paper;
+
+        KindleSettingsShell {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            title: "Settings";
+            detail-title: "Display";
+            active-id: "display";
+            detail-open: true;
+            categories: [
+                { id: "display", label: "Display", detail: "High Quality · 6 pages" },
+                { id: "storage", label: "Storage", detail: "1.2 GB cached" },
+            ];
+
+            VerticalLayout {
+                padding: KindleTheme.margin;
+                spacing: KindleTheme.gap-md;
+                KindleChoiceTile {
+                    custom-content: true;
+                    selected: true;
+                    KindleText {
+                        x: 12px;
+                        y: 0px;
+                        width: max(0px, parent.width - 24px);
+                        height: parent.height;
+                        text: "Custom ChoiceTile Child";
+                        color: KindleTheme.paper;
+                    }
+                }
+                KindleEmptyState {
+                    height: 220px;
+                    icon: "book";
+                    title: "Empty Shelf";
+                    message: "Import local books or open catalog.";
+                    action-label: "Browse";
+                    secondary-action-label: "Import";
+                }
+            }
+        }
+
+        KindlePopoverMenu {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            items: [
+                { id: "grid", label: "Grid View", detail: "On", enabled: true },
+                { id: "sync", label: "Sync Library", detail: "", enabled: true },
+                { id: "clear", label: "Clear Cache", detail: "0 B", enabled: false },
+            ];
         }
     }
 
