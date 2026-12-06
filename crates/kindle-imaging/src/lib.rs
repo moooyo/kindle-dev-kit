@@ -11,6 +11,7 @@
 //!   `Bayer8`, serpentine Q8 `FloydSteinberg`) plus ARMv7 NEON-vectorizable
 //!   16-lane row quantization.
 
+pub mod admission;
 pub mod grayscale;
 pub mod qr;
 pub mod resize;
@@ -38,6 +39,9 @@ impl fmt::Display for ImagingError {
 
 impl std::error::Error for ImagingError {}
 
+pub use admission::{
+    ImageAdmissionError, ImageAdmissionLimits, validate_dimensions, validate_encoded_len,
+};
 pub use grayscale::{
     composite_on_white, luma_a8_row_to_gray, luma_a8_to_gray_with_cancel, rgb_to_luma,
     rgb8_row_to_gray, rgb8_to_gray_with_cancel, rgba8_row_to_gray, rgba8_to_gray_with_cancel,

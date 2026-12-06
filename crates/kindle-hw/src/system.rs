@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::ffi::CString;
 use std::io::{self, Read};
 use std::mem;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -365,6 +366,86 @@ pub fn abort_tcp_descriptors(descriptors: Vec<i32>) -> io::Result<usize> {
     Ok(aborted)
 }
 
+/// Read `CLOCK_MONOTONIC` in nanoseconds without external crates.
+pub fn monotonic_nanos() -> io::Result<u64> {
+    let mut ts = mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: `ts` points to valid stack storage.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, ts.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `clock_gettime` succeeded and initialized `ts`.
+    let ts = unsafe { ts.assume_init() };
+    if ts.tv_sec < 0 || ts.tv_nsec < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "negative CLOCK_MONOTONIC timestamp",
+        ));
+    }
+    Ok((ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as u64))
+}
+
+/// Query the local IPv4 address selected by the kernel routing table for
+/// `probe_target` using an unconnected-datagram UDP `connect` (no packet is
+/// transmitted). Callers retain control over loopback/unspecified filtering and
+/// fallback URL policy.
+pub fn discover_local_ipv4(probe_target: SocketAddrV4) -> io::Result<Ipv4Addr> {
+    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.connect(SocketAddr::V4(probe_target))?;
+    match socket.local_addr()? {
+        SocketAddr::V4(addr) => Ok(*addr.ip()),
+        SocketAddr::V6(_) => Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "UDP route probe did not bind an IPv4 address",
+        )),
+    }
+}
+
+/// Parsed fields from Linux `/proc/<pid>/stat` (fields 1, 3, 4, 5, 6, and 22).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcStatSummary {
+    pub pid: i32,
+    pub state: u8,
+    pub ppid: i32,
+    pub pgrp: i32,
+    pub session: i32,
+    pub start_ticks: u64,
+}
+
+/// Parse a Linux `/proc/<pid>/stat` byte buffer safely even when `comm`
+/// contains spaces or parentheses (splits on the final `')'`).
+pub fn parse_proc_stat_bytes(bytes: &[u8]) -> Option<ProcStatSummary> {
+    let lparen = bytes.iter().position(|&b| b == b'(')?;
+    let rparen = bytes.iter().rposition(|&b| b == b')')?;
+    if lparen == 0 || rparen <= lparen {
+        return None;
+    }
+    let pid_str = std::str::from_utf8(&bytes[..lparen]).ok()?.trim();
+    let pid = pid_str.parse::<i32>().ok()?;
+    let rest = std::str::from_utf8(bytes.get(rparen + 1..)?).ok()?;
+    let mut fields = rest.split_ascii_whitespace();
+    let state_field = fields.next()?;
+    if state_field.len() != 1 {
+        return None;
+    }
+    let state = state_field.as_bytes()[0];
+    let ppid = fields.next()?.parse::<i32>().ok()?;
+    let pgrp = fields.next()?.parse::<i32>().ok()?;
+    let session = fields.next()?.parse::<i32>().ok()?;
+    // After field 6 (`session`), field 22 (`starttime`) is 16 tokens later
+    // (skipping fields 7..=21 = 15 tokens).
+    let start_ticks = fields.nth(15)?.parse::<u64>().ok()?;
+    Some(ProcStatSummary {
+        pid,
+        state,
+        ppid,
+        pgrp,
+        session,
+        start_ticks,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +462,32 @@ mod tests {
         assert!(filesystem_free_bytes_checked(Path::new("/")).unwrap() > 0);
         assert_eq!(filesystem_free_bytes(Path::new("/nonexistent-kindle-path")), 0);
         assert!(filesystem_free_bytes_checked(Path::new("/nonexistent-kindle-path")).is_err());
+
+        let t1 = monotonic_nanos().expect("CLOCK_MONOTONIC should succeed");
+        let t2 = monotonic_nanos().expect("CLOCK_MONOTONIC should succeed");
+        assert!(t2 >= t1);
+
+        let lo = discover_local_ipv4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9))
+            .expect("loopback route probe succeeds");
+        assert_eq!(lo, Ipv4Addr::LOCALHOST);
+    }
+
+    #[test]
+    fn parses_proc_stat_with_spaces_and_parentheses_in_comm() {
+        let sample = b"4210 (my (weird) app) S 100 4210 100 0 -1 4194304 1 0 0 0 12 3 0 0 20 0 1 0 987654 1024 55\n";
+        let parsed = parse_proc_stat_bytes(sample).expect("parse sample /proc/pid/stat");
+        assert_eq!(
+            parsed,
+            ProcStatSummary {
+                pid: 4210,
+                state: b'S',
+                ppid: 100,
+                pgrp: 4210,
+                session: 100,
+                start_ticks: 987654,
+            }
+        );
+        assert_eq!(parse_proc_stat_bytes(b"bad stat"), None);
     }
 
     #[test]

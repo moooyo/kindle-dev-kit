@@ -22,9 +22,11 @@ pub mod refresh;
 pub mod refresh_policy;
 pub mod sleep_presentation;
 pub mod sleep_runtime;
+pub mod storage_io;
 pub mod system;
 pub mod wake_guard;
 pub mod wake_pipe;
+pub mod weighted_lru;
 
 pub use clipboard::{ClipboardKind, ClipboardStore};
 pub use dbus_powerd::{PowerdObserver, PowerdSignal, resolve_system_bus_socket};
@@ -69,10 +71,15 @@ pub use sleep_runtime::{
     CoverProgress, DEFAULT_COVER_PRESENTATION_TIMEOUT, DEFAULT_RESUME_TIMEOUT,
     DEFAULT_SUSPEND_TIMEOUT, ManagedSleepCoordinator, SleepCoverRuntime, SleepPhase,
 };
+pub use storage_io::{
+    CommitDurabilityError, RollingLogConfig, RollingRecordLog, commit_staged_file_durable,
+    is_fat_permission_error, read_bounded_stream, read_utf8_tail,
+};
 pub use system::{
-    BoundedCommandOptions, abort_own_outbound_tcp, abort_tcp_descriptors, bounded_command,
-    bounded_command_with_options, filesystem_free_bytes, filesystem_free_bytes_checked,
-    format_local_hhmm,
+    BoundedCommandOptions, ProcStatSummary, abort_own_outbound_tcp, abort_tcp_descriptors,
+    bounded_command, bounded_command_with_options, discover_local_ipv4, filesystem_free_bytes,
+    filesystem_free_bytes_checked, format_local_hhmm, monotonic_nanos, parse_proc_stat_bytes,
 };
 pub use wake_guard::{WakeGuard, WakeGuardConfig};
 pub use wake_pipe::{TouchPreemptGuard, WakePipe, drain_pipe, poke_pipe};
+pub use weighted_lru::{InsertOutcome, OversizePolicy, WeightedLru};
