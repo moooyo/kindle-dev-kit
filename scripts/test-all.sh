@@ -77,6 +77,9 @@ echo "==> C native_query evdev probe host tests"
     -o "$TMP_BIN/test_evdev_probe"
 "$TMP_BIN/test_evdev_probe"
 
+echo "==> C native_query startup snapshot host + mock D-Bus tests"
+python3 -m unittest "$ROOT/c/native_query/tests/test_startup_snapshot.py" -v
+
 echo "==> Rust workspace tests (kindle-fonts + kindle-hot-pages + kindle-hw + kindle-imaging + kindle-ime + kindle-text-layout + kindle-ui-harness + slint-backend-kindle + kindle-ui-check)"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test --workspace --manifest-path "$ROOT/Cargo.toml"
 
@@ -99,6 +102,16 @@ if command -v zig >/dev/null 2>&1; then
         -c "$ROOT/c/native_query/kindle_native_query.c" -o "$TMP_BIN/kindle_native_query.arm.o"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         -c "$ROOT/c/native_query/kindle_evdev_probe.c" -o "$TMP_BIN/kindle_evdev_probe.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -I "$ROOT/c/dbus_lipc" -I "$ROOT/c/native_query" \
+        -c "$ROOT/c/native_query/kindle_startup_snapshot.c" -o "$TMP_BIN/kindle_startup_snapshot.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        "$TMP_BIN/kindle_dbus.arm.o" "$TMP_BIN/kindle_native_query.arm.o" \
+        "$TMP_BIN/kindle_evdev_probe.arm.o" "$TMP_BIN/kindle_startup_snapshot.arm.o" \
+        -I "$ROOT/c/dbus_lipc" -I "$ROOT/c/native_query" \
+        "$ROOT/c/native_query/tests/test_startup_snapshot_cli.c" \
+        -o "$TMP_BIN/test_startup_snapshot_cli.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/test_startup_snapshot_cli.arm"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         "$TMP_BIN/kindle_dbus.arm.o" "$TMP_BIN/kindle_native_query.arm.o" \
         "$ROOT/c/native_query/tests/test_native_query_cli.c" \

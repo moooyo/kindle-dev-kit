@@ -118,8 +118,11 @@ Shared Kindle infrastructure referenced by `aidokuForKindle`, `weread`, and
   pointer-replay, Gray8 frame diffing, and PNG screenshot capture crate.
 - `c/native_query/` — Static C11 Kindle device status batch query helper
   (powerd/Wi-Fi/battery/charging/frontlight/epdcMode via `c/dbus_lipc`),
-  typed `com.lab126.powerd` signal subscriber, and 160-byte `/dev/fb0` ABI
-  probe (`kindle_native_query.h`).
+  typed `com.lab126.powerd` signal subscriber, 160-byte `/dev/fb0` ABI
+  probe (`kindle_native_query.h`), evdev/sysfs portrait-sensor discovery
+  (`kindle_evdev_probe.h`), and in-process startup snapshot combining `/proc`
+  WM scanning, cover-sleep/EPDC D-Bus batching, and double-checked portrait
+  calibration (`kindle_startup_snapshot.h`).
 - `templates/new-kindle-app/` — Lightweight starter template for onboarding new
   Kindle apps (`Cargo.toml.example`, `build.rs.example`, canonical
   `kindle_device_lock.py` CLI wrapper, and KUAL `menu.json`/`config.xml`).
