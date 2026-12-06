@@ -91,6 +91,20 @@ bool kindle_dbus_lipc_get_string(struct kindle_dbus_client *client,
                                  size_t out_cap,
                                  size_t *out_len);
 
+/* Query a single integer LIPC property via `get<Property>Int` (`(ui)` / `(ii)`). */
+bool kindle_dbus_lipc_get_int(struct kindle_dbus_client *client,
+                              const char *service,
+                              const char *property,
+                              uint64_t deadline_ms,
+                              int32_t *out_value);
+
+/* Write a single integer LIPC property via `set<Property>Int(i)` (`(u)` / `(i)`). */
+bool kindle_dbus_lipc_set_int(struct kindle_dbus_client *client,
+                              const char *service,
+                              const char *property,
+                              int32_t value,
+                              uint64_t deadline_ms);
+
 /* Pipeline `count` `org.freedesktop.DBus.AddMatch` rules and wait for every
  * `METHOD_RETURN`. Returns true iff every rule was accepted before deadline. */
 bool kindle_dbus_add_match_batch(struct kindle_dbus_client *client,

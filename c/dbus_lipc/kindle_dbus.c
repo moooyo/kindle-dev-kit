@@ -293,6 +293,48 @@ static bool dbus_encode_call(struct dbus_msg_buf *m,
     return !m->overflow;
 }
 
+static bool dbus_encode_call_int32(struct dbus_msg_buf *m,
+                                   uint32_t serial,
+                                   const char *dest,
+                                   const char *path,
+                                   const char *iface,
+                                   const char *member,
+                                   int32_t arg_value) {
+    m->len = 0;
+    m->overflow = false;
+    dmb_u8(m, 'l');
+    dmb_u8(m, DBUS_MSG_METHOD_CALL);
+    dmb_u8(m, 0);
+    dmb_u8(m, 1);
+    size_t body_len_pos = m->len;
+    dmb_u32(m, 0);
+    dmb_u32(m, serial);
+    size_t arr_len_pos = m->len;
+    dmb_u32(m, 0);
+    size_t arr_start = m->len;
+    dmb_hdr_str_field(m, DBUS_FIELD_PATH, 'o', path);
+    dmb_hdr_str_field(m, DBUS_FIELD_INTERFACE, 's', iface);
+    dmb_hdr_str_field(m, DBUS_FIELD_MEMBER, 's', member);
+    dmb_hdr_str_field(m, DBUS_FIELD_DESTINATION, 's', dest);
+    dmb_hdr_sig_field(m, "i");
+    if (m->overflow) return false;
+    uint32_t arr_len = (uint32_t)(m->len - arr_start);
+    m->data[arr_len_pos + 0] = (unsigned char)(arr_len & 0xFFU);
+    m->data[arr_len_pos + 1] = (unsigned char)((arr_len >> 8) & 0xFFU);
+    m->data[arr_len_pos + 2] = (unsigned char)((arr_len >> 16) & 0xFFU);
+    m->data[arr_len_pos + 3] = (unsigned char)((arr_len >> 24) & 0xFFU);
+    dmb_align(m, 8);
+    size_t body_start = m->len;
+    dmb_u32(m, (uint32_t)arg_value);
+    if (m->overflow) return false;
+    uint32_t body_len = (uint32_t)(m->len - body_start);
+    m->data[body_len_pos + 0] = (unsigned char)(body_len & 0xFFU);
+    m->data[body_len_pos + 1] = (unsigned char)((body_len >> 8) & 0xFFU);
+    m->data[body_len_pos + 2] = (unsigned char)((body_len >> 16) & 0xFFU);
+    m->data[body_len_pos + 3] = (unsigned char)((body_len >> 24) & 0xFFU);
+    return !m->overflow;
+}
+
 static uint32_t next_serial(struct kindle_dbus_client *c) {
     uint32_t s = ++c->next_serial;
     if (s == 0) s = ++c->next_serial;
@@ -698,6 +740,89 @@ bool kindle_dbus_lipc_get_string(struct kindle_dbus_client *client,
     memcpy(out, q.value, q.value_len + 1);
     if (out_len) *out_len = q.value_len;
     return true;
+}
+
+bool kindle_dbus_lipc_get_int(struct kindle_dbus_client *client,
+                              const char *service,
+                              const char *property,
+                              uint64_t deadline_ms,
+                              int32_t *out_value) {
+    if (!client || client->fd < 0 || !service || !property || !out_value) return false;
+    char member[160];
+    int mn = snprintf(member, sizeof(member), "get%sInt", property);
+    if (mn <= 0 || (size_t)mn >= sizeof(member)) return false;
+
+    uint32_t serial = next_serial(client);
+    struct dbus_msg_buf m;
+    if (!dbus_encode_call(&m, serial, service, "/default", service, member, NULL)) return false;
+    if (!dbus_write_all(client->fd, m.data, m.len, deadline_ms)) return false;
+
+    for (;;) {
+        struct dbus_frame f;
+        if (!dbus_read_frame(client->fd, deadline_ms, &f)) return false;
+        if (f.mtype == DBUS_MSG_SIGNAL) {
+            enqueue_signal_frame(client, &f);
+            free(f.payload);
+            continue;
+        }
+        if ((f.mtype == DBUS_MSG_METHOD_RETURN || f.mtype == DBUS_MSG_ERROR) &&
+            f.reply_serial == serial) {
+            bool ok = false;
+            if (f.mtype == DBUS_MSG_METHOD_RETURN &&
+                (strcmp(f.body_sig, "ui") == 0 || strcmp(f.body_sig, "ii") == 0) &&
+                f.body_len >= 8) {
+                uint32_t st = decode_u32(f.body, f.little_endian);
+                if (st == 0) {
+                    *out_value = (int32_t)decode_u32(f.body + 4, f.little_endian);
+                    ok = true;
+                }
+            }
+            free(f.payload);
+            return ok;
+        }
+        free(f.payload);
+    }
+}
+
+bool kindle_dbus_lipc_set_int(struct kindle_dbus_client *client,
+                              const char *service,
+                              const char *property,
+                              int32_t value,
+                              uint64_t deadline_ms) {
+    if (!client || client->fd < 0 || !service || !property) return false;
+    char member[160];
+    int mn = snprintf(member, sizeof(member), "set%sInt", property);
+    if (mn <= 0 || (size_t)mn >= sizeof(member)) return false;
+
+    uint32_t serial = next_serial(client);
+    struct dbus_msg_buf m;
+    if (!dbus_encode_call_int32(&m, serial, service, "/default", service, member, value)) {
+        return false;
+    }
+    if (!dbus_write_all(client->fd, m.data, m.len, deadline_ms)) return false;
+
+    for (;;) {
+        struct dbus_frame f;
+        if (!dbus_read_frame(client->fd, deadline_ms, &f)) return false;
+        if (f.mtype == DBUS_MSG_SIGNAL) {
+            enqueue_signal_frame(client, &f);
+            free(f.payload);
+            continue;
+        }
+        if ((f.mtype == DBUS_MSG_METHOD_RETURN || f.mtype == DBUS_MSG_ERROR) &&
+            f.reply_serial == serial) {
+            bool ok = false;
+            if (f.mtype == DBUS_MSG_METHOD_RETURN &&
+                (strcmp(f.body_sig, "u") == 0 || strcmp(f.body_sig, "i") == 0) &&
+                f.body_len >= 4) {
+                uint32_t st = decode_u32(f.body, f.little_endian);
+                ok = (st == 0);
+            }
+            free(f.payload);
+            return ok;
+        }
+        free(f.payload);
+    }
 }
 
 bool kindle_dbus_add_match_batch(struct kindle_dbus_client *client,

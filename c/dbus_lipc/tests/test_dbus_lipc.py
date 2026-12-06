@@ -111,6 +111,8 @@ def read_dbus_call(conn: socket.socket) -> dict[str, object]:
     if meta.get("sig") == "s" and len(body) >= 5:
         slen = struct.unpack_from("<I", body, 0)[0]
         meta["arg_s"] = body[4 : 4 + slen].decode("utf-8")
+    elif meta.get("sig") == "i" and len(body) >= 4:
+        meta["arg_i"] = struct.unpack_from("<i", body, 0)[0]
     return meta
 
 
@@ -287,6 +289,69 @@ class DbusLipcTests(unittest.TestCase):
                     "sig0=com.lab126.powerd.goingToScreenSaver:cover",
                     "sig1=com.lab126.powerd.outOfScreenSaver:wake",
                 ],
+            )
+
+    def test_lipc_get_int_and_set_int(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sock_path = Path(tmp) / "dbus.sock"
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(1)
+            errors: list[BaseException] = []
+
+            def worker():
+                try:
+                    conn, _ = srv.accept()
+                    with conn:
+                        assert read_exact(conn, 1) == b"\x00"
+                        assert read_sasl_line(conn).startswith(b"AUTH EXTERNAL ")
+                        conn.sendall(b"OK facefeed\r\n")
+                        assert read_sasl_line(conn) == b"BEGIN\r\n"
+                        hello = read_dbus_call(conn)
+                        body = bytearray()
+                        _dbus_str(body, ":1.11")
+                        conn.sendall(
+                            encode_frame(2, 100, [(5, "u", hello["serial"]), (8, "g", "s")], bytes(body))
+                        )
+                        c0 = read_dbus_call(conn)
+                        assert c0["member"] == "getbattLevelInt"
+                        conn.sendall(
+                            encode_frame(2, 101, [(5, "u", c0["serial"]), (8, "g", "ui")], struct.pack("<Ii", 0, 96))
+                        )
+                        c1 = read_dbus_call(conn)
+                        assert c1["member"] == "getbadIntInt"
+                        conn.sendall(
+                            encode_frame(2, 102, [(5, "u", c1["serial"]), (8, "g", "ui")], struct.pack("<Ii", 7, 0))
+                        )
+                        c2 = read_dbus_call(conn)
+                        assert c2["member"] == "setflIntensityInt" and c2.get("arg_i") == 14
+                        conn.sendall(
+                            encode_frame(2, 103, [(5, "u", c2["serial"]), (8, "g", "u")], struct.pack("<I", 0))
+                        )
+                        c3 = read_dbus_call(conn)
+                        assert c3["member"] == "setcurrentAmberLevelInt" and c3.get("arg_i") == 9
+                        conn.sendall(
+                            encode_frame(2, 104, [(5, "u", c3["serial"]), (8, "g", "u")], struct.pack("<I", 5))
+                        )
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+                finally:
+                    srv.close()
+
+            t = threading.Thread(target=worker, daemon=True)
+            t.start()
+            proc = subprocess.run(
+                [str(self.CLI_BIN), str(sock_path), "int_rw"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            t.join(timeout=5)
+            self.assertEqual(errors, [])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(
+                proc.stdout.strip().splitlines(),
+                ["get_ok=1 batt=96", "get_fail=0", "set_ok=1", "set_fail=0"],
             )
 
 

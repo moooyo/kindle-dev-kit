@@ -68,6 +68,15 @@ int main(int argc, char **argv) {
             printf("sig%d=%s.%s:%s\n", i, sig.interface, sig.member,
                    sig.has_string_arg ? sig.string_arg : "");
         }
+    } else if (strcmp(mode, "int_rw") == 0) {
+        int32_t batt = -1;
+        int32_t fail_val = -1;
+        bool ok_get = kindle_dbus_lipc_get_int(&client, "com.lab126.powerd", "battLevel", deadline, &batt);
+        bool ok_get_fail = kindle_dbus_lipc_get_int(&client, "com.lab126.powerd", "badInt", deadline, &fail_val);
+        bool ok_set = kindle_dbus_lipc_set_int(&client, "com.lab126.powerd", "flIntensity", 14, deadline);
+        bool ok_set_fail = kindle_dbus_lipc_set_int(&client, "com.lab126.powerd", "currentAmberLevel", 9, deadline);
+        printf("get_ok=%d batt=%d\nget_fail=%d\nset_ok=%d\nset_fail=%d\n",
+               ok_get ? 1 : 0, (int)batt, ok_get_fail ? 1 : 0, ok_set ? 1 : 0, ok_set_fail ? 1 : 0);
     } else {
         fprintf(stderr, "unknown mode: %s\n", mode);
         kindle_dbus_close(&client);
