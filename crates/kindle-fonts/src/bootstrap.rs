@@ -11,8 +11,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    DeferredFaceSpec, DeferredFontPlan, MappedFont, ranges_cover_char, ranges_cover_text,
-    stage_font_if_needed,
+    DeferredFaceSpec, DeferredFontPlan, MappedFont, is_staged_font_fresh, ranges_cover_char,
+    ranges_cover_text, stage_font_if_needed,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +27,10 @@ pub struct FontFaceSpec {
     pub file_name: String,
     pub role: FontFaceRole,
     pub coverage: &'static [(u32, u32)],
+    /// Optional known byte length of the staged font file. When `Some`,
+    /// warm startups verify and `mmap` an existing fresh staged file directly
+    /// without invoking `provide_bytes` or allocating a temporary `Vec<u8>`.
+    pub expected_len: Option<usize>,
 }
 
 /// Reusable two-stage font loading orchestrator backed by [`DeferredFontPlan`].
@@ -159,10 +163,17 @@ impl FontBootstrap {
         provide_bytes: &mut impl FnMut(usize, &FontFaceSpec) -> Result<Vec<u8>, E>,
         register: &mut impl FnMut(usize, &FontFaceSpec, &MappedFont) -> Result<(), E>,
     ) -> Result<(), Result<io::Error, E>> {
-        let bytes = provide_bytes(idx, &self.faces[idx]).map_err(Err)?;
         let path = self.stage_dir.join(&self.faces[idx].file_name);
-        stage_font_if_needed(&bytes, &path).map_err(Ok)?;
-        let mapped = MappedFont::open(&path, Some(bytes.len())).map_err(Ok)?;
+        let mapped = if let Some(expected_len) = self.faces[idx].expected_len
+            && is_staged_font_fresh(&path, expected_len)
+            && let Ok(existing) = MappedFont::open(&path, Some(expected_len))
+        {
+            existing
+        } else {
+            let bytes = provide_bytes(idx, &self.faces[idx]).map_err(Err)?;
+            stage_font_if_needed(&bytes, &path).map_err(Ok)?;
+            MappedFont::open(&path, Some(bytes.len())).map_err(Ok)?
+        };
         register(idx, &self.faces[idx], &mapped).map_err(Err)?;
         self.mapped[idx] = Some(mapped);
         self.plan.mark_registered(idx);
@@ -192,15 +203,17 @@ mod tests {
                 file_name: "startup.otf".into(),
                 role: FontFaceRole::StartupSubset,
                 coverage: SUBSET_RANGES,
+                expected_len: Some(8),
             },
             FontFaceSpec {
                 id: "sans-full".into(),
                 file_name: "full.otf".into(),
                 role: FontFaceRole::DeferredFull,
                 coverage: FULL_RANGES,
+                expected_len: Some(9),
             },
         ];
-        let mut boot = FontBootstrap::new(&dir, faces);
+        let mut boot = FontBootstrap::new(&dir, faces.clone());
         let mut registered = Vec::new();
         let n = boot
             .load_startup_stage::<()>(
@@ -231,6 +244,31 @@ mod tests {
         assert_eq!(promoted, 1);
         assert!(boot.all_loaded());
         assert!(boot.text_covered_by_loaded("Hello \u{6F22}"));
+
+        // Warm startup must mmap the already-staged fresh files without calling provide_bytes.
+        let mut warm = FontBootstrap::new(&dir, faces);
+        let warm_n = warm
+            .load_startup_stage::<()>(
+                |_, _| panic!("warm staged font must not invoke provide_bytes"),
+                |_, spec, mapped| {
+                    assert_eq!(spec.id, "sans-startup");
+                    assert_eq!(mapped.as_ref(), &[0x4F, 0x54, 0x54, 0x4F, 1, 2, 3, 4]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(warm_n, 1);
+        let warm_deferred = warm
+            .load_next_deferred::<()>(
+                |_, _| panic!("warm staged deferred font must not invoke provide_bytes"),
+                |_, spec, mapped| {
+                    assert_eq!(spec.id, "sans-full");
+                    assert_eq!(mapped.as_ref(), &[0x4F, 0x54, 0x54, 0x4F, 9, 8, 7, 6, 5]);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(warm_deferred, Some(1));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

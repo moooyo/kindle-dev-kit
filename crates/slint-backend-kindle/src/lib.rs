@@ -207,16 +207,41 @@ pub fn render_window_to_gray(
     };
     let paper_gray = mode.paper();
     let mut pixels = vec![paper_gray; total];
-    let mut line_rgb = vec![slint::Rgb8Pixel::new(255, 255, 255); width];
 
-    struct GrayLineSink<'a> {
+    struct DirectGrayLineSink<'a> {
+        pixels: &'a mut [u8],
+        width: usize,
+        mode: kindle_hw::GrayMode,
+    }
+
+    impl LineBufferProvider for DirectGrayLineSink<'_> {
+        type TargetPixel = gray_target::Gray8Pixel;
+
+        fn process_line(
+            &mut self,
+            line: usize,
+            range: std::ops::Range<usize>,
+            render_fn: impl FnOnce(&mut [Self::TargetPixel]),
+        ) {
+            let dst =
+                &mut self.pixels[line * self.width + range.start..line * self.width + range.end];
+            render_fn(gray_target::Gray8Pixel::from_u8_slice_mut(dst));
+            if self.mode.dark_mode || self.mode.black_and_white {
+                for px in dst {
+                    *px = self.mode.grayscale(*px);
+                }
+            }
+        }
+    }
+
+    struct RgbLineSink<'a> {
         pixels: &'a mut [u8],
         line_rgb: &'a mut [slint::Rgb8Pixel],
         width: usize,
         mode: kindle_hw::GrayMode,
     }
 
-    impl LineBufferProvider for GrayLineSink<'_> {
+    impl LineBufferProvider for RgbLineSink<'_> {
         type TargetPixel = slint::Rgb8Pixel;
 
         fn process_line(
@@ -227,7 +252,8 @@ pub fn render_window_to_gray(
         ) {
             let slice = &mut self.line_rgb[range.clone()];
             render_fn(slice);
-            let dst = &mut self.pixels[line * self.width + range.start..line * self.width + range.end];
+            let dst =
+                &mut self.pixels[line * self.width + range.start..line * self.width + range.end];
             for (out, px) in dst.iter_mut().zip(slice.iter()) {
                 let luma = ((77 * u32::from(px.r)
                     + 150 * u32::from(px.g)
@@ -239,16 +265,30 @@ pub fn render_window_to_gray(
     }
 
     window.draw_if_needed(|renderer| {
+        let prev_rotation = renderer.rendering_rotation();
         renderer.set_rendering_rotation(rotation);
-        renderer.render_by_line(GrayLineSink {
-            pixels: &mut pixels,
-            line_rgb: &mut line_rgb,
-            width,
-            mode,
-        });
+        let saw_color = {
+            let obs = gray_target::ColorObservation::begin();
+            renderer.render_by_line(DirectGrayLineSink {
+                pixels: &mut pixels,
+                width,
+                mode,
+            });
+            obs.saw_color()
+        };
+        if saw_color {
+            let mut line_rgb = vec![slint::Rgb8Pixel::new(255, 255, 255); width];
+            renderer.render_by_line(RgbLineSink {
+                pixels: &mut pixels,
+                line_rgb: &mut line_rgb,
+                width,
+                mode,
+            });
+        }
+        renderer.set_rendering_rotation(prev_rotation);
     });
     Some(PreRenderedGrayFrame {
-        pixels: Arc::from(pixels),
+        pixels: Arc::new(pixels),
         spec,
         paper_gray,
     })

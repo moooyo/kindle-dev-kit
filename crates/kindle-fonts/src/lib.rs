@@ -212,24 +212,30 @@ impl MappedFont {
     }
 }
 
+/// Check whether `dst_path` is already a regular staged font file matching
+/// `expected_len` and at least as new as the current executable (`mtime >= exe`).
+pub fn is_staged_font_fresh(dst_path: &Path, expected_len: usize) -> bool {
+    let exe_modified = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::metadata(p).ok())
+        .and_then(|m| m.modified().ok());
+    fs::symlink_metadata(dst_path).ok().is_some_and(|meta| {
+        meta.is_file()
+            && !meta.file_type().is_symlink()
+            && meta.len() == expected_len as u64
+            && match (exe_modified, meta.modified().ok()) {
+                (Some(exe_t), Some(font_t)) => font_t >= exe_t,
+                _ => true,
+            }
+    })
+}
+
 /// Zero-read metadata-checked staging of an embedded font to `dst_path` (e.g.
 /// for `SLINT_DEFAULT_FONT`). Skips rewriting when `dst_path` is already a
 /// regular file with matching length and `mtime >= /proc/self/exe mtime`.
 /// Returns `Ok(true)` if the file was written, `Ok(false)` on cache hit.
 pub fn stage_font_if_needed(font_data: &[u8], dst_path: &Path) -> io::Result<bool> {
-    let exe_modified = std::env::current_exe()
-        .ok()
-        .and_then(|p| fs::metadata(p).ok())
-        .and_then(|m| m.modified().ok());
-    let already_staged = fs::metadata(dst_path).ok().is_some_and(|meta| {
-        meta.is_file()
-            && meta.len() == font_data.len() as u64
-            && match (exe_modified, meta.modified().ok()) {
-                (Some(exe_t), Some(font_t)) => font_t >= exe_t,
-                _ => true,
-            }
-    });
-    if already_staged {
+    if is_staged_font_fresh(dst_path, font_data.len()) {
         return Ok(false);
     }
     let parent = dst_path.parent().unwrap_or_else(|| Path::new("/"));

@@ -39,7 +39,10 @@ bool kindle_sup_prepare_executable(const struct kindle_sup_mirror_config *cfg,
         }
     }
 
-    if (cfg->enable_readahead && cfg->data_dir && *cfg->data_dir) {
+    /* A freshly copied ext3 mirror is already warm in the kernel page cache,
+     * so skip redundant pread() copies; for existing binaries, filter via
+     * mincore(2) first so only genuinely cold runs are prefetched. */
+    if (cfg->enable_readahead && !out->copied_fresh && cfg->data_dir && *cfg->data_dir) {
         struct kindle_hp_stamp exe_stamp;
         const char *leaf = (cfg->hot_pages_leaf && *cfg->hot_pages_leaf)
                                ? cfg->hot_pages_leaf
@@ -50,7 +53,8 @@ bool kindle_sup_prepare_executable(const struct kindle_sup_mirror_config *cfg,
             kindle_join_path(hp_path, cfg->data_dir, leaf) &&
             stat(hp_path, &hp_st) == 0 && S_ISREG(hp_st.st_mode)) {
             struct kindle_hp_run *runs = malloc(KINDLE_HP_MAX_RUNS * sizeof(*runs));
-            if (runs) {
+            struct kindle_hp_run *cold_runs = malloc(KINDLE_HP_MAX_RUNS * sizeof(*cold_runs));
+            if (runs && cold_runs) {
                 struct kindle_hp_header hdr;
                 size_t count = 0;
                 if (kindle_hp_load_file(hp_path, &exe_stamp, true, &hdr,
@@ -58,16 +62,22 @@ bool kindle_sup_prepare_executable(const struct kindle_sup_mirror_config *cfg,
                     size_t merged = kindle_hp_coalesce_runs(
                         runs, count, KINDLE_HP_DEFAULT_COALESCE_GAP,
                         KINDLE_HP_DEFAULT_MAX_BYTES);
-                    if (merged > 0) {
+                    size_t cold = merged > 0
+                                      ? kindle_hp_filter_non_resident(
+                                            out->exec_path, runs, merged,
+                                            cold_runs, KINDLE_HP_MAX_RUNS)
+                                      : 0;
+                    if (cold > 0) {
                         kindle_hp_set_ioprio(KINDLE_HP_IOPRIO_RT0);
-                        out->hot_runs_loaded = merged;
+                        out->hot_runs_loaded = cold;
                         out->hot_bytes_read = kindle_hp_pread_runs(
-                            out->exec_path, runs, merged, KINDLE_HP_DEFAULT_CHUNK_BYTES);
+                            out->exec_path, cold_runs, cold, KINDLE_HP_DEFAULT_CHUNK_BYTES);
                         kindle_hp_set_ioprio(KINDLE_HP_IOPRIO_NONE);
                     }
                 }
-                free(runs);
             }
+            free(cold_runs);
+            free(runs);
         }
     }
     return true;

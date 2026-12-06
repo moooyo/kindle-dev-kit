@@ -1,4 +1,11 @@
 //! CJK/Latin paragraph wrapping and vertical page-breaking engine.
+//!
+//! Uses zero-copy byte ranges inside [`LaidOutLine`] (no per-line `String`
+//! allocation), reuses a single cluster scratch buffer across paragraphs, and
+//! exposes both eager [`paginate`] / [`paginate_paragraphs`] helpers and an
+//! incremental [`Paginator`] for O(1-page) first-screen layout on large texts.
+
+use std::collections::VecDeque;
 
 use crate::kinsoku::{is_cjk_breakable, is_combining_mark, is_no_line_end, is_no_line_start};
 use crate::metrics::GlyphMeasurer;
@@ -50,19 +57,50 @@ impl LayoutConfig {
             0.0
         }
     }
+
+    #[inline]
+    fn estimated_lines_per_page(&self) -> usize {
+        let line_h = self.line_height();
+        let max_h = self.height.max(line_h);
+        ((max_h / line_h).ceil() as usize).clamp(1, 256)
+    }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+/// Zero-copy laid-out line referencing the source document (and its containing
+/// paragraph) by exact UTF-8 byte ranges.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LaidOutLine {
-    pub text: String,
+    /// Start UTF-8 byte offset within the document (or synthetic `\n`-joined
+    /// offset for [`paginate_paragraphs`]).
     pub byte_start: usize,
+    /// End UTF-8 byte offset within the document.
     pub byte_end: usize,
+    /// Start UTF-8 byte offset within the raw paragraph string.
+    pub para_byte_start: usize,
+    /// End UTF-8 byte offset within the raw paragraph string.
+    pub para_byte_end: usize,
     pub y: f32,
     pub indent: f32,
     pub width: f32,
     pub paragraph_index: usize,
     pub is_paragraph_end: bool,
     pub can_justify: bool,
+}
+
+impl LaidOutLine {
+    /// Borrow this line's exact UTF-8 slice from the original document passed to
+    /// [`paginate`] or [`Paginator::new`].
+    #[inline]
+    pub fn text<'a>(&self, source: &'a str) -> &'a str {
+        &source[self.byte_start..self.byte_end]
+    }
+
+    /// Borrow this line's exact UTF-8 slice from the paragraph slice passed to
+    /// [`paginate_paragraphs`].
+    #[inline]
+    pub fn text_in_paragraphs<'a>(&self, paragraphs: &'a [&str]) -> &'a str {
+        &paragraphs[self.paragraph_index][self.para_byte_start..self.para_byte_end]
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -120,14 +158,20 @@ struct Cluster {
     is_space: bool,
 }
 
-/// Group Unicode scalars into base + combining-mark clusters with measured width.
-fn build_clusters(
+/// Group Unicode scalars into base + combining-mark clusters with measured width,
+/// reusing `clusters` scratch storage across paragraphs.
+fn build_clusters_into(
     text: &str,
     base_offset: usize,
     font_size: f32,
     measurer: &impl GlyphMeasurer,
-) -> Vec<Cluster> {
-    let mut clusters: Vec<Cluster> = Vec::new();
+    clusters: &mut Vec<Cluster>,
+) {
+    clusters.clear();
+    let approx = text.len() / 2;
+    if clusters.capacity() < approx {
+        clusters.reserve(approx - clusters.capacity());
+    }
     for (rel_idx, ch) in text.char_indices() {
         let start = base_offset + rel_idx;
         let end = start + ch.len_utf8();
@@ -146,7 +190,6 @@ fn build_clusters(
             is_space: ch == ' ' || ch == '\t',
         });
     }
-    clusters
 }
 
 #[inline]
@@ -163,76 +206,17 @@ fn can_break_between(prev: &Cluster, next: &Cluster) -> bool {
         || is_no_line_end(prev.first_char)
 }
 
-/// Paginate a plain-text chapter (`\n`-delimited paragraphs) into responsive
-/// pages with CJK kinsoku line-breaking and exact UTF-8 byte ranges.
-pub fn paginate(
-    text: &str,
-    config: &LayoutConfig,
-    measurer: &impl GlyphMeasurer,
-) -> DocumentPages {
-    let mut all_lines = Vec::new();
-    let mut para_index = 0usize;
-    let mut cursor = 0usize;
-    let bytes = text.as_bytes();
-
-    while cursor < bytes.len() {
-        let line_start = cursor;
-        while cursor < bytes.len() && bytes[cursor] != b'\n' {
-            cursor += 1;
-        }
-        let mut line_end = cursor;
-        if line_end > line_start && bytes[line_end - 1] == b'\r' {
-            line_end -= 1;
-        }
-        let raw_para = &text[line_start..line_end];
-        let trimmed_lead = raw_para.trim_start_matches([' ', '\t', '\u{3000}']);
-        let lead_bytes = raw_para.len() - trimmed_lead.len();
-        let trimmed = trimmed_lead.trim_end_matches([' ', '\t', '\u{3000}']);
-        if !trimmed.is_empty() {
-            wrap_paragraph(
-                trimmed,
-                line_start + lead_bytes,
-                para_index,
-                config,
-                measurer,
-                &mut all_lines,
-            );
-            para_index += 1;
-        }
-        if cursor < bytes.len() && bytes[cursor] == b'\n' {
-            cursor += 1;
-        }
-    }
-
-    pack_lines_into_pages(all_lines, text.len(), config)
-}
-
-/// Paginate an already-split slice of paragraph strings (synthesizing monotonic
-/// byte offsets separated by `\n` so `page_for_byte_offset` works seamlessly).
-pub fn paginate_paragraphs(
-    paragraphs: &[&str],
-    config: &LayoutConfig,
-    measurer: &impl GlyphMeasurer,
-) -> DocumentPages {
-    let mut joined = String::new();
-    for (idx, p) in paragraphs.iter().enumerate() {
-        if idx > 0 {
-            joined.push('\n');
-        }
-        joined.push_str(p);
-    }
-    paginate(&joined, config, measurer)
-}
-
-fn wrap_paragraph(
+fn wrap_paragraph_into(
     para: &str,
-    para_offset: usize,
+    para_doc_offset: usize,
+    para_lead_bytes: usize,
     paragraph_index: usize,
     config: &LayoutConfig,
     measurer: &impl GlyphMeasurer,
-    out: &mut Vec<LaidOutLine>,
+    clusters: &mut Vec<Cluster>,
+    mut emit: impl FnMut(LaidOutLine),
 ) {
-    let clusters = build_clusters(para, para_offset, config.font_size.max(1.0), measurer);
+    build_clusters_into(para, para_doc_offset, config.font_size.max(1.0), measurer, clusters);
     if clusters.is_empty() {
         return;
     }
@@ -266,14 +250,18 @@ fn wrap_paragraph(
             end += 1;
         }
         if end == pos {
+            width = clusters[pos].width;
             end = pos + 1;
         }
 
+        let initial_end = end;
         if end < clusters.len() {
             // 1. Respect Latin word boundaries if we landed inside an unbreakable run.
             if !can_break_between(&clusters[end - 1], &clusters[end]) {
                 let mut candidate = end - 1;
-                while candidate > pos && !can_break_between(&clusters[candidate - 1], &clusters[candidate]) {
+                while candidate > pos
+                    && !can_break_between(&clusters[candidate - 1], &clusters[candidate])
+                {
                     candidate -= 1;
                 }
                 if candidate > pos {
@@ -298,7 +286,10 @@ fn wrap_paragraph(
             // Only commit pullback if it didn't collapse to zero progress or leave a broken opening.
             if adjusted > pos && !is_no_line_end(clusters[adjusted - 1].first_char) {
                 end = adjusted;
-            } else if end + 1 <= clusters.len() && is_no_line_start(clusters[end].first_char) && adjusted == pos + 1 {
+            } else if end + 1 <= clusters.len()
+                && is_no_line_start(clusters[end].first_char)
+                && adjusted == pos + 1
+            {
                 // Single-cluster edge case on ultra-narrow viewport: hang the closing mark rather than starting next line with it.
                 end += 1;
             }
@@ -315,15 +306,20 @@ fn wrap_paragraph(
 
         let byte_start = clusters[pos].byte_start;
         let byte_end = clusters[vis_end - 1].byte_end;
-        let line_width: f32 = clusters[pos..vis_end].iter().map(|c| c.width).sum();
-        let rel_start = byte_start - para_offset;
-        let rel_end = byte_end - para_offset;
+        let line_width = if vis_end == initial_end {
+            width
+        } else {
+            clusters[pos..vis_end].iter().map(|c| c.width).sum()
+        };
+        let para_byte_start = para_lead_bytes + (byte_start - para_doc_offset);
+        let para_byte_end = para_lead_bytes + (byte_end - para_doc_offset);
         let is_para_end = end >= clusters.len();
 
-        out.push(LaidOutLine {
-            text: para[rel_start..rel_end].to_owned(),
+        emit(LaidOutLine {
             byte_start,
             byte_end,
+            para_byte_start,
+            para_byte_end,
             y: 0.0,
             indent,
             width: line_width,
@@ -337,49 +333,233 @@ fn wrap_paragraph(
     }
 }
 
-fn pack_lines_into_pages(
-    lines: Vec<LaidOutLine>,
-    total_bytes: usize,
-    config: &LayoutConfig,
-) -> DocumentPages {
-    if lines.is_empty() {
-        return DocumentPages {
-            pages: vec![LaidOutPage {
-                page_index: 0,
-                byte_start: 0,
-                byte_end: total_bytes,
-                lines: Vec::new(),
-            }],
-            total_bytes,
-        };
+/// Incremental lazy paginator that wraps only enough paragraphs to emit the
+/// next [`LaidOutPage`], allowing O(1-page) first-screen layout on arbitrarily
+/// large documents.
+pub struct Paginator<'a, M: GlyphMeasurer> {
+    text: &'a str,
+    cursor: usize,
+    para_index: usize,
+    config: LayoutConfig,
+    measurer: &'a M,
+    clusters: Vec<Cluster>,
+    pending_lines: VecDeque<LaidOutLine>,
+    next_page_index: usize,
+    emitted_any_page: bool,
+    finished: bool,
+}
+
+impl<'a, M: GlyphMeasurer> Paginator<'a, M> {
+    /// Create a lazy paginator starting at byte `0` of `text`.
+    pub fn new(text: &'a str, config: LayoutConfig, measurer: &'a M) -> Self {
+        Self::from_byte_offset(text, 0, config, measurer)
     }
 
+    /// Create a lazy paginator starting at a UTF-8 char boundary `start_offset`
+    /// inside `text` (useful when jumping directly to a chapter or bookmark
+    /// without paginating preceding text).
+    pub fn from_byte_offset(
+        text: &'a str,
+        start_offset: usize,
+        config: LayoutConfig,
+        measurer: &'a M,
+    ) -> Self {
+        let mut cursor = start_offset.min(text.len());
+        while cursor > 0 && !text.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        Self {
+            text,
+            cursor,
+            para_index: 0,
+            config,
+            measurer,
+            clusters: Vec::new(),
+            pending_lines: VecDeque::new(),
+            next_page_index: 0,
+            emitted_any_page: false,
+            finished: false,
+        }
+    }
+
+    fn fill_next_paragraph(&mut self) -> bool {
+        let bytes = self.text.as_bytes();
+        while self.cursor < bytes.len() {
+            let line_start = self.cursor;
+            while self.cursor < bytes.len() && bytes[self.cursor] != b'\n' {
+                self.cursor += 1;
+            }
+            let mut line_end = self.cursor;
+            if line_end > line_start && bytes[line_end - 1] == b'\r' {
+                line_end -= 1;
+            }
+            if self.cursor < bytes.len() && bytes[self.cursor] == b'\n' {
+                self.cursor += 1;
+            }
+            let raw_para = &self.text[line_start..line_end];
+            let trimmed_lead = raw_para.trim_start_matches([' ', '\t', '\u{3000}']);
+            let lead_bytes = raw_para.len() - trimmed_lead.len();
+            let trimmed = trimmed_lead.trim_end_matches([' ', '\t', '\u{3000}']);
+            if !trimmed.is_empty() {
+                let para_index = self.para_index;
+                self.para_index += 1;
+                let pending = &mut self.pending_lines;
+                wrap_paragraph_into(
+                    trimmed,
+                    line_start + lead_bytes,
+                    lead_bytes,
+                    para_index,
+                    &self.config,
+                    self.measurer,
+                    &mut self.clusters,
+                    |line| pending.push_back(line),
+                );
+                if !self.pending_lines.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+impl<M: GlyphMeasurer> Iterator for Paginator<'_, M> {
+    type Item = LaidOutPage;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.finished {
+            return None;
+        }
+        let line_h = self.config.line_height();
+        let para_gap = self.config.paragraph_spacing.max(0.0);
+        let max_h = self.config.height.max(line_h);
+        let cap = self.config.estimated_lines_per_page();
+
+        let mut page_lines = Vec::with_capacity(cap);
+        let mut y = 0.0_f32;
+
+        loop {
+            if self.pending_lines.is_empty() && !self.fill_next_paragraph() {
+                self.finished = true;
+                break;
+            }
+            let next_line = self.pending_lines.front().copied().unwrap();
+            if !page_lines.is_empty() && y + line_h > max_h + 0.01 {
+                break;
+            }
+            let mut line = self.pending_lines.pop_front().unwrap();
+            line.y = y;
+            let is_para_end = next_line.is_paragraph_end;
+            page_lines.push(line);
+            y += line_h + if is_para_end { para_gap } else { 0.0 };
+        }
+
+        if page_lines.is_empty() {
+            if !self.emitted_any_page {
+                self.emitted_any_page = true;
+                return Some(LaidOutPage {
+                    page_index: 0,
+                    byte_start: 0,
+                    byte_end: self.text.len(),
+                    lines: Vec::new(),
+                });
+            }
+            return None;
+        }
+
+        let page_index = self.next_page_index;
+        self.next_page_index += 1;
+        self.emitted_any_page = true;
+        let byte_start = page_lines.first().map_or(0, |l| l.byte_start);
+        let mut byte_end = page_lines.last().map_or(0, |l| l.byte_end);
+        if self.finished && self.pending_lines.is_empty() {
+            byte_end = byte_end.max(self.text.len());
+        }
+        Some(LaidOutPage {
+            page_index,
+            byte_start,
+            byte_end,
+            lines: page_lines,
+        })
+    }
+}
+
+/// Paginate a plain-text chapter (`\n`-delimited paragraphs) into responsive
+/// pages with CJK kinsoku line-breaking and exact UTF-8 byte ranges.
+pub fn paginate(
+    text: &str,
+    config: &LayoutConfig,
+    measurer: &impl GlyphMeasurer,
+) -> DocumentPages {
+    let pages: Vec<LaidOutPage> = Paginator::new(text, *config, measurer).collect();
+    DocumentPages {
+        pages,
+        total_bytes: text.len(),
+    }
+}
+
+/// Paginate an already-split slice of paragraph strings directly without
+/// concatenating them into an intermediate `String` (synthesizing monotonic
+/// `\n`-delimited byte offsets so `page_for_byte_offset` works seamlessly).
+pub fn paginate_paragraphs(
+    paragraphs: &[&str],
+    config: &LayoutConfig,
+    measurer: &impl GlyphMeasurer,
+) -> DocumentPages {
     let line_h = config.line_height();
     let para_gap = config.paragraph_spacing.max(0.0);
     let max_h = config.height.max(line_h);
+    let cap = config.estimated_lines_per_page();
 
     let mut pages = Vec::new();
-    let mut current_lines: Vec<LaidOutLine> = Vec::new();
+    let mut current_lines: Vec<LaidOutLine> = Vec::with_capacity(cap);
     let mut y = 0.0_f32;
+    let mut clusters = Vec::new();
 
-    for mut line in lines {
-        if !current_lines.is_empty() && y + line_h > max_h + 0.01 {
-            let page_index = pages.len();
-            let byte_start = current_lines.first().map_or(0, |l| l.byte_start);
-            let byte_end = current_lines.last().map_or(0, |l| l.byte_end);
-            pages.push(LaidOutPage {
-                page_index,
-                byte_start,
-                byte_end,
-                lines: std::mem::take(&mut current_lines),
-            });
-            y = 0.0;
+    let mut doc_offset = 0usize;
+    let mut non_empty_idx = 0usize;
+    for (idx, &raw) in paragraphs.iter().enumerate() {
+        if idx > 0 {
+            doc_offset += 1; // synthetic '\n' separator
         }
-        line.y = y;
-        let is_para_end = line.is_paragraph_end;
-        current_lines.push(line);
-        y += line_h + if is_para_end { para_gap } else { 0.0 };
+        let raw_no_cr = raw.strip_suffix('\r').unwrap_or(raw);
+        let trimmed_lead = raw_no_cr.trim_start_matches([' ', '\t', '\u{3000}']);
+        let lead_bytes = raw_no_cr.len() - trimmed_lead.len();
+        let trimmed = trimmed_lead.trim_end_matches([' ', '\t', '\u{3000}']);
+        if !trimmed.is_empty() {
+            wrap_paragraph_into(
+                trimmed,
+                doc_offset + lead_bytes,
+                lead_bytes,
+                idx,
+                config,
+                measurer,
+                &mut clusters,
+                |mut line| {
+                    if !current_lines.is_empty() && y + line_h > max_h + 0.01 {
+                        let page_index = pages.len();
+                        let byte_start = current_lines.first().map_or(0, |l| l.byte_start);
+                        let byte_end = current_lines.last().map_or(0, |l| l.byte_end);
+                        pages.push(LaidOutPage {
+                            page_index,
+                            byte_start,
+                            byte_end,
+                            lines: std::mem::replace(&mut current_lines, Vec::with_capacity(cap)),
+                        });
+                        y = 0.0;
+                    }
+                    line.y = y;
+                    let is_para_end = line.is_paragraph_end;
+                    current_lines.push(line);
+                    y += line_h + if is_para_end { para_gap } else { 0.0 };
+                },
+            );
+            non_empty_idx += 1;
+        }
+        doc_offset += raw.len();
     }
+    let _ = non_empty_idx;
+    let total_bytes = doc_offset;
 
     if !current_lines.is_empty() {
         let page_index = pages.len();
@@ -390,6 +570,13 @@ fn pack_lines_into_pages(
             byte_start,
             byte_end,
             lines: current_lines,
+        });
+    } else if pages.is_empty() {
+        pages.push(LaidOutPage {
+            page_index: 0,
+            byte_start: 0,
+            byte_end: total_bytes,
+            lines: Vec::new(),
         });
     }
 
@@ -414,15 +601,16 @@ mod tests {
         let doc = paginate(text, &cfg, &EstimateMeasurer);
         assert!(doc.page_count() >= 1);
         for line in doc.pages.iter().flat_map(|p| &p.lines) {
+            let s = line.text(text);
             assert!(
-                !line.text.chars().next().is_some_and(is_no_line_start),
+                !s.chars().next().is_some_and(is_no_line_start),
                 "line started with forbidden closing punct: {:?}",
-                line.text
+                s
             );
             assert!(
-                !line.text.chars().last().is_some_and(is_no_line_end),
+                !s.chars().last().is_some_and(is_no_line_end),
                 "line ended with forbidden opening punct: {:?}",
-                line.text
+                s
             );
         }
     }
@@ -439,9 +627,9 @@ mod tests {
         };
         let doc = paginate(text, &cfg, &EstimateMeasurer);
         for line in doc.pages.iter().flat_map(|p| &p.lines) {
-            assert!(!line.text.starts_with('\u{0301}'));
+            assert!(!line.text(text).starts_with('\u{0301}'));
         }
-        let first_line = &doc.pages[0].lines[0].text;
+        let first_line = doc.pages[0].lines[0].text(text);
         assert_eq!(first_line, "hello world");
     }
 
@@ -485,5 +673,48 @@ mod tests {
         let narrow = paginate("abc", &tiny, &EstimateMeasurer);
         assert!(!narrow.pages.is_empty());
         assert_eq!(narrow.pages.last().unwrap().byte_end, 3);
+    }
+
+    #[test]
+    fn lazy_paginator_and_zero_copy_paragraphs_match_eager_paginate() {
+        let paras = [
+            "  第一段：这是一段用于校验零拷贝段落切片的中文文本。",
+            "",
+            "\u{3000}第二段：包含 English words 与标点符号（测试）。",
+            "第三段：用于验证跨页时流式分页与全量分页完全一致，包括偏移量和缩进。",
+        ];
+        let joined = paras.join("\n");
+        let cfg = LayoutConfig {
+            width: 260.0,
+            height: 110.0,
+            font_size: 20.0,
+            line_height_multiplier: 1.5,
+            paragraph_spacing: 8.0,
+            first_line_indent_em: 2.0,
+            justify: true,
+        };
+
+        let eager = paginate(&joined, &cfg, &EstimateMeasurer);
+        let from_paras = paginate_paragraphs(&paras, &cfg, &EstimateMeasurer);
+        assert_eq!(eager.total_bytes, from_paras.total_bytes);
+        assert_eq!(eager.page_count(), from_paras.page_count());
+
+        for (ep, pp) in eager.pages.iter().zip(&from_paras.pages) {
+            assert_eq!(ep.byte_start, pp.byte_start);
+            assert_eq!(ep.byte_end, pp.byte_end);
+            assert_eq!(ep.lines.len(), pp.lines.len());
+            for (el, pl) in ep.lines.iter().zip(&pp.lines) {
+                assert_eq!(el.text(&joined), pl.text_in_paragraphs(&paras));
+                assert_eq!(el.byte_start, pl.byte_start);
+                assert_eq!(el.byte_end, pl.byte_end);
+                assert_eq!(el.y, pl.y);
+                assert_eq!(el.indent, pl.indent);
+                assert_eq!(el.width, pl.width);
+            }
+        }
+
+        // First page via lazy Paginator matches page 0 without processing the whole text.
+        let first_lazy = Paginator::new(&joined, cfg, &EstimateMeasurer).next().unwrap();
+        assert_eq!(first_lazy, eager.pages[0]);
     }
 }

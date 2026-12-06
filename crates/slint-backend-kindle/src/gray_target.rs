@@ -23,18 +23,18 @@ fn observe_color(red: u8, green: u8, blue: u8) {
     }
 }
 
-struct ColorObservation {
+pub(crate) struct ColorObservation {
     previous: bool,
 }
 
 impl ColorObservation {
-    fn begin() -> Self {
+    pub(crate) fn begin() -> Self {
         Self {
             previous: NON_NEUTRAL_INPUT.replace(false),
         }
     }
 
-    fn saw_color(&self) -> bool {
+    pub(crate) fn saw_color(&self) -> bool {
         NON_NEUTRAL_INPUT.get()
     }
 }
@@ -59,6 +59,11 @@ impl Gray8Pixel {
     pub(crate) fn as_u8_slice(pixels: &[Self]) -> &[u8] {
         // SAFETY: `Gray8Pixel` is `#[repr(transparent)]` over `u8`.
         unsafe { std::slice::from_raw_parts(pixels.as_ptr().cast::<u8>(), pixels.len()) }
+    }
+
+    pub(crate) fn from_u8_slice_mut(bytes: &mut [u8]) -> &mut [Self] {
+        // SAFETY: `Gray8Pixel` is `#[repr(transparent)]` over `u8` with identical alignment.
+        unsafe { std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<Self>(), bytes.len()) }
     }
 
     fn as_u8_slice_mut(pixels: &mut [Self]) -> &mut [u8] {
@@ -111,6 +116,7 @@ pub(crate) struct RetainedScene {
     storage: SceneStorage,
 }
 
+#[cfg(test)]
 fn copy_reverse(dst: &mut [u8], src: &[u8]) {
     debug_assert_eq!(dst.len(), src.len());
     let n = src.len();
@@ -186,6 +192,7 @@ impl RetainedScene {
     /// Blit a canonical 8-bit grayscale frame directly into the retained Gray8
     /// scene buffer, centered on `paper` and optionally rotated 180 degrees.
     /// Returns `false` if the scene is not Gray8 or the source exceeds panel bounds.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_direct_gray(
         &mut self,

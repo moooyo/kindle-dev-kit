@@ -19,7 +19,7 @@ use crate::frame_observer::{
     FrameObserverState, NativeCheckpointPhase, NativeFrameCheckpoint, NativeFrameUnavailable,
     reader_output_eligible,
 };
-use crate::framebuffer::Framebuffer;
+use crate::framebuffer::{FallbackPixels, Framebuffer};
 use crate::gray_target::RetainedScene;
 use crate::lifecycle::{LifecycleHandle, LifecycleState};
 use crate::portrait::{InputEpoch, NativePortraitBinding};
@@ -1215,27 +1215,14 @@ impl Platform for KindlePlatform {
                     || pending.requests_full_or_rect();
                 if needs_direct_blit {
                     let rotate_180 = render_rotation == 180;
-                    // Only mirror into RetainedScene when hardware Y4 fallback
-                    // might need canonical scene pixels after submission; normal
-                    // monochrome page turns stream straight to /dev/fb0 in one pass.
-                    let needs_canonical_scene =
-                        frame_buffer.current_dithering_status().hardware_y4_requested;
-                    let valid = if needs_canonical_scene {
-                        scene.write_direct_gray(
-                            frame.pixels.as_ref().as_ref(),
-                            frame.width,
-                            frame.height,
-                            panel_width,
-                            panel_height,
-                            frame.paper,
-                            rotate_180,
-                        )
-                    } else {
-                        let expected = (frame.width as usize).saturating_mul(frame.height as usize);
-                        frame.width > 0
-                            && frame.height > 0
-                            && frame.pixels.as_ref().as_ref().len() >= expected
-                    };
+                    // Stream straight to /dev/fb0 in one pass without mirroring
+                    // 4.4 MiB into RetainedScene; even if hardware Y4 is active,
+                    // `frame.pixels` is immutable and serves directly as the
+                    // fallback source if Y4 is rejected.
+                    let expected = (frame.width as usize).saturating_mul(frame.height as usize);
+                    let valid = frame.width > 0
+                        && frame.height > 0
+                        && frame.pixels.as_ref().as_ref().len() >= expected;
                     if valid {
                         did_draw = true;
                         dirty_region = Some(PhysicalRect {
@@ -1247,9 +1234,7 @@ impl Platform for KindlePlatform {
                         direct_gray_active = true;
                         direct_gray_drawn_gen = Some(frame.generation);
                         handled_direct = true;
-                        if !needs_canonical_scene {
-                            direct_write_frame = Some((frame, rotate_180));
-                        }
+                        direct_write_frame = Some((frame, rotate_180));
                     }
                 } else if direct_gray_active {
                     // Direct Gray8 frame is already current on screen; avoid letting
@@ -1357,7 +1342,46 @@ impl Platform for KindlePlatform {
             }
             let settle_elapsed = settle_started.map_or(Duration::ZERO, |start| start.elapsed());
             let write_started = measure_frame.then(Instant::now);
-            let written = if let Some((frame, rotate_180)) = direct_write_frame.as_ref() {
+            let written = if let Some((fb_bytes, fb_stride, fb_inverted)) =
+                frame_buffer.native_gray8_surface_mut()
+            {
+                if let Some((frame, rotate_180)) = direct_write_frame.as_ref() {
+                    gray_renderer
+                        .write_direct_gray_frame_native(
+                            frame.pixels.as_ref().as_ref(),
+                            frame.width,
+                            frame.height,
+                            (panel_width, panel_height),
+                            frame.paper,
+                            *rotate_180,
+                            output_mode,
+                            fb_bytes,
+                            fb_stride,
+                            fb_inverted,
+                        )
+                        .unwrap_or_else(|| {
+                            gray_renderer.write_scene_frame_native(
+                                scene.pixels(),
+                                (panel_width, panel_height),
+                                dirty_region,
+                                output_mode,
+                                fb_bytes,
+                                fb_stride,
+                                fb_inverted,
+                            )
+                        })
+                } else {
+                    gray_renderer.write_scene_frame_native(
+                        scene.pixels(),
+                        (panel_width, panel_height),
+                        dirty_region,
+                        output_mode,
+                        fb_bytes,
+                        fb_stride,
+                        fb_inverted,
+                    )
+                }
+            } else if let Some((frame, rotate_180)) = direct_write_frame.as_ref() {
                 gray_renderer
                     .write_direct_gray_frame(
                         frame.pixels.as_ref().as_ref(),
@@ -1427,6 +1451,17 @@ impl Platform for KindlePlatform {
             let mut submitted_waveform = RefreshWaveform::Gc16;
             let mut submitted_flashing = true;
             let mut submitted_rect = written.region;
+            let fallback_pixels = if let Some((frame, rotate_180)) = direct_write_frame.as_ref() {
+                FallbackPixels::DirectGray {
+                    src: frame.pixels.as_ref().as_ref(),
+                    width: frame.width,
+                    height: frame.height,
+                    paper: frame.paper,
+                    rotate_180: *rotate_180,
+                }
+            } else {
+                FallbackPixels::Scene(scene.pixels())
+            };
             let submission = if sleep_token.is_some() {
                 Some(
                     frame_buffer
@@ -1463,7 +1498,7 @@ impl Platform for KindlePlatform {
                 submitted_rect = Some(refresh.region);
                 Some(
                     frame_buffer
-                        .refresh_planned_scene(refresh, scene.pixels(), output_mode)
+                        .refresh_planned_scene(refresh, fallback_pixels, output_mode)
                         .map_err(|error| {
                             PlatformError::Other(format!(
                                 "initial fast DU framebuffer refresh was rejected: {error}"
@@ -1473,7 +1508,7 @@ impl Platform for KindlePlatform {
             } else if rotation_changed || written.mode_changed || force_full {
                 Some(
                     frame_buffer
-                        .refresh_full_scene_checked(scene.pixels(), output_mode)
+                        .refresh_full_scene_checked(fallback_pixels, output_mode)
                         .map(|_| ())
                         .map_err(|error| {
                             PlatformError::Other(format!(
@@ -1503,7 +1538,7 @@ impl Platform for KindlePlatform {
                 submitted_rect = Some(refresh.region);
                 Some(
                     frame_buffer
-                        .refresh_planned_scene(refresh, scene.pixels(), output_mode)
+                        .refresh_planned_scene(refresh, fallback_pixels, output_mode)
                         .map_err(|error| {
                             PlatformError::Other(format!(
                                 "framebuffer refresh was rejected: {error}"

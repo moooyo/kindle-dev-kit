@@ -23,9 +23,12 @@ pub struct FrameRenderSpec {
 }
 
 /// Immutable pre-rendered grayscale frame matching an exact [`FrameRenderSpec`].
+///
+/// Backed by `Arc<Vec<u8>>` so producers can hand off a rendered pixel buffer
+/// without the full-frame copy that `Arc::from(Vec<u8>)` incurs.
 #[derive(Clone, Debug)]
 pub struct PreRenderedGrayFrame {
-    pub pixels: Arc<[u8]>,
+    pub pixels: Arc<Vec<u8>>,
     pub spec: FrameRenderSpec,
     pub paper_gray: u8,
 }
@@ -398,25 +401,73 @@ impl GrayMode {
 
     #[inline]
     pub fn transform_gray_span_rev(self, dst: &mut [u8], src: &[u8]) {
+        debug_assert_eq!(dst.len(), src.len());
+        let n = src.len();
+        let chunks = n / 16;
         match (self.dark_mode, self.black_and_white) {
             (false, false) => {
-                for (d, &v) in dst.iter_mut().zip(src.iter().rev()) {
-                    *d = v;
+                for i in 0..chunks {
+                    let s_start = n - (i + 1) * 16;
+                    let d_start = i * 16;
+                    let mut block = [0u8; 16];
+                    block.copy_from_slice(&src[s_start..s_start + 16]);
+                    block.reverse();
+                    dst[d_start..d_start + 16].copy_from_slice(&block);
+                }
+                let rem = n - chunks * 16;
+                for i in 0..rem {
+                    dst[chunks * 16 + i] = src[rem - 1 - i];
                 }
             }
             (true, false) => {
-                for (d, &v) in dst.iter_mut().zip(src.iter().rev()) {
-                    *d = !v;
+                for i in 0..chunks {
+                    let s_start = n - (i + 1) * 16;
+                    let d_start = i * 16;
+                    let mut block = [0u8; 16];
+                    block.copy_from_slice(&src[s_start..s_start + 16]);
+                    block.reverse();
+                    for b in &mut block {
+                        *b = !*b;
+                    }
+                    dst[d_start..d_start + 16].copy_from_slice(&block);
+                }
+                let rem = n - chunks * 16;
+                for i in 0..rem {
+                    dst[chunks * 16 + i] = !src[rem - 1 - i];
                 }
             }
             (false, true) => {
-                for (d, &v) in dst.iter_mut().zip(src.iter().rev()) {
-                    *d = ((v as i8) >> 7) as u8;
+                for i in 0..chunks {
+                    let s_start = n - (i + 1) * 16;
+                    let d_start = i * 16;
+                    let mut block = [0u8; 16];
+                    block.copy_from_slice(&src[s_start..s_start + 16]);
+                    block.reverse();
+                    for b in &mut block {
+                        *b = ((*b as i8) >> 7) as u8;
+                    }
+                    dst[d_start..d_start + 16].copy_from_slice(&block);
+                }
+                let rem = n - chunks * 16;
+                for i in 0..rem {
+                    dst[chunks * 16 + i] = ((src[rem - 1 - i] as i8) >> 7) as u8;
                 }
             }
             (true, true) => {
-                for (d, &v) in dst.iter_mut().zip(src.iter().rev()) {
-                    *d = !(((v as i8) >> 7) as u8);
+                for i in 0..chunks {
+                    let s_start = n - (i + 1) * 16;
+                    let d_start = i * 16;
+                    let mut block = [0u8; 16];
+                    block.copy_from_slice(&src[s_start..s_start + 16]);
+                    block.reverse();
+                    for b in &mut block {
+                        *b = !(((*b as i8) >> 7) as u8);
+                    }
+                    dst[d_start..d_start + 16].copy_from_slice(&block);
+                }
+                let rem = n - chunks * 16;
+                for i in 0..rem {
+                    dst[chunks * 16 + i] = !(((src[rem - 1 - i] as i8) >> 7) as u8);
                 }
             }
         }

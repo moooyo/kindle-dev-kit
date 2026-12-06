@@ -163,7 +163,7 @@ fn hardware_payload_keeps_every_gray8_input_for_gray_and_rgb_scenes() {
                         WAVEFORM_MODE_DU,
                         UPDATE_MODE_PARTIAL,
                         Some(FallbackScene {
-                            pixels: scene,
+                            pixels: scene.into(),
                             mode,
                         }),
                         |variant, region, waveform, _, marker, y4| {
@@ -292,7 +292,7 @@ fn explicit_rejection_fences_then_rewrites_the_canonical_scene_with_a_fresh_mark
                         WAVEFORM_MODE_GC16,
                         UPDATE_MODE_PARTIAL,
                         Some(FallbackScene {
-                            pixels: scene,
+                            pixels: scene.into(),
                             mode,
                         }),
                         |variant, region, waveform, update_mode, marker, y4| {
@@ -408,7 +408,7 @@ fn assert_future_scene_is_blocked(framebuffer: &mut Framebuffer, handle: &Dither
     assert!(
         framebuffer
             .rewrite_software_scene(FallbackScene {
-                pixels: ScenePixels::Rgb(&scene),
+                pixels: ScenePixels::Rgb(&scene).into(),
                 mode: GrayMode::default(),
             })
             .is_err()
@@ -485,7 +485,7 @@ fn a_failed_fallback_barrier_preserves_raw_pixels_and_the_preceding_marker() {
                 WAVEFORM_MODE_GC16,
                 UPDATE_MODE_PARTIAL,
                 Some(FallbackScene {
-                    pixels: ScenePixels::Rgb(&scene),
+                    pixels: ScenePixels::Rgb(&scene).into(),
                     mode: GrayMode::default()
                 }),
                 |_, _, _, _, marker, y4| {
@@ -583,7 +583,7 @@ fn a_rejected_mtk_abi_only_probes_other_abis_after_canonical_software_conversion
             WAVEFORM_MODE_GC16,
             UPDATE_MODE_PARTIAL,
             Some(FallbackScene {
-                pixels: ScenePixels::Rgb(&scene),
+                pixels: ScenePixels::Rgb(&scene).into(),
                 mode: GrayMode::default(),
             }),
             |variant, _, waveform, _, marker, y4| {
@@ -628,7 +628,7 @@ fn fallback_abi_probing_stops_at_uncertain_delivery() {
                     WAVEFORM_MODE_GC16,
                     UPDATE_MODE_PARTIAL,
                     Some(FallbackScene {
-                        pixels: ScenePixels::Rgb(&scene),
+                        pixels: ScenePixels::Rgb(&scene).into(),
                         mode: GrayMode::default()
                     }),
                     |variant, _, _, _, marker, y4| {
@@ -764,4 +764,56 @@ fn bilevel_mode_keeps_the_existing_fast_waveform_without_y4() {
         )
         .unwrap();
     assert!(handle.hardware_y4_available());
+}
+
+#[test]
+fn direct_gray_fallback_rewrite_matches_retained_scene_across_rotation_and_polarity() {
+    let (pw, ph, stride) = (7u32, 5u32, 11usize);
+    let (sw, sh, paper) = (4u32, 2u32, 0xeeu8);
+    let src: Vec<u8> = (0..(sw * sh) as usize)
+        .map(|i| ((i * 41 + 17) % 256) as u8)
+        .collect();
+    for rotate_180 in [false, true] {
+        for dark_mode in [false, true] {
+            for native_inverted in [false, true] {
+                let mode = GrayMode {
+                    dark_mode,
+                    black_and_white: false,
+                };
+                let mut scene = crate::gray_target::RetainedScene::new((pw * ph) as usize, true);
+                assert!(scene.write_direct_gray(&src, sw, sh, pw, ph, paper, rotate_180));
+
+                let fb_scene =
+                    Framebuffer::memory_for_test(pw, ph, stride, 1, SENTINEL).unwrap();
+                fb_scene.inverted_gray8.set(native_inverted);
+                fb_scene
+                    .rewrite_software_scene(FallbackScene {
+                        pixels: scene.pixels().into(),
+                        mode,
+                    })
+                    .unwrap();
+
+                let fb_direct =
+                    Framebuffer::memory_for_test(pw, ph, stride, 1, SENTINEL).unwrap();
+                fb_direct.inverted_gray8.set(native_inverted);
+                fb_direct
+                    .rewrite_software_scene(FallbackScene {
+                        pixels: FallbackPixels::DirectGray {
+                            src: &src,
+                            width: sw,
+                            height: sh,
+                            paper,
+                            rotate_180,
+                        },
+                        mode,
+                    })
+                    .unwrap();
+
+                assert_eq!(
+                    fb_scene.mapped_bytes_for_test(),
+                    fb_direct.mapped_bytes_for_test()
+                );
+            }
+        }
+    }
 }

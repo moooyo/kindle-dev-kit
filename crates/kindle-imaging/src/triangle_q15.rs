@@ -125,29 +125,73 @@ fn write_vertical_row(
     src_stride: usize,
     src_start: usize,
     weights: &[u16],
+    acc: &mut [u32],
     dst_q7: &mut [u16],
 ) {
     let width = dst_q7.len();
-    if weights.len() == 1 {
-        let row = &src[src_start..src_start + width];
-        for (d, &p) in dst_q7.iter_mut().zip(row) {
-            *d = u16::from(p) << 7;
+    match weights {
+        [w0] => {
+            let row = &src[src_start..src_start + width];
+            let w0 = u32::from(*w0);
+            if w0 == Q15_SCALE {
+                for (d, &p) in dst_q7.iter_mut().zip(row) {
+                    *d = u16::from(p) << 7;
+                }
+            } else {
+                for (d, &p) in dst_q7.iter_mut().zip(row) {
+                    *d = ((u32::from(p) * w0 + VERT_ROUND) >> VERT_SHIFT) as u16;
+                }
+            }
         }
-        return;
-    }
-    let mut acc = vec![0u32; width];
-    for (tap, &w) in weights.iter().enumerate() {
-        if w == 0 {
-            continue;
+        [w0, w1] => {
+            let r0 = &src[src_start..src_start + width];
+            let r1 = &src[src_start + src_stride..src_start + src_stride + width];
+            let (w0, w1) = (u32::from(*w0), u32::from(*w1));
+            for ((d, &p0), &p1) in dst_q7.iter_mut().zip(r0).zip(r1) {
+                *d = ((u32::from(p0) * w0 + u32::from(p1) * w1 + VERT_ROUND) >> VERT_SHIFT) as u16;
+            }
         }
-        let w32 = u32::from(w);
-        let row = &src[src_start + tap * src_stride..src_start + tap * src_stride + width];
-        for (a, &p) in acc.iter_mut().zip(row) {
-            *a += u32::from(p) * w32;
+        [w0, w1, w2] => {
+            let r0 = &src[src_start..src_start + width];
+            let r1 = &src[src_start + src_stride..src_start + src_stride + width];
+            let r2 = &src[src_start + 2 * src_stride..src_start + 2 * src_stride + width];
+            let (w0, w1, w2) = (u32::from(*w0), u32::from(*w1), u32::from(*w2));
+            for (((d, &p0), &p1), &p2) in dst_q7.iter_mut().zip(r0).zip(r1).zip(r2) {
+                *d = ((u32::from(p0) * w0
+                    + u32::from(p1) * w1
+                    + u32::from(p2) * w2
+                    + VERT_ROUND)
+                    >> VERT_SHIFT) as u16;
+            }
         }
-    }
-    for (d, a) in dst_q7.iter_mut().zip(acc) {
-        *d = ((a + VERT_ROUND) >> VERT_SHIFT) as u16;
+        _ => {
+            let mut initialized = false;
+            for (tap, &w) in weights.iter().enumerate() {
+                if w == 0 {
+                    continue;
+                }
+                let w32 = u32::from(w);
+                let row =
+                    &src[src_start + tap * src_stride..src_start + tap * src_stride + width];
+                if !initialized {
+                    for (a, &p) in acc.iter_mut().zip(row) {
+                        *a = u32::from(p) * w32;
+                    }
+                    initialized = true;
+                } else {
+                    for (a, &p) in acc.iter_mut().zip(row) {
+                        *a += u32::from(p) * w32;
+                    }
+                }
+            }
+            if !initialized {
+                dst_q7.fill(0);
+            } else {
+                for (d, &a) in dst_q7.iter_mut().zip(acc.iter()) {
+                    *d = ((a + VERT_ROUND) >> VERT_SHIFT) as u16;
+                }
+            }
+        }
     }
 }
 
@@ -251,10 +295,13 @@ pub fn resize_gray_triangle_q15_fused<E>(
     let vertical = Axis::new(crop.height, dst_height);
     let horizontal = Axis::new(crop.width, dst_width);
 
+    let max_h_taps = (horizontal.support.ceil() as usize)
+        .saturating_mul(2)
+        .saturating_add(2);
     let mut h_taps = Vec::with_capacity(dw);
-    let mut h_weights = Vec::new();
-    let mut w_tmp = Vec::new();
-    let mut f_scratch = Vec::new();
+    let mut h_weights = Vec::with_capacity(dw.saturating_mul(max_h_taps.min(8)));
+    let mut w_tmp = Vec::with_capacity(max_h_taps);
+    let mut f_scratch = Vec::with_capacity(max_h_taps);
     for x in 0..dst_width {
         if x % 256 == 0 {
             check_cancel().map_err(Err)?;
@@ -270,6 +317,7 @@ pub fn resize_gray_triangle_q15_fused<E>(
     }
 
     let mut v_row = vec![0u16; cw];
+    let mut v_acc = Vec::new();
     let mut out_row = vec![0u8; dw];
     for y in 0..dst_height {
         if y % CANCEL_ROW_STRIDE == 0 {
@@ -277,15 +325,32 @@ pub fn resize_gray_triangle_q15_fused<E>(
         }
         let first = vertical.weights(y, &mut w_tmp, &mut f_scratch);
         let src_start = (crop_y + first) * stride + crop_x;
-        write_vertical_row(src, stride, src_start, &w_tmp, &mut v_row);
+        if w_tmp.len() > 3 && v_acc.len() < cw {
+            v_acc.resize(cw, 0);
+        }
+        write_vertical_row(src, stride, src_start, &w_tmp, &mut v_acc, &mut v_row);
 
         for (out_px, tap) in out_row.iter_mut().zip(&h_taps) {
             let weights = &h_weights[tap.offset..tap.offset + tap.len];
             let samples = &v_row[tap.first..tap.first + tap.len];
-            let mut total = 0u32;
-            for (&s, &w) in samples.iter().zip(weights) {
-                total += u32::from(s) * u32::from(w);
-            }
+            let total = match (samples, weights) {
+                ([s0], [w0]) => u32::from(*s0) * u32::from(*w0),
+                ([s0, s1], [w0, w1]) => {
+                    u32::from(*s0) * u32::from(*w0) + u32::from(*s1) * u32::from(*w1)
+                }
+                ([s0, s1, s2], [w0, w1, w2]) => {
+                    u32::from(*s0) * u32::from(*w0)
+                        + u32::from(*s1) * u32::from(*w1)
+                        + u32::from(*s2) * u32::from(*w2)
+                }
+                _ => {
+                    let mut sum = 0u32;
+                    for (&s, &w) in samples.iter().zip(weights) {
+                        sum += u32::from(s) * u32::from(w);
+                    }
+                    sum
+                }
+            };
             *out_px = finish_horizontal_u8(total);
         }
         on_row(y as usize, &out_row);

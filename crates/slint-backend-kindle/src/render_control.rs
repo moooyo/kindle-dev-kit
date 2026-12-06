@@ -30,20 +30,12 @@ pub struct DirectGrayFrame {
     pub generation: u64,
 }
 
-struct SharedGraySlice(Arc<[u8]>);
-
-impl AsRef<[u8]> for SharedGraySlice {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
 impl DirectGrayFrame {
     /// Zero-copy bridge from an offscreen [`kindle_hw::PreRenderedGrayFrame`]
     /// onto the direct EPDC grayscale fast path.
     pub fn from_prerendered(frame: &kindle_hw::PreRenderedGrayFrame, generation: u64) -> Self {
         Self {
-            pixels: Arc::new(SharedGraySlice(frame.pixels.clone())),
+            pixels: frame.pixels.clone(),
             width: frame.spec.width,
             height: frame.spec.height,
             paper: frame.paper_gray,
@@ -343,25 +335,73 @@ impl GrayMode {
 
     #[inline]
     fn transform_gray_span_rev(self, dst: &mut [u8], src: &[u8]) {
+        debug_assert_eq!(dst.len(), src.len());
+        let n = src.len();
+        let chunks = n / 16;
         match (self.dark_mode, self.black_and_white) {
             (false, false) => {
-                for (d, &v) in dst.iter_mut().zip(src.iter().rev()) {
-                    *d = v;
+                for i in 0..chunks {
+                    let s_start = n - (i + 1) * 16;
+                    let d_start = i * 16;
+                    let mut block = [0u8; 16];
+                    block.copy_from_slice(&src[s_start..s_start + 16]);
+                    block.reverse();
+                    dst[d_start..d_start + 16].copy_from_slice(&block);
+                }
+                let rem = n - chunks * 16;
+                for i in 0..rem {
+                    dst[chunks * 16 + i] = src[rem - 1 - i];
                 }
             }
             (true, false) => {
-                for (d, &v) in dst.iter_mut().zip(src.iter().rev()) {
-                    *d = !v;
+                for i in 0..chunks {
+                    let s_start = n - (i + 1) * 16;
+                    let d_start = i * 16;
+                    let mut block = [0u8; 16];
+                    block.copy_from_slice(&src[s_start..s_start + 16]);
+                    block.reverse();
+                    for b in &mut block {
+                        *b = !*b;
+                    }
+                    dst[d_start..d_start + 16].copy_from_slice(&block);
+                }
+                let rem = n - chunks * 16;
+                for i in 0..rem {
+                    dst[chunks * 16 + i] = !src[rem - 1 - i];
                 }
             }
             (false, true) => {
-                for (d, &v) in dst.iter_mut().zip(src.iter().rev()) {
-                    *d = ((v as i8) >> 7) as u8;
+                for i in 0..chunks {
+                    let s_start = n - (i + 1) * 16;
+                    let d_start = i * 16;
+                    let mut block = [0u8; 16];
+                    block.copy_from_slice(&src[s_start..s_start + 16]);
+                    block.reverse();
+                    for b in &mut block {
+                        *b = ((*b as i8) >> 7) as u8;
+                    }
+                    dst[d_start..d_start + 16].copy_from_slice(&block);
+                }
+                let rem = n - chunks * 16;
+                for i in 0..rem {
+                    dst[chunks * 16 + i] = ((src[rem - 1 - i] as i8) >> 7) as u8;
                 }
             }
             (true, true) => {
-                for (d, &v) in dst.iter_mut().zip(src.iter().rev()) {
-                    *d = !(((v as i8) >> 7) as u8);
+                for i in 0..chunks {
+                    let s_start = n - (i + 1) * 16;
+                    let d_start = i * 16;
+                    let mut block = [0u8; 16];
+                    block.copy_from_slice(&src[s_start..s_start + 16]);
+                    block.reverse();
+                    for b in &mut block {
+                        *b = !(((*b as i8) >> 7) as u8);
+                    }
+                    dst[d_start..d_start + 16].copy_from_slice(&block);
+                }
+                let rem = n - chunks * 16;
+                for i in 0..rem {
+                    dst[chunks * 16 + i] = !(((src[rem - 1 - i] as i8) >> 7) as u8);
                 }
             }
         }
@@ -570,6 +610,155 @@ impl GrayRenderer {
             }),
             mode_changed,
         })
+    }
+
+    /// Single-pass fused direct write into a native 8-bit framebuffer mapping,
+    /// combining `mode.dark_mode` with hardware `Y8INV` polarity so `dark_mode`
+    /// on an inverted panel copies directly without double inversion or an
+    /// intermediate scanline buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_direct_gray_frame_native(
+        &mut self,
+        src: &[u8],
+        src_w: u32,
+        src_h: u32,
+        panel: (u32, u32),
+        paper: u8,
+        rotate_180: bool,
+        mode: GrayMode,
+        fb: &mut [u8],
+        stride: usize,
+        fb_inverted_gray8: bool,
+    ) -> Option<FrameWrite> {
+        let (sw, sh, pw, ph) = (
+            src_w as usize,
+            src_h as usize,
+            panel.0 as usize,
+            panel.1 as usize,
+        );
+        if sw == 0
+            || sh == 0
+            || sw > pw
+            || sh > ph
+            || stride < pw
+            || src.len() < sw * sh
+            || fb.len() < stride * ph
+        {
+            return None;
+        }
+        let mode_changed = mode != self.applied_mode;
+        let effective = GrayMode {
+            dark_mode: mode.dark_mode ^ fb_inverted_gray8,
+            black_and_white: mode.black_and_white,
+        };
+        let paper_native = effective.grayscale(paper);
+        let x0 = (pw - sw) / 2;
+        let y0 = (ph - sh) / 2;
+        let right_margin = pw - x0 - sw;
+
+        let top_end = if !rotate_180 { y0 } else { ph - y0 - sh };
+        let bottom_start = if !rotate_180 { y0 + sh } else { ph - y0 };
+        for row in 0..top_end {
+            let off = row * stride;
+            fb[off..off + pw].fill(paper_native);
+        }
+        for row in bottom_start..ph {
+            let off = row * stride;
+            fb[off..off + pw].fill(paper_native);
+        }
+        let left_pad = if !rotate_180 { x0 } else { right_margin };
+        let right_start = left_pad + sw;
+        for row in 0..sh {
+            let dst_y = if !rotate_180 {
+                y0 + row
+            } else {
+                ph - 1 - (y0 + row)
+            };
+            let dst_row = &mut fb[dst_y * stride..dst_y * stride + pw];
+            let src_row = &src[row * sw..(row + 1) * sw];
+            if left_pad > 0 {
+                dst_row[..left_pad].fill(paper_native);
+            }
+            if !rotate_180 {
+                effective.transform_gray_span(&mut dst_row[left_pad..right_start], src_row);
+            } else {
+                effective.transform_gray_span_rev(&mut dst_row[left_pad..right_start], src_row);
+            }
+            if right_start < pw {
+                dst_row[right_start..pw].fill(paper_native);
+            }
+        }
+
+        self.applied_mode = mode;
+        Some(FrameWrite {
+            region: Some(PhysicalRect {
+                x: 0,
+                y: 0,
+                width: panel.0,
+                height: panel.1,
+            }),
+            mode_changed,
+        })
+    }
+
+    /// Single-pass fused write from a retained `ScenePixels` into a native
+    /// 8-bit framebuffer mapping, composing `mode.dark_mode` with `Y8INV`
+    /// polarity directly into the mapped rows without bouncing through `self.line`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_scene_frame_native(
+        &mut self,
+        scene: ScenePixels<'_>,
+        panel: (u32, u32),
+        dirty: Option<PhysicalRect>,
+        mode: GrayMode,
+        fb: &mut [u8],
+        stride: usize,
+        fb_inverted_gray8: bool,
+    ) -> FrameWrite {
+        let mode_changed = mode != self.applied_mode;
+        let region = if mode_changed {
+            Some(PhysicalRect {
+                x: 0,
+                y: 0,
+                width: panel.0,
+                height: panel.1,
+            })
+        } else {
+            dirty.and_then(|dirty| clip(dirty, panel))
+        };
+        if let Some(region) = region {
+            let width = panel.0 as usize;
+            let x = region.x as usize;
+            let y = region.y as usize;
+            let span = region.width as usize;
+            let effective = GrayMode {
+                dark_mode: mode.dark_mode ^ fb_inverted_gray8,
+                black_and_white: mode.black_and_white,
+            };
+            for row in y..y + region.height as usize {
+                let start = row * width + x;
+                let dst_off = row * stride + x;
+                let dst = &mut fb[dst_off..dst_off + span];
+                match scene {
+                    ScenePixels::Gray(gray) => {
+                        effective.transform_gray_span(
+                            dst,
+                            Gray8Pixel::as_u8_slice(&gray[start..start + span]),
+                        );
+                    }
+                    ScenePixels::Rgb(rgb) => {
+                        for (destination, source) in dst.iter_mut().zip(&rgb[start..start + span]) {
+                            *destination = effective.pixel(*source);
+                        }
+                    }
+                }
+            }
+        }
+        self.applied_mode = mode;
+        FrameWrite {
+            region,
+            mode_changed,
+        }
     }
 }
 
@@ -964,7 +1153,7 @@ mod tests {
         *handle.current_frame_spec.lock().unwrap() = Some(spec);
         assert_eq!(handle.current_frame_spec(), Some(spec));
         let frame = Arc::new(PreRenderedGrayFrame {
-            pixels: Arc::from(vec![0xFFu8; 32]),
+            pixels: Arc::new(vec![0xFFu8; 32]),
             spec,
             paper_gray: 0xFF,
         });
@@ -1080,6 +1269,97 @@ mod tests {
                 assert_eq!(scalar, expected);
                 assert_eq!(forward, expected);
                 assert_eq!(reversed, expected_rev);
+            }
+        }
+    }
+
+    #[test]
+    fn fused_native_gray8_writes_match_canonical_plus_polarity_across_all_modes() {
+        for (sw, sh, pw, ph, paper) in [
+            (21u32, 7u32, 21u32, 7u32, 0xffu8),
+            (19, 4, 25, 6, 0xee),
+            (4, 2, 7, 5, 0x11),
+        ] {
+            let src: Vec<u8> = (0..(sw * sh) as usize)
+                .map(|i| ((i * 53 + 19) % 256) as u8)
+                .collect();
+            for rotate_180 in [false, true] {
+                for dark_mode in [false, true] {
+                    for black_and_white in [false, true] {
+                        for fb_inverted in [false, true] {
+                            let mode = GrayMode {
+                                dark_mode,
+                                black_and_white,
+                            };
+                            let mut ref_panel = Panel::new(pw as usize, ph as usize);
+                            let mut ref_renderer =
+                                GrayRenderer::new(pw as usize, GrayMode::default());
+                            let ref_out = ref_renderer
+                                .write_direct_gray_frame(
+                                    &src,
+                                    sw,
+                                    sh,
+                                    (pw, ph),
+                                    paper,
+                                    rotate_180,
+                                    mode,
+                                    |row, columns, pixels| {
+                                        let start = row * ref_panel.stride + columns.start;
+                                        for (d, &v) in ref_panel.bytes
+                                            [start..start + pixels.len()]
+                                            .iter_mut()
+                                            .zip(pixels)
+                                        {
+                                            *d = if fb_inverted { !v } else { v };
+                                        }
+                                    },
+                                )
+                                .unwrap();
+
+                            let mut native_panel = Panel::new(pw as usize, ph as usize);
+                            let mut native_renderer =
+                                GrayRenderer::new(pw as usize, GrayMode::default());
+                            let native_out = native_renderer
+                                .write_direct_gray_frame_native(
+                                    &src,
+                                    sw,
+                                    sh,
+                                    (pw, ph),
+                                    paper,
+                                    rotate_180,
+                                    mode,
+                                    &mut native_panel.bytes,
+                                    native_panel.stride,
+                                    fb_inverted,
+                                )
+                                .unwrap();
+                            assert_eq!(ref_out.region, native_out.region);
+                            assert_eq!(ref_out.mode_changed, native_out.mode_changed);
+                            assert_eq!(ref_panel.bytes, native_panel.bytes);
+                            native_panel.assert_padding_untouched();
+
+                            // Verify write_scene_frame_native matches RetainedScene + polarity.
+                            let mut scene = RetainedScene::new((pw * ph) as usize, true);
+                            assert!(scene.write_direct_gray(
+                                &src, sw, sh, pw, ph, paper, rotate_180
+                            ));
+                            let mut scene_panel = Panel::new(pw as usize, ph as usize);
+                            let mut scene_renderer =
+                                GrayRenderer::new(pw as usize, GrayMode::default());
+                            scene_renderer.write_scene_frame_native(
+                                scene.pixels(),
+                                (pw, ph),
+                                full(pw, ph),
+                                mode,
+                                &mut scene_panel.bytes,
+                                scene_panel.stride,
+                                fb_inverted,
+                            );
+                            assert_eq!(ref_panel.bytes, scene_panel.bytes);
+                            scene_panel.assert_padding_untouched();
+                        }
+                    }
+                }
             }
         }
     }

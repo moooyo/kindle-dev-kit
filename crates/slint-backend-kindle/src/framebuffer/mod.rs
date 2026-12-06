@@ -308,8 +308,26 @@ struct AcceptedDithering {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum FallbackPixels<'a> {
+    Scene(ScenePixels<'a>),
+    DirectGray {
+        src: &'a [u8],
+        width: u32,
+        height: u32,
+        paper: u8,
+        rotate_180: bool,
+    },
+}
+
+impl<'a> From<ScenePixels<'a>> for FallbackPixels<'a> {
+    fn from(scene: ScenePixels<'a>) -> Self {
+        Self::Scene(scene)
+    }
+}
+
+#[derive(Clone, Copy)]
 struct FallbackScene<'a> {
-    pixels: ScenePixels<'a>,
+    pixels: FallbackPixels<'a>,
     mode: GrayMode,
 }
 
@@ -609,6 +627,22 @@ impl Framebuffer {
 
     pub(crate) fn set_inverted_gray8_override(&self, inverted: bool) {
         self.inverted_gray8.set(inverted);
+    }
+
+    /// Expose the mapped 8-bit grayscale surface directly when no per-pixel
+    /// software dithering fallback is active, allowing fused polarity/mode
+    /// transforms straight into `/dev/fb0` without an intermediate line buffer.
+    pub(crate) fn native_gray8_surface_mut(&mut self) -> Option<(&mut [u8], usize, bool)> {
+        if self.dithering_delivery_failure.get().is_some()
+            || self.bytes_per_pixel != 1
+            || self.software_dither_active()
+        {
+            return None;
+        }
+        self.mapped_software_dithered.set(false);
+        // SAFETY: The event loop exclusively owns `self.map` for `self.len` bytes.
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.map, self.len) };
+        Some((slice, self.stride, self.inverted_gray8.get()))
     }
 
     /// Encode a horizontal span of canonical grayscale into the mmap at row `y`.
@@ -920,43 +954,124 @@ impl Framebuffer {
         Ok(receipt)
     }
 
-    /// Rebuild from the canonical retained scene after the accepted-update
-    /// fence. Neither night mode nor native Y8INV is applied to an old output.
+    /// Rebuild from the canonical retained scene (or an immutable direct Gray8
+    /// frame) after the accepted-update fence. Neither night mode nor native
+    /// Y8INV is applied to an old output.
     fn rewrite_software_scene(&self, scene: FallbackScene<'_>) -> io::Result<()> {
         self.require_known_dithering_delivery()?;
-        let expected = self.width as usize * self.height as usize;
-        let actual = match scene.pixels {
-            ScenePixels::Gray(pixels) => pixels.len(),
-            ScenePixels::Rgb(pixels) => pixels.len(),
-        };
-        if actual != expected {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the canonical display scene has the wrong geometry",
-            ));
-        }
         let width = self.width as usize;
-        for y in 0..self.height as usize {
-            for x in 0..width {
-                let index = y * width + x;
-                let gray = match scene.pixels {
-                    ScenePixels::Gray(pixels) => scene.mode.grayscale(pixels[index].value()),
-                    ScenePixels::Rgb(pixels) => scene.mode.pixel(pixels[index]),
-                };
-                let gray = software_gray(gray, x, y);
-                let offset = y * self.stride + x * self.bytes_per_pixel;
-                // SAFETY: Coordinates remain within the owned visible mapping.
-                // The preceding accepted scanout is settled; the event loop
-                // owns the mapping and no slice aliases these bounded writes.
-                unsafe {
-                    if self.bytes_per_pixel == 1 {
-                        *self.map.add(offset) = encode_native_gray(gray, self.inverted_gray8.get());
+        let height = self.height as usize;
+        let expected = width * height;
+        match scene.pixels {
+            FallbackPixels::Scene(ScenePixels::Gray(pixels)) => {
+                if pixels.len() != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the canonical display scene has the wrong geometry",
+                    ));
+                }
+            }
+            FallbackPixels::Scene(ScenePixels::Rgb(pixels)) => {
+                if pixels.len() != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the canonical display scene has the wrong geometry",
+                    ));
+                }
+            }
+            FallbackPixels::DirectGray {
+                src,
+                width: sw,
+                height: sh,
+                ..
+            } => {
+                let (sw, sh) = (sw as usize, sh as usize);
+                if sw == 0 || sh == 0 || sw > width || sh > height || src.len() < sw * sh {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "the direct grayscale fallback scene has the wrong geometry",
+                    ));
+                }
+            }
+        }
+        let inverted = self.inverted_gray8.get();
+        match scene.pixels {
+            FallbackPixels::Scene(pixels) => {
+                for y in 0..height {
+                    for x in 0..width {
+                        let index = y * width + x;
+                        let gray = match pixels {
+                            ScenePixels::Gray(pixels) => scene.mode.grayscale(pixels[index].value()),
+                            ScenePixels::Rgb(pixels) => scene.mode.pixel(pixels[index]),
+                        };
+                        let gray = software_gray(gray, x, y);
+                        let offset = y * self.stride + x * self.bytes_per_pixel;
+                        // SAFETY: Coordinates remain within the owned visible mapping.
+                        unsafe {
+                            if self.bytes_per_pixel == 1 {
+                                *self.map.add(offset) = encode_native_gray(gray, inverted);
+                            } else {
+                                std::ptr::copy_nonoverlapping(
+                                    [gray, gray, gray, 0xff].as_ptr(),
+                                    self.map.add(offset),
+                                    4,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            FallbackPixels::DirectGray {
+                src,
+                width: sw,
+                height: sh,
+                paper,
+                rotate_180,
+            } => {
+                let (sw, sh) = (sw as usize, sh as usize);
+                let x0 = (width - sw) / 2;
+                let y0 = (height - sh) / 2;
+                let right_margin = width - x0 - sw;
+                let x_start = if !rotate_180 { x0 } else { right_margin };
+                let x_end = x_start + sw;
+                let y_start = if !rotate_180 { y0 } else { height - y0 - sh };
+                let y_end = y_start + sh;
+                for y in 0..height {
+                    let row_in_src = y >= y_start && y < y_end;
+                    let src_row = if row_in_src {
+                        if !rotate_180 {
+                            y - y0
+                        } else {
+                            (height - 1 - y) - y0
+                        }
                     } else {
-                        std::ptr::copy_nonoverlapping(
-                            [gray, gray, gray, 0xff].as_ptr(),
-                            self.map.add(offset),
-                            4,
-                        );
+                        0
+                    };
+                    for x in 0..width {
+                        let raw = if row_in_src && x >= x_start && x < x_end {
+                            let src_col = if !rotate_180 {
+                                x - x0
+                            } else {
+                                (sw - 1) - (x - right_margin)
+                            };
+                            src[src_row * sw + src_col]
+                        } else {
+                            paper
+                        };
+                        let gray = software_gray(scene.mode.grayscale(raw), x, y);
+                        let offset = y * self.stride + x * self.bytes_per_pixel;
+                        // SAFETY: Coordinates remain within the owned visible mapping.
+                        unsafe {
+                            if self.bytes_per_pixel == 1 {
+                                *self.map.add(offset) = encode_native_gray(gray, inverted);
+                            } else {
+                                std::ptr::copy_nonoverlapping(
+                                    [gray, gray, gray, 0xff].as_ptr(),
+                                    self.map.add(offset),
+                                    4,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1121,14 +1236,20 @@ impl Framebuffer {
         self.send_update_ioctl(MXCFB_SEND_UPDATE_ZELDA, &update)
     }
 
-    pub(crate) fn refresh_planned_scene(
+    pub(crate) fn refresh_planned_scene<'a>(
         &self,
         refresh: ResolvedRefresh,
-        pixels: ScenePixels<'_>,
+        pixels: impl Into<FallbackPixels<'a>>,
         mode: GrayMode,
     ) -> io::Result<()> {
-        self.refresh_planned_inner(refresh, Some(FallbackScene { pixels, mode }))
-            .map(|_| ())
+        self.refresh_planned_inner(
+            refresh,
+            Some(FallbackScene {
+                pixels: pixels.into(),
+                mode,
+            }),
+        )
+        .map(|_| ())
     }
 
     fn refresh_planned_inner(
@@ -1176,12 +1297,15 @@ impl Framebuffer {
         self.refresh_full_inner(None)
     }
 
-    pub(crate) fn refresh_full_scene_checked(
+    pub(crate) fn refresh_full_scene_checked<'a>(
         &self,
-        pixels: ScenePixels<'_>,
+        pixels: impl Into<FallbackPixels<'a>>,
         mode: GrayMode,
     ) -> io::Result<SubmittedUpdate<'_>> {
-        self.refresh_full_inner(Some(FallbackScene { pixels, mode }))
+        self.refresh_full_inner(Some(FallbackScene {
+            pixels: pixels.into(),
+            mode,
+        }))
     }
 
     fn refresh_full_inner(

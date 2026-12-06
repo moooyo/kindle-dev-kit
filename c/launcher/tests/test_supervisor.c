@@ -72,6 +72,41 @@ static void test_prepare_executable_mirror(void) {
     assert(kindle_sup_prepare_executable(&cfg, &res2));
     assert(res2.mirrored && !res2.copied_fresh);
 
+    /* With a valid KHOT0001 file pointing at an already-resident page,
+     * mincore(2) filtering skips redundant pread() copies on Linux. */
+    struct kindle_hp_stamp cached_stamp;
+    assert(kindle_hp_stat_file(res2.exec_path, &cached_stamp));
+    char hp_path[PATH_MAX];
+    assert(kindle_join_path(hp_path, dir, "hot-pages.v1"));
+    int hfd = open(hp_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    assert(hfd >= 0);
+    uint8_t krec[KINDLE_HP_HEADER_BYTES + KINDLE_HP_RUN_BYTES];
+    memset(krec, 0, sizeof(krec));
+    memcpy(krec, KINDLE_HP_MAGIC, 8);
+    uint64_t sz = cached_stamp.size;
+    uint64_t ms = (uint64_t)cached_stamp.mtime_sec;
+    uint64_t mn = (uint64_t)cached_stamp.mtime_nsec;
+    for (int i = 0; i < 8; ++i) {
+        krec[8 + i] = (uint8_t)((sz >> (i * 8)) & 0xFFU);
+        krec[16 + i] = (uint8_t)((ms >> (i * 8)) & 0xFFU);
+        krec[24 + i] = (uint8_t)((mn >> (i * 8)) & 0xFFU);
+    }
+    krec[36] = 1; /* run_count = 1 */
+    uint32_t run_len = (uint32_t)sz;
+    for (int i = 0; i < 4; ++i) {
+        krec[KINDLE_HP_HEADER_BYTES + 8 + i] = (uint8_t)((run_len >> (i * 8)) & 0xFFU);
+    }
+    assert(kindle_write_all_fd(hfd, krec, sizeof(krec)));
+    close(hfd);
+
+    struct kindle_sup_mirror_result res3;
+    assert(kindle_sup_prepare_executable(&cfg, &res3));
+    assert(res3.mirrored && !res3.copied_fresh);
+#if defined(__linux__)
+    assert(res3.hot_runs_loaded == 0 && res3.hot_bytes_read == 0);
+#endif
+
+    unlink(hp_path);
     char cached_bin[PATH_MAX];
     if (kindle_join_path(cached_bin, cache_dir, "demo-app")) unlink(cached_bin);
     rmdir(cache_dir);
