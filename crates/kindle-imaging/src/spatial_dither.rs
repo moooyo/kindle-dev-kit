@@ -3,7 +3,10 @@
 //!
 //! All modes emit strictly the 16 native Kindle grayscale codes (`0, 17, ..., 255`).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::ImagingError;
+use crate::parallel::stripe_workers;
 
 #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
 unsafe extern "C" {
@@ -301,9 +304,46 @@ pub fn apply_spatial_dither_with_cancel<E>(
     match algorithm {
         SpatialDither::Off => {
             const OFF_THRESH16: [u8; 16] = [9; 16];
-            for chunk in active.chunks_mut(WORK_BLOCK) {
-                check_cancel().map_err(Err)?;
-                quantize_row_in_place_with_thresholds(chunk, &OFF_THRESH16);
+            let workers = stripe_workers(length, height);
+            if workers <= 1 {
+                for chunk in active.chunks_mut(WORK_BLOCK) {
+                    check_cancel().map_err(Err)?;
+                    quantize_row_in_place_with_thresholds(chunk, &OFF_THRESH16);
+                }
+            } else {
+                let stripe_bytes =
+                    (length.div_ceil(workers)).div_ceil(WORK_BLOCK) * WORK_BLOCK;
+                let cancelled = AtomicBool::new(false);
+                let mut first_err: Option<E> = None;
+                std::thread::scope(|scope| {
+                    let take0 = stripe_bytes.min(active.len());
+                    let (s0, mut rest) = active.split_at_mut(take0);
+                    while !rest.is_empty() {
+                        let take = stripe_bytes.min(rest.len());
+                        let (si, next_rest) = rest.split_at_mut(take);
+                        rest = next_rest;
+                        let cancel_flag = &cancelled;
+                        scope.spawn(move || {
+                            for chunk in si.chunks_mut(WORK_BLOCK) {
+                                if cancel_flag.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                quantize_row_in_place_with_thresholds(chunk, &OFF_THRESH16);
+                            }
+                        });
+                    }
+                    for chunk in s0.chunks_mut(WORK_BLOCK) {
+                        if let Err(err) = check_cancel() {
+                            cancelled.store(true, Ordering::Relaxed);
+                            first_err = Some(err);
+                            break;
+                        }
+                        quantize_row_in_place_with_thresholds(chunk, &OFF_THRESH16);
+                    }
+                });
+                if let Some(err) = first_err {
+                    return Err(Err(err));
+                }
             }
         }
         SpatialDither::Bayer8 => {
@@ -316,12 +356,60 @@ pub fn apply_spatial_dither_with_cancel<E>(
                     row_thresh[y][x + 8] = t;
                 }
             }
-            for (y, row) in active.chunks_exact_mut(width).enumerate() {
-                let thresh = &row_thresh[y & 7];
-                // `WORK_BLOCK` (256) is a multiple of 16 and 8, preserving exact Bayer phase.
-                for chunk in row.chunks_mut(WORK_BLOCK) {
-                    check_cancel().map_err(Err)?;
-                    quantize_row_in_place_with_thresholds(chunk, thresh);
+            let workers = stripe_workers(length, height);
+            if workers <= 1 {
+                for (y, row) in active.chunks_exact_mut(width).enumerate() {
+                    let thresh = &row_thresh[y & 7];
+                    // `WORK_BLOCK` (256) is a multiple of 16 and 8, preserving exact Bayer phase.
+                    for chunk in row.chunks_mut(WORK_BLOCK) {
+                        check_cancel().map_err(Err)?;
+                        quantize_row_in_place_with_thresholds(chunk, thresh);
+                    }
+                }
+            } else {
+                // Align every stripe start row to a multiple of 8 so `y & 7` phase is unchanged.
+                let stripe_rows = (height.div_ceil(workers)).div_ceil(8) * 8;
+                let stripe_bytes = stripe_rows * width;
+                let cancelled = AtomicBool::new(false);
+                let mut first_err: Option<E> = None;
+                std::thread::scope(|scope| {
+                    let take0 = stripe_bytes.min(active.len());
+                    let (s0, mut rest) = active.split_at_mut(take0);
+                    while !rest.is_empty() {
+                        let take = stripe_bytes.min(rest.len());
+                        let (si, next_rest) = rest.split_at_mut(take);
+                        rest = next_rest;
+                        let cancel_flag = &cancelled;
+                        let tables = row_thresh;
+                        scope.spawn(move || {
+                            for (y, row) in si.chunks_exact_mut(width).enumerate() {
+                                let thresh = &tables[y & 7];
+                                for chunk in row.chunks_mut(WORK_BLOCK) {
+                                    if cancel_flag.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    quantize_row_in_place_with_thresholds(chunk, thresh);
+                                }
+                            }
+                        });
+                    }
+                    for (y, row) in s0.chunks_exact_mut(width).enumerate() {
+                        let thresh = &row_thresh[y & 7];
+                        for chunk in row.chunks_mut(WORK_BLOCK) {
+                            if let Err(err) = check_cancel() {
+                                cancelled.store(true, Ordering::Relaxed);
+                                first_err = Some(err);
+                                break;
+                            }
+                            quantize_row_in_place_with_thresholds(chunk, thresh);
+                        }
+                        if first_err.is_some() {
+                            break;
+                        }
+                    }
+                });
+                if let Some(err) = first_err {
+                    return Err(Err(err));
                 }
             }
         }

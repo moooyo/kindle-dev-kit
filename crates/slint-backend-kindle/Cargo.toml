@@ -23,6 +23,7 @@ startup-orientation-reconcile = ["startup-orientation-reuse"]
 
 [dependencies]
 kindle-hw = { path = "../kindle-hw" }
+kindle-imaging = { path = "../kindle-imaging" }
 slint = { version = "=1.17.1", default-features = false, features = ["compat-1-2", "std", "renderer-software", "software-renderer-path"] }
 libc = "0.2"
 log = "0.4"

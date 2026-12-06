@@ -792,3 +792,36 @@ void kindle_neon_floyd_steinberg_q8_rows(uint8_t *restrict pixels, size_t width,
         nxt = tmp;
     }
 }
+
+void kindle_neon_blend_gray8_slice(uint8_t *restrict dst, size_t len,
+                                   uint8_t inverse_alpha, uint8_t src_red) {
+    size_t i = 0;
+#if defined(__ARM_NEON)
+    const uint8x8_t v_inv = vdup_n_u8(inverse_alpha);
+    const uint8x16_t v_red16 = vdupq_n_u8(src_red);
+    const uint8x8_t v_red8 = vdup_n_u8(src_red);
+    const uint16x8_t v_one = vdupq_n_u16(1);
+    for (; i + 16 <= len; i += 16) {
+        uint8x16_t d = vld1q_u8(dst + i);
+        uint16x8_t lo = vmull_u8(vget_low_u8(d), v_inv);
+        uint16x8_t hi = vmull_u8(vget_high_u8(d), v_inv);
+        /* Bit-exact t / 255 = (t + 1 + (t >> 8)) >> 8 for all 0 <= t <= 65025. */
+        lo = vsraq_n_u16(vaddq_u16(lo, v_one), lo, 8);
+        hi = vsraq_n_u16(vaddq_u16(hi, v_one), hi, 8);
+        uint8x16_t scaled = vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
+        vst1q_u8(dst + i, vaddq_u8(scaled, v_red16));
+    }
+    if (i + 8 <= len) {
+        uint8x8_t d = vld1_u8(dst + i);
+        uint16x8_t prod = vmull_u8(d, v_inv);
+        prod = vsraq_n_u16(vaddq_u16(prod, v_one), prod, 8);
+        uint8x8_t scaled = vshrn_n_u16(prod, 8);
+        vst1_u8(dst + i, vadd_u8(scaled, v_red8));
+        i += 8;
+    }
+#endif
+    for (; i < len; ++i) {
+        uint32_t t = (uint32_t)dst[i] * (uint32_t)inverse_alpha;
+        dst[i] = (uint8_t)(((t + 1u + (t >> 8)) >> 8) + (uint32_t)src_red);
+    }
+}

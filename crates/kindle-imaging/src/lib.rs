@@ -12,8 +12,10 @@
 //!   16-lane row quantization.
 
 pub mod admission;
+pub mod blend;
 pub mod fit;
 pub mod grayscale;
+mod parallel;
 pub mod qr;
 pub mod resize;
 pub mod spatial_dither;
@@ -43,6 +45,7 @@ impl std::error::Error for ImagingError {}
 pub use admission::{
     ImageAdmissionError, ImageAdmissionLimits, validate_dimensions, validate_encoded_len,
 };
+pub use blend::{blend_gray8_pixel, blend_gray8_slice};
 pub use fit::{FitMode, FitOptions, FitPlan, RectU32, plan_image_fit};
 pub use grayscale::{
     composite_on_white, luma_a8_row_to_gray, luma_a8_to_gray_with_cancel, rgb_to_luma,
@@ -55,5 +58,6 @@ pub use spatial_dither::{
     apply_spatial_dither_with_cancel, quantize_row_with_thresholds,
 };
 pub use triangle_q15::{
-    SourceRect, resize_gray_triangle_q15, resize_gray_triangle_q15_fused, using_c_neon_kernels,
+    SourceRect, resize_gray_triangle_q15, resize_gray_triangle_q15_fused,
+    resize_gray_triangle_q15_into_with_cancel, using_c_neon_kernels,
 };

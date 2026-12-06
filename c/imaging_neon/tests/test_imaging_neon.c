@@ -164,6 +164,20 @@ int main(void) {
         assert((fs[i] % 17u) == 0u);
     }
 
+    /* 5. Exhaustive Gray8Pixel alpha blend parity (all 65,536 dst x inv_alpha pairs + odd tails) */
+    uint8_t blend_buf[257];
+    for (unsigned alpha = 0; alpha <= 255u; ++alpha) {
+        uint8_t inv = (uint8_t)(255u - alpha);
+        uint8_t red = (uint8_t)(alpha / 2u);
+        for (size_t i = 0; i < 257; ++i) blend_buf[i] = (uint8_t)(i & 0xffu);
+        kindle_neon_blend_gray8_slice(blend_buf, 257, inv, red);
+        for (size_t i = 0; i < 257; ++i) {
+            uint8_t d = (uint8_t)(i & 0xffu);
+            uint8_t exact = (uint8_t)(((unsigned)d * (unsigned)inv / 255u) + (unsigned)red);
+            assert(blend_buf[i] == exact);
+        }
+    }
+
     printf("test_imaging_neon: PASS\n");
     return 0;
 }

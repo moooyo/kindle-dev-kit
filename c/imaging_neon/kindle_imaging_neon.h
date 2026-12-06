@@ -105,6 +105,13 @@ void kindle_neon_floyd_steinberg_q8_span(uint8_t *row_seg, const int16_t *cur_se
                                          int16_t *next_seg, size_t len, int reverse,
                                          int32_t state[3]);
 
+/* In-place premultiplied Gray8 alpha blend matching Slint `Gray8Pixel::blend_slice`:
+ * `dst[i] = (uint8_t)(((uint16_t)dst[i] * inverse_alpha) / 255) + src_red`
+ * using the bit-exact division-free identity `t / 255 == (t + 1 + (t >> 8)) >> 8`.
+ */
+void kindle_neon_blend_gray8_slice(uint8_t *dst, size_t len,
+                                   uint8_t inverse_alpha, uint8_t src_red);
+
 #ifdef __cplusplus
 }
 #endif

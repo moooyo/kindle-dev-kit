@@ -17,6 +17,7 @@ use kindle_fonts::ranges_cover_text;
 use kindle_hot_pages::{FileStamp, HotRun, decode, encode};
 use kindle_hw::dithering::software_gray_row;
 use kindle_hw::epdc::{GrayMode, all_binary_bytes, convert_rgb_scanline_to_gray};
+use kindle_imaging::blend::blend_gray8_slice;
 use kindle_imaging::grayscale::{
     luma_a8_to_gray_with_cancel, rgb8_to_gray_with_cancel, rgba8_to_gray_with_cancel,
 };
@@ -357,6 +358,10 @@ fn run_suite(opts: &CliOptions) -> Vec<BenchResult> {
     runner.run(Category::PageTurn, "dither::apply_off_ksc", 2, 10, || {
         ksc_buf.copy_from_slice(&ksc_src);
         apply_spatial_dither(&mut ksc_buf, ksc_w, ksc_h, SpatialDither::Off).unwrap();
+    });
+    runner.run(Category::Startup, "blend::gray8_slice_ksc", 2, 10, || {
+        ksc_buf.copy_from_slice(&ksc_src);
+        blend_gray8_slice(&mut ksc_buf, 173, 42);
     });
     runner.run(
         Category::PageTurn,

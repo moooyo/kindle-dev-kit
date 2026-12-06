@@ -73,14 +73,16 @@ impl Gray8Pixel {
 }
 
 impl TargetPixel for Gray8Pixel {
+    #[inline(always)]
     fn blend(&mut self, color: PremultipliedRgbaColor) {
         observe_color(color.red, color.green, color.blue);
-        // Keep Slint 1.17.1's per-channel integer rounding exactly. A colored
-        // candidate is deliberately discarded rather than published as luma.
-        let inverse_alpha = u16::from(u8::MAX - color.alpha);
-        self.0 = (u16::from(self.0) * inverse_alpha / 255) as u8 + color.red;
+        // Keep Slint 1.17.1's per-channel integer rounding exactly without
+        // integer division. A colored candidate is deliberately discarded
+        // rather than published as luma.
+        self.0 = kindle_imaging::blend_gray8_pixel(self.0, u8::MAX - color.alpha, color.red);
     }
 
+    #[inline]
     fn blend_slice(slice: &mut [Self], color: PremultipliedRgbaColor) {
         observe_color(color.red, color.green, color.blue);
         if color.alpha == 0 && color.red == 0 {
@@ -89,13 +91,15 @@ impl TargetPixel for Gray8Pixel {
         if color.alpha == u8::MAX {
             slice.fill(Self(color.red));
         } else {
-            let inverse_alpha = u16::from(u8::MAX - color.alpha);
-            for pixel in slice {
-                pixel.0 = (u16::from(pixel.0) * inverse_alpha / 255) as u8 + color.red;
-            }
+            kindle_imaging::blend_gray8_slice(
+                Self::as_u8_slice_mut(slice),
+                u8::MAX - color.alpha,
+                color.red,
+            );
         }
     }
 
+    #[inline(always)]
     fn from_rgb(red: u8, green: u8, blue: u8) -> Self {
         observe_color(red, green, blue);
         Self(red)
