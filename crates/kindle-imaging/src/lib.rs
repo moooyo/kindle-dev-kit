@@ -13,6 +13,7 @@
 
 pub mod admission;
 pub mod blend;
+pub mod decode_scheduler;
 pub mod fit;
 pub mod grayscale;
 #[cfg(feature = "jpeg-luma")]

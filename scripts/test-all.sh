@@ -87,7 +87,12 @@ sh "$ROOT/sh/tests/test_launcher_lib.sh"
 echo "==> POSIX shell cross-build prelude tests"
 sh "$ROOT/sh/tests/test_cross_build_lib.sh"
 
-echo "==> C catalog_client mock HTTP + dlopen tests"
+echo "==> C catalog_client mock HTTP + dlopen + sha256 tests"
+"$CC_BIN" "${CFLAGS[@]}" \
+    "$ROOT/c/catalog_client/kindle_entry_sha256.c" \
+    "$ROOT/c/catalog_client/tests/test_entry_sha256.c" \
+    -o "$TMP_BIN/test_entry_sha256"
+"$TMP_BIN/test_entry_sha256"
 python3 -m unittest "$ROOT/c/catalog_client/tests/test_catalog_client.py" -v
 
 echo "==> C dbus_lipc host + mock D-Bus tests"
@@ -129,6 +134,9 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test --workspace --manifest-pat
 
 echo "==> Rust kindle-imaging c-neon + jpeg-luma + png-luma + turbo-jpeg FFI parity tests"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-imaging --features c-neon,jpeg-luma,png-luma,turbo-jpeg --manifest-path "$ROOT/Cargo.toml"
+
+echo "==> Rust kindle-bench frame-observer feature tests"
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-bench --features frame-observer --manifest-path "$ROOT/Cargo.toml"
 
 if command -v zig >/dev/null 2>&1; then
     echo "==> ARMv7 musl static cross-compile check (C libraries)"
@@ -191,9 +199,25 @@ if command -v zig >/dev/null 2>&1; then
         '-DKINDLE_CATALOG_DOCUMENT_PATH="/mnt/us/documents/Sample.sh"' \
         "$ROOT/c/catalog_client/kindle_catalog_client.c" \
         -ldl -lrt -o "$TMP_BIN/kindle_catalog_client.arm"
+    zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+        "${CFLAGS[@]}" -fPIE -pie \
+        "$ROOT/c/launcher/kindle_frame_guard.c" \
+        -ldl -lrt -o "$TMP_BIN/kindle_frame_guard.arm"
+    zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+        "${CFLAGS[@]}" -fPIE -pie \
+        "$ROOT/c/catalog_client/kindle_entry_dispatch.c" \
+        "$ROOT/c/catalog_client/kindle_entry_sha256.c" \
+        -lrt -o "$TMP_BIN/kindle_entry_dispatch.arm"
+    zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+        "${CFLAGS[@]}" -shared -fPIC \
+        "$ROOT/c/catalog_client/kindle_entry_hooks.c" \
+        -ldl -lrt -o "$TMP_BIN/kindle_entry_hooks.arm.so"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/test_native_query_cli.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-dynamic "$TMP_BIN/kindle_catalog_client.arm"
-    echo "ARMv7 glibc catalog_client link + ELF check OK: $(ls -lh "$TMP_BIN/kindle_catalog_client.arm" | awk '{print $5}')"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-dynamic "$TMP_BIN/kindle_frame_guard.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-dynamic "$TMP_BIN/kindle_entry_dispatch.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float "$TMP_BIN/kindle_entry_hooks.arm.so"
+    echo "ARMv7 glibc catalog_client + frame_guard + native_catalog_entry link + ELF check OK: $(ls -lh "$TMP_BIN/kindle_catalog_client.arm" | awk '{print $5}')"
 fi
 
 echo "==> All kindle-dev-kit tests passed"

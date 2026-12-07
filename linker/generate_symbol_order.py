@@ -306,6 +306,7 @@ def classify_symbol(
     cold_slint_tail = tuple(profile.get("cold_slint_tail_tokens", ()))
     startup_models = tuple(profile.get("startup_global_models", ()))
     app_boot_prefixes = tuple(profile.get("app_boot_prefixes", ()))
+    app_shaping_prefixes = tuple(profile.get("app_shaping_prefixes", ()))
     app_store_prefixes = tuple(profile.get("app_store_prefixes", ()))
 
     if is_unlikely:
@@ -353,18 +354,81 @@ def classify_symbol(
         return 10
     if ndm.startswith(("slint_backend_kindle::", "kindle_hot_pages::")) or ndm.startswith(app_boot_prefixes):
         return 20
-    if ndm.startswith(SLINT_SHAPING_PREFIXES):
+    if (
+        ndm.startswith(SLINT_SHAPING_PREFIXES)
+        or ndm.startswith(
+            (
+                "fontconfig_sys::",
+                "libloading::",
+                "owned_ttf_parser::",
+                "ttf_parser::",
+            )
+        )
+        or ndm.startswith(app_shaping_prefixes)
+    ):
         return 40
-    if ndm.startswith(("rusqlite::", "libsqlite3_sys::")) or mangled.startswith("sqlite3") or ndm.startswith(app_store_prefixes):
+    if (
+        "libsqlite3" in obj
+        or demangled.startswith("sqlite3")
+        or mangled.startswith("sqlite3")
+        or ndm.startswith(
+            (
+                "rusqlite::",
+                "libsqlite3_sys::",
+                "fallible_iterator::",
+                "fallible_streaming_iterator::",
+                "serde_json::",
+                "serde_core::",
+                "serde::",
+                "itoa::",
+                "ryu::",
+                "parking_lot",
+            )
+        )
+        or (
+            "serde_core::" in demangled
+            and ndm.startswith(
+                (
+                    "core::marker::PhantomData<",
+                    "bool as ",
+                    "u8 as ",
+                    "u16 as ",
+                    "u32 as ",
+                    "u64 as ",
+                    "i32 as ",
+                    "i64 as ",
+                    "usize as ",
+                    "isize as ",
+                )
+            )
+        )
+        or ndm.startswith(app_store_prefixes)
+    ):
         return 50
+    if ndm.startswith(
+        (
+            "u8 as ",
+            "u16 as ",
+            "u32 as ",
+            "u64 as ",
+            "i32 as ",
+            "i64 as ",
+            "usize as ",
+            "isize as ",
+            "bool as ",
+            "char as ",
+            "[u8] as ",
+        )
+    ) and any(tok in demangled for tok in ("alloc::", "core::", "std::")):
+        return 10
     return None
 
 
-def generate_order(
+def generate_order_with_stats(
     map_path: Path,
     profile: dict[str, object],
     slint_app_rs: Path | None = None,
-) -> list[str]:
+) -> tuple[list[str], dict[str, int]]:
     hot_inners: set[str] = set()
     if slint_app_rs is not None:
         hot_inners = collect_hot_slint_inners(
@@ -375,8 +439,10 @@ def generate_order(
 
     entries = parse_lld_text_symbols(map_path)
     buckets: dict[int, list[str]] = defaultdict(list)
+    phase_bytes: dict[int, int] = defaultdict(int)
     seen: set[str] = set()
-    for _size, obj, mangled, demangled, is_unlikely in entries:
+    total_bytes = sum(entry[0] for entry in entries)
+    for size, obj, mangled, demangled, is_unlikely in entries:
         if mangled in seen:
             continue
         phase = classify_symbol(
@@ -390,10 +456,27 @@ def generate_order(
         if phase is not None:
             seen.add(mangled)
             buckets[phase].append(mangled)
+            phase_bytes[phase] += size
 
     ordered: list[str] = []
+    hot_bytes = 0
     for phase in sorted(buckets):
+        hot_bytes += phase_bytes[phase]
         ordered.extend(buckets[phase])
+    return ordered, {
+        "symbols": len(ordered),
+        "hot_bytes": hot_bytes,
+        "total_bytes": total_bytes,
+        "hot_inners": len(hot_inners),
+    }
+
+
+def generate_order(
+    map_path: Path,
+    profile: dict[str, object],
+    slint_app_rs: Path | None = None,
+) -> list[str]:
+    ordered, _stats = generate_order_with_stats(map_path, profile, slint_app_rs)
     return ordered
 
 
@@ -401,14 +484,28 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--map", type=Path, required=True, help="LLD --Map file from Pass 1")
     parser.add_argument("--profile", type=Path, required=True, help="App ordering profile JSON")
-    parser.add_argument("--slint-app-rs", type=Path, help="Optional Slint generated app.rs for component-graph pruning")
+    parser.add_argument(
+        "--slint-app-rs",
+        "--app-rs",
+        dest="slint_app_rs",
+        type=Path,
+        help="Optional Slint generated app.rs for component-graph pruning",
+    )
     parser.add_argument("--output", type=Path, required=True, help="Output --symbol-ordering-file path")
+    parser.add_argument("--summary", action="store_true", help="Print hot/total .text byte summary")
     args = parser.parse_args(argv)
 
     profile = json.loads(args.profile.read_text(encoding="utf-8"))
-    ordered = generate_order(args.map, profile, args.slint_app_rs)
+    ordered, stats = generate_order_with_stats(args.map, profile, args.slint_app_rs)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("\n".join(ordered) + ("\n" if ordered else ""), encoding="utf-8")
+    if args.summary:
+        print(
+            f"wrote {stats['symbols']} symbols "
+            f"({stats['hot_bytes'] / (1024 * 1024):.2f} MB / "
+            f"{stats['total_bytes'] / (1024 * 1024):.2f} MB, "
+            f"hot_inners={stats['hot_inners']}) to {args.output}"
+        )
     return 0
 
 
