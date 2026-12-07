@@ -234,6 +234,22 @@ impl ManagedSleepCoordinator {
         }
     }
 
+    /// Abandon cover presentation for the current `Presenting` cycle and advance
+    /// into `Suspending` with `cover_presented = false` (stock screensaver fallback).
+    pub fn fallback_cover_to_stock(&mut self, now: Instant) -> bool {
+        match self.phase {
+            SleepPhase::Presenting { cycle, .. } => {
+                self.phase = SleepPhase::Suspending {
+                    cycle,
+                    started: now,
+                    cover_presented: false,
+                };
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Record that the backend has released display/input ownership (`parked`).
     pub fn confirm_suspended(&mut self) -> bool {
         match self.phase {

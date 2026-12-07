@@ -63,7 +63,7 @@ pub use kindle_hw::refresh_policy::{
     RefreshReason, RefreshScheduler,
 };
 pub use lifecycle::{DisplayLifecycleHandle, LifecycleError, LifecycleHandle, LifecycleStatus};
-pub use managed_sleep::ManagedSleepState;
+pub use managed_sleep::{ManagedSleepState, SlintDisplayBridge};
 pub use orientation::{NativeOrientationError, NativeOrientationHandle};
 pub use portrait::NativePortraitOrientation;
 pub use portrait_pose::{

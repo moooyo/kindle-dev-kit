@@ -25,6 +25,7 @@ pub mod refresh_policy;
 pub mod sleep_presentation;
 pub mod sleep_runtime;
 pub mod storage_io;
+pub mod supervisor_protocol;
 pub mod system;
 pub mod wake_gate;
 pub mod wake_guard;
@@ -88,6 +89,12 @@ pub use storage_io::{
     CommitDurabilityError, RollingLogConfig, RollingRecordLog, commit_staged_file_durable,
     ensure_private_dir, is_fat_filesystem_fd, is_fat_filesystem_path, is_fat_permission_error,
     open_regular_nofollow, read_bounded_stream, read_utf8_tail, write_file_atomic,
+};
+pub use supervisor_protocol::{
+    LaunchMode, LifecycleTick, ManagedDisplayBridge, ManagedLifecycleConfig,
+    ManagedLifecycleController, ManagedSleepHooks, NativeSnapshotRecord, PendingSignals,
+    SignalBridge, SleepAckRecord, SleepRequestRecord, SnapshotEpdc, SnapshotPortrait,
+    SupervisorContext, WakeAckRecord, WakeRequestRecord, WakeSnapshotRecord,
 };
 pub use system::{
     BoundedCommandOptions, CommandPool, ProcStatSummary, abort_own_outbound_tcp,

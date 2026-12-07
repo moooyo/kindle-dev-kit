@@ -63,6 +63,24 @@ echo "==> C launcher display_ctl + cover_sleep host tests"
     -o "$TMP_BIN/test_cover_sleep"
 "$TMP_BIN/test_cover_sleep"
 
+echo "==> C unified supervisor_runner host + mock D-Bus integration tests"
+"$CC_BIN" "${CFLAGS[@]}" \
+    "$ROOT/c/hot_pages/kindle_hot_pages.c" \
+    "$ROOT/c/dbus_lipc/kindle_dbus.c" \
+    "$ROOT/c/dbus_lipc/kindle_power_observer.c" \
+    "$ROOT/c/native_query/kindle_evdev_probe.c" \
+    "$ROOT/c/native_query/kindle_native_query.c" \
+    "$ROOT/c/native_query/kindle_startup_snapshot.c" \
+    "$ROOT/c/launcher/kindle_launcher.c" \
+    "$ROOT/c/launcher/kindle_display_ctl.c" \
+    "$ROOT/c/launcher/kindle_cover_sleep.c" \
+    "$ROOT/c/launcher/kindle_supervisor.c" \
+    "$ROOT/c/launcher/kindle_supervisor_runner.c" \
+    "$ROOT/c/launcher/tests/test_supervisor_runner_cli.c" \
+    -o "$TMP_BIN/test_supervisor_runner_cli"
+KINDLE_SUP_RUNNER_TEST_CLI="$TMP_BIN/test_supervisor_runner_cli" \
+    python3 -m unittest "$ROOT/c/launcher/tests/test_supervisor_runner.py" -v
+
 echo "==> POSIX shell launcher library tests"
 sh "$ROOT/sh/tests/test_launcher_lib.sh"
 
@@ -154,6 +172,20 @@ if command -v zig >/dev/null 2>&1; then
         "$ROOT/c/native_query/tests/test_native_query_cli.c" \
         -o "$TMP_BIN/test_native_query_cli.arm"
     echo "ARMv7 musl static link OK: $(ls -lh "$TMP_BIN/test_native_query_cli.arm" | awk '{print $5}')"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -c "$ROOT/c/launcher/kindle_supervisor_runner.c" -o "$TMP_BIN/kindle_supervisor_runner.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        "$TMP_BIN/kindle_hot_pages.arm.o" \
+        "$TMP_BIN/kindle_dbus.arm.o" "$TMP_BIN/kindle_power_observer.arm.o" \
+        "$TMP_BIN/kindle_evdev_probe.arm.o" "$TMP_BIN/kindle_native_query.arm.o" \
+        "$TMP_BIN/kindle_startup_snapshot.arm.o" \
+        "$TMP_BIN/kindle_launcher.arm.o" "$TMP_BIN/kindle_display_ctl.arm.o" \
+        "$TMP_BIN/kindle_cover_sleep.arm.o" "$TMP_BIN/kindle_supervisor.arm.o" \
+        "$TMP_BIN/kindle_supervisor_runner.arm.o" \
+        "$ROOT/c/launcher/tests/test_supervisor_runner_cli.c" \
+        -o "$TMP_BIN/test_supervisor_runner_cli.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/test_supervisor_runner_cli.arm"
+    echo "ARMv7 musl static supervisor_runner link + ELF check OK: $(ls -lh "$TMP_BIN/test_supervisor_runner_cli.arm" | awk '{print $5}')"
     zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
         "${CFLAGS[@]}" -fPIE -pie \
         '-DKINDLE_CATALOG_DOCUMENT_PATH="/mnt/us/documents/Sample.sh"' \

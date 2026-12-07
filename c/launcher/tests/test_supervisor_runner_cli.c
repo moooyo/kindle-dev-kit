@@ -1,0 +1,55 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "../kindle_supervisor_runner.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    struct kindle_supervisor_config cfg;
+    kindle_supervisor_config_init(&cfg);
+    cfg.app_id = "test-sup";
+    cfg.skip_display_takeover = true;
+    cfg.skip_wake_power_check = true;
+    cfg.fb_rotate_override = 0;
+
+    char *app_argv_buf[16];
+    size_t app_argc = 0;
+
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--lock-dir") == 0 && i + 1 < argc) {
+            cfg.lock_dir = argv[++i];
+        } else if (strcmp(argv[i], "--dbus-socket") == 0 && i + 1 < argc) {
+            cfg.dbus_socket = argv[++i];
+        } else if (strcmp(argv[i], "--exe") == 0 && i + 1 < argc) {
+            cfg.exe_path = argv[++i];
+        } else if (strcmp(argv[i], "--suspend-timeout-ms") == 0 && i + 1 < argc) {
+            cfg.suspend_timeout_ms = (unsigned)strtoul(argv[++i], NULL, 10);
+            cfg.cover_suspend_timeout_ms = cfg.suspend_timeout_ms;
+        } else if (strcmp(argv[i], "--resume-timeout-ms") == 0 && i + 1 < argc) {
+            cfg.resume_timeout_ms = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--wake-retry-ms") == 0 && i + 1 < argc) {
+            cfg.wake_retry_interval_ms = (unsigned)strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--wait-display-ready") == 0) {
+            cfg.wait_display_ready = true;
+        } else if (strcmp(argv[i], "--no-sigstop") == 0) {
+            cfg.park_with_sigstop = false;
+        } else if (strcmp(argv[i], "--") == 0) {
+            for (int j = i + 1; j < argc && app_argc + 1 < 16; ++j) {
+                app_argv_buf[app_argc++] = argv[j];
+            }
+            break;
+        } else {
+            fprintf(stderr, "unknown arg: %s\n", argv[i]);
+            return 2;
+        }
+    }
+
+    if (app_argc > 0) {
+        app_argv_buf[app_argc] = NULL;
+        cfg.app_argv = app_argv_buf;
+    }
+
+    return kindle_supervisor_run(&cfg);
+}
