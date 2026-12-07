@@ -212,6 +212,14 @@ if command -v zig >/dev/null 2>&1; then
         "${CFLAGS[@]}" -shared -fPIC \
         "$ROOT/c/catalog_client/kindle_entry_hooks.c" \
         -ldl -lrt -o "$TMP_BIN/kindle_entry_hooks.arm.so"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        "$ROOT/tools/emulator/firmware_touch_probe.c" \
+        -o "$TMP_BIN/firmware_touch_probe.arm"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        "$ROOT/tools/physical/physical_framebuffer.c" \
+        -o "$TMP_BIN/physical_framebuffer.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/firmware_touch_probe.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/physical_framebuffer.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/test_native_query_cli.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-dynamic "$TMP_BIN/kindle_catalog_client.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-dynamic "$TMP_BIN/kindle_frame_guard.arm"
