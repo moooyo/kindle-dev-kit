@@ -101,6 +101,46 @@ report non-full-refresh medians from `--bench-perf`.
 | Reader page turn (Normal, non-full median) | 317.2 ms (render 4.4 ms) | 317.5 ms (render 4.3 ms) | +0.2 ms (+0.1%) |
 | Reader page turn (Fast, non-full median) | 234.6 ms (render 4.4 ms) | 234.8 ms (render 4.5 ms) | +0.2 ms (+0.1%) |
 
+### Paired A/B 3: Static Two-Pass Symbol Ordering on `legado-kindle` (`release`)
+
+We also evaluated adding two-pass `rust-lld --symbol-ordering-file` (via
+`linker/generate_symbol_order.py`, classifying 10,628 startup symbols across
+Slint/SQLite/boot phases) to `legado-kindle` `release` (`fat` LTO, `cgu=1`,
+29.6 MiB ELF, 10.1 MiB `.text`), paired across 4 cold runs with `hot-pages.v1`
+plus 1 pure-cold seed run:
+
+| Run | Unordered `release` (baseline) | Two-pass symbol-ordered `release` | Delta (ordered - unordered) |
+| --- | --- | --- | --- |
+| Seed (pure cold, no `hot-pages.v1`) | 921.2 ms | 967.5 ms | **+46.3 ms (+5.0%)** |
+| Cold 1–4 median (with `hot-pages.v1`) | **779.8 ms** (Cold 2–4: 777.7 ms) | 792.1 ms (Cold 2–4: 791.9 ms) | **+12.3 ms (+1.6%)** |
+| `hot-pages.v1` file size | 2.0 KiB | 1.8 KiB | -10% |
+| Reader page turn (Normal / Fast med) | 316.6 ms / 233.5 ms | 316.2 ms / 233.6 ms | -0.4 ms / +0.1 ms |
+
+**Decision**: Not merged into `legado-kindle`. Unlike larger apps such as
+`weread` (80+ MiB binary, where static ordering saved ~61–67 ms), `legado-kindle`
+already has a compact 10.1 MiB `.text` whose single-module `fat` LTO layout
+preserves strong caller/callee locality; broad static phase bucketing (10,628
+symbols) fragmented that locality (+5.9 ms Frame #1 CPU render, +8.8 ms
+pre-`main` prefetch). Any future layout optimization for compact binaries should
+use profile-guided / sampled cold-start traces rather than broad static phase
+heuristics.
+
+### `legado-kindle` Everyday Cold-Start Stage Breakdown (`release`, Kindle 5.19.5)
+
+| Stage | Pure Cold (no `hot-pages.v1`) | Everyday Cold Median (`cold1–4`) | Share |
+| --- | --- | --- | --- |
+| Launcher snapshot + `hot-pages.v1` prefetch + `execve` -> `main` | 94.0 ms | 292.5 ms | 37.5% |
+| Slint Kindle backend install + portrait orientation | 39.5 ms | 1.4 ms | 0.2% |
+| `App::new` (SQLite open + shelf load) | 149.6 ms | 51.9 ms | 6.7% |
+| `AppWindow::new` (Slint component tree init) | 33.5 ms | 4.7 ms | 0.6% |
+| Stage-1 startup subset font registration | 3.9 ms | 0.2 ms | 0.0% |
+| Initial `sync_ui` + callbacks -> `event_loop_run` | 7.9 ms | 11.5 ms | 1.5% |
+| Backend loop enter + portrait open -> `render_begin` | 15.9 ms | 3.5 ms | 0.4% |
+| Frame #1 CPU software render (text shaping + raster) | 190.5 ms | 34.7 ms | 4.5% |
+| Frame #1 Gray8 -> framebuffer write + EPDC submit | 8.5 ms | 7.1 ms | 0.9% |
+| E-ink EPDC hardware refresh wait (submit -> complete) | 363.8 ms | 365.6 ms | 46.9% |
+| **Total launch -> first screen displayed** | **921.2 ms** | **779.8 ms** | **100.0%** |
+
 ### Key Takeaways
 
 1. **Cold first-screen display**: `release` (`fat` LTO) beat both `release-fast`
@@ -110,9 +150,13 @@ report non-full-refresh medians from `--bench-perf`.
    dependency graph into a single module, so without `--symbol-ordering-file`
    cold startup code remains spread across more flash pages during `hot-pages.v1`
    prefetch (+63–65 ms pre-`main` in Cold 2/3).
-2. **Warm reader page turns**: Normal and Fast non-full-refresh page turns are
+2. **Static symbol ordering depends on binary scale**: Static phase ordering
+   helps large binaries (`weread`, 80+ MiB) but slightly regressed compact
+   `legado-kindle` (29.6 MiB, +12.3 ms). Always verify with paired physical
+   Kindle measurements before keeping linker ordering changes.
+3. **Warm reader page turns**: Normal and Fast non-full-refresh page turns are
    indistinguishable across all profiles (within ~1 ms, dominated by E-ink EPDC
    waveform latency).
-3. **Operational rule**: Keep `release` (`fat` LTO, `codegen-units = 1`)
+4. **Operational rule**: Keep `release` (`fat` LTO, `codegen-units = 1`)
    mandatory for official bundles and cold-start timing; use `release-fast`
    (`thin` LTO, `codegen-units = 1`) strictly for rapid day-to-day iteration.
