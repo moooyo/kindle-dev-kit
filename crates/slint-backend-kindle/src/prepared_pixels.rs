@@ -9,8 +9,10 @@
 //! `kindle-imaging/c-neon` is enabled) only if an overlay or menu needs Slint
 //! to composite over the page.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, OnceLock};
+use std::hash::Hash;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use kindle_imaging::{PixelBufferPool, gray8_to_rgb8_into};
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
@@ -317,6 +319,147 @@ pub fn unique_pixel_bytes(pixels: &[&PreparedPixels]) -> u64 {
     })
 }
 
+/// Bounded LRU cache for worker-prepared [`PreparedPixels`] frames with entry
+/// and live byte-budget enforcement.
+#[derive(Debug)]
+pub struct PreparedPixelsCache<K> {
+    max_entries: usize,
+    max_bytes: usize,
+    clock: u64,
+    entries: HashMap<K, (u64, PreparedPixels)>,
+}
+
+impl<K: Eq + Hash> PreparedPixelsCache<K> {
+    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes,
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.entries.values().map(|(_, p)| p.byte_len()).sum()
+    }
+
+    pub fn get(&mut self, key: &K) -> Option<PreparedPixels> {
+        let entry = self.entries.get_mut(key)?;
+        self.clock = self.clock.wrapping_add(1);
+        entry.0 = self.clock;
+        Some(entry.1.clone())
+    }
+
+    pub fn insert(&mut self, key: K, pixels: PreparedPixels) {
+        if pixels.byte_len() > self.max_bytes {
+            return;
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(key, (self.clock, pixels));
+        self.evict_if_needed();
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<PreparedPixels> {
+        self.entries.remove(key).map(|(_, p)| p)
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn evict_if_needed(&mut self) {
+        while self.entries.len() > self.max_entries || self.total_bytes() > self.max_bytes {
+            let Some(min_stamp) = self.entries.values().map(|(stamp, _)| *stamp).min() else {
+                break;
+            };
+            self.entries.retain(|_, (stamp, _)| *stamp != min_stamp);
+        }
+    }
+}
+
+/// One-shot monotonic handoff tracker bridging worker-prepared first frames to
+/// first-screen qualification (`kindle-prepared-handoff-v1`).
+#[derive(Default)]
+pub struct PreparedHandoff {
+    state: Mutex<HandoffState>,
+}
+
+#[derive(Clone, Copy, Default)]
+enum HandoffState {
+    #[default]
+    Waiting,
+    Invalid,
+    Received(HandoffSample),
+    Qualified(HandoffSample),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HandoffSample {
+    pub prepared_monotonic_ns: u64,
+    pub received_monotonic_ns: u64,
+    pub receive_source: &'static str,
+}
+
+impl PreparedHandoff {
+    pub fn observe(
+        &self,
+        prepared_monotonic_ns: Option<u64>,
+        source: &'static str,
+        clock: impl FnOnce() -> Option<u64>,
+    ) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if !matches!(*state, HandoffState::Waiting) {
+            return;
+        }
+        *state = HandoffState::Invalid;
+        let Some(prepared) = prepared_monotonic_ns.filter(|&v| v > 0) else {
+            return;
+        };
+        let Some(received) = clock().filter(|&v| v >= prepared) else {
+            return;
+        };
+        let receive_source = match source {
+            "maintenance_timer" => "maintenance_timer",
+            "runtime_wakeup" => "runtime_wakeup",
+            _ => return,
+        };
+        *state = HandoffState::Received(HandoffSample {
+            prepared_monotonic_ns: prepared,
+            received_monotonic_ns: received,
+            receive_source,
+        });
+    }
+
+    pub fn qualify(&self, rendered_monotonic_ns: Option<u64>) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let HandoffState::Received(sample) = *state
+            && rendered_monotonic_ns.is_some_and(|rendered| rendered >= sample.received_monotonic_ns)
+        {
+            *state = HandoffState::Qualified(sample);
+        }
+    }
+
+    pub fn qualified_sample(&self) -> Option<HandoffSample> {
+        let state = *self.state.lock().ok()?;
+        match state {
+            HandoffState::Qualified(sample) => Some(sample),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +526,52 @@ mod tests {
         )
         .unwrap();
         assert!(cancelled.is_none());
+    }
+
+    #[test]
+    fn prepared_pixels_cache_evicts_lru_under_entry_and_byte_budgets() {
+        let mut cache = PreparedPixelsCache::new(2, 16);
+        let mk = |fill: u8| {
+            PreparedPixels::from_luma_deferred(
+                vec![fill; 8],
+                4,
+                2,
+                DEFAULT_MAX_VIEWPORT_PIXELS,
+                None,
+                || false,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        cache.insert("a", mk(1));
+        cache.insert("b", mk(2));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 16);
+        assert!(cache.get(&"a").is_some()); // touch "a" so "b" is LRU
+        cache.insert("c", mk(3));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&"b").is_none());
+        assert!(cache.get(&"a").is_some());
+        assert!(cache.get(&"c").is_some());
+    }
+
+    #[test]
+    fn prepared_handoff_qualifies_once_after_monotonic_render() {
+        let handoff = PreparedHandoff::default();
+        handoff.observe(Some(100), "runtime_wakeup", || Some(380));
+        handoff.observe(Some(200), "maintenance_timer", || {
+            panic!("duplicate observe must not sample clock")
+        });
+        handoff.qualify(Some(379));
+        assert!(handoff.qualified_sample().is_none());
+        handoff.qualify(Some(400));
+        assert_eq!(
+            handoff.qualified_sample(),
+            Some(HandoffSample {
+                prepared_monotonic_ns: 100,
+                received_monotonic_ns: 380,
+                receive_source: "runtime_wakeup",
+            })
+        );
     }
 }

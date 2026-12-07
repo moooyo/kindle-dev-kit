@@ -16,6 +16,7 @@ pub mod blend;
 pub mod decode_scheduler;
 pub mod fit;
 pub mod grayscale;
+pub mod integrity;
 #[cfg(feature = "jpeg-luma")]
 pub mod jpeg;
 mod parallel;

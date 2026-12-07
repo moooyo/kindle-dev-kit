@@ -72,7 +72,8 @@ pub use portrait_pose::{
     observe_native_portrait_sensor_retained, read_native_portrait_pose,
 };
 pub use prepared_pixels::{
-    DEFAULT_MAX_VIEWPORT_PIXELS, PreparedPixels, PreparedPixelsError, unique_pixel_bytes,
+    DEFAULT_MAX_VIEWPORT_PIXELS, HandoffSample, PreparedHandoff, PreparedPixels,
+    PreparedPixelsCache, PreparedPixelsError, unique_pixel_bytes,
 };
 pub use refresh::{
     PhysicalRect, RefreshArea, RefreshError, RefreshHandle, RefreshRequest, RefreshWaveform,
