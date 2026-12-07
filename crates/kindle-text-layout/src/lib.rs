@@ -18,5 +18,5 @@ pub use kinsoku::{is_cjk_breakable, is_combining_mark, is_no_line_end, is_no_lin
 pub use metrics::{EstimateMeasurer, FnMeasurer, GlyphMeasurer};
 pub use paginate::{
     DocumentPages, LaidOutLine, LaidOutPage, LayoutConfig, Paginator, extra_gap_per_break,
-    paginate, paginate_paragraphs,
+    extra_gap_per_break_capped, paginate, paginate_paragraphs,
 };

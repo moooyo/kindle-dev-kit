@@ -1163,6 +1163,249 @@ pub fn resize_gray_triangle_q15_fused_parallel<E>(
     check_cancel().map_err(Err)
 }
 
+/// Parallel row-fused Q15 Triangle resizer painting directly into disjoint
+/// strided stripes of `canvas` (`dst_x..dst_x+dst_width`, `dst_y..dst_y+dst_height`),
+/// optionally copying the unquantized resized rows into `keep_resized`, and
+/// summing the `u64` value returned per row by `paint_row` (for example dark-pixel
+/// counting) across all worker stripes without locks or unsafe code.
+#[allow(clippy::too_many_arguments)]
+pub fn resize_gray_triangle_q15_fused_into_canvas<E>(
+    src: &[u8],
+    src_stride: u32,
+    src_height: u32,
+    crop: SourceRect,
+    dst_width: u32,
+    dst_height: u32,
+    canvas: &mut [u8],
+    canvas_stride: usize,
+    dst_x: usize,
+    dst_y: usize,
+    mut keep_resized: Option<&mut [u8]>,
+    mut check_cancel: impl FnMut() -> Result<(), E>,
+    paint_row: &(impl Fn(usize, &[u8], &mut [u8]) -> u64 + Sync),
+) -> Result<u64, Result<ImagingError, E>> {
+    check_cancel().map_err(Err)?;
+    let stride = src_stride as usize;
+    let src_len = stride
+        .checked_mul(src_height as usize)
+        .ok_or(Ok(ImagingError::DimensionOverflow))?;
+    if src.len() < src_len {
+        return Err(Ok(ImagingError::InvalidBuffer));
+    }
+    let dw = dst_width as usize;
+    let dh = dst_height as usize;
+    let dst_len = dw
+        .checked_mul(dh)
+        .ok_or(Ok(ImagingError::DimensionOverflow))?;
+    let end_x = crop
+        .x
+        .checked_add(crop.width)
+        .ok_or(Ok(ImagingError::DimensionOverflow))?;
+    let end_y = crop
+        .y
+        .checked_add(crop.height)
+        .ok_or(Ok(ImagingError::DimensionOverflow))?;
+    if end_x > src_stride || end_y > src_height {
+        return Err(Ok(ImagingError::InvalidBuffer));
+    }
+    let canvas_end_x = dst_x
+        .checked_add(dw)
+        .ok_or(Ok(ImagingError::DimensionOverflow))?;
+    let canvas_end_y = dst_y
+        .checked_add(dh)
+        .ok_or(Ok(ImagingError::DimensionOverflow))?;
+    let required_canvas = canvas_end_y
+        .checked_mul(canvas_stride)
+        .ok_or(Ok(ImagingError::DimensionOverflow))?;
+    if canvas_end_x > canvas_stride || canvas.len() < required_canvas {
+        return Err(Ok(ImagingError::InvalidBuffer));
+    }
+    if let Some(keep) = keep_resized.as_deref() {
+        if keep.len() < dst_len {
+            return Err(Ok(ImagingError::InvalidBuffer));
+        }
+    }
+    if crop.width == 0 || crop.height == 0 || dst_width == 0 || dst_height == 0 {
+        return Ok(0);
+    }
+
+    let crop_x = crop.x as usize;
+    let crop_y = crop.y as usize;
+    let cw = crop.width as usize;
+
+    let canvas_region = &mut canvas[dst_y * canvas_stride..canvas_end_y * canvas_stride];
+
+    if crop.width == dst_width && crop.height == dst_height {
+        let mut total = 0u64;
+        for y in 0..dh {
+            if (y as u32) % CANCEL_ROW_STRIDE == 0 {
+                check_cancel().map_err(Err)?;
+            }
+            let src_start = (crop_y + y) * stride + crop_x;
+            let src_row = &src[src_start..src_start + dw];
+            if let Some(keep) = keep_resized.as_deref_mut() {
+                keep[y * dw..(y + 1) * dw].copy_from_slice(src_row);
+            }
+            let dst_row =
+                &mut canvas_region[y * canvas_stride + dst_x..y * canvas_stride + dst_x + dw];
+            total = total.saturating_add(paint_row(y, src_row, dst_row));
+        }
+        check_cancel().map_err(Err)?;
+        return Ok(total);
+    }
+
+    let vertical = Axis::new(crop.height, dst_height);
+    let horizontal = Axis::new(crop.width, dst_width);
+    let plan = build_horiz_plan(&horizontal, cw, dst_width, &mut check_cancel)?;
+
+    let workers = stripe_workers(dst_len, dh);
+    if workers <= 1 {
+        let mut first_err: Option<E> = None;
+        let mut total = 0u64;
+        render_triangle_stripe_fused(
+            src,
+            stride,
+            crop_x,
+            crop_y,
+            cw,
+            dw,
+            &vertical,
+            &plan,
+            0,
+            dst_height,
+            || match check_cancel() {
+                Ok(()) => false,
+                Err(err) => {
+                    first_err = Some(err);
+                    true
+                }
+            },
+            |y, row| {
+                if let Some(keep) = keep_resized.as_deref_mut() {
+                    keep[y * dw..(y + 1) * dw].copy_from_slice(row);
+                }
+                let dst_row =
+                    &mut canvas_region[y * canvas_stride + dst_x..y * canvas_stride + dst_x + dw];
+                total = total.saturating_add(paint_row(y, row, dst_row));
+            },
+        );
+        if let Some(err) = first_err {
+            return Err(Err(err));
+        }
+        check_cancel().map_err(Err)?;
+        return Ok(total);
+    }
+
+    let stripe_rows = (dh.div_ceil(workers)).div_ceil(4) * 4;
+    let cancelled = AtomicBool::new(false);
+    let mut first_err: Option<E> = None;
+    let mut total_acc = 0u64;
+
+    std::thread::scope(|scope| {
+        let rows0 = (stripe_rows as u32).min(dst_height);
+        let (canvas0, mut canvas_rest) = canvas_region.split_at_mut(rows0 as usize * canvas_stride);
+        let (mut keep0, mut keep_rest) = match keep_resized.as_deref_mut() {
+            Some(keep) => {
+                let (a, b) = keep.split_at_mut(rows0 as usize * dw);
+                (Some(a), Some(b))
+            }
+            None => (None, None),
+        };
+
+        let mut handles = Vec::new();
+        let mut cur_y = rows0;
+        while cur_y < dst_height {
+            let rows_i = (stripe_rows as u32).min(dst_height - cur_y);
+            let y_start = cur_y;
+            let y_end = cur_y + rows_i;
+            cur_y = y_end;
+
+            let (c_stripe, c_next) = canvas_rest.split_at_mut(rows_i as usize * canvas_stride);
+            canvas_rest = c_next;
+            let mut k_stripe = match keep_rest.take() {
+                Some(kr) => {
+                    let (a, b) = kr.split_at_mut(rows_i as usize * dw);
+                    keep_rest = Some(b);
+                    Some(a)
+                }
+                None => None,
+            };
+
+            let vertical_ref = &vertical;
+            let plan_ref = &plan;
+            let cancel_flag = &cancelled;
+            handles.push(scope.spawn(move || {
+                let mut local_total = 0u64;
+                render_triangle_stripe_fused(
+                    src,
+                    stride,
+                    crop_x,
+                    crop_y,
+                    cw,
+                    dw,
+                    vertical_ref,
+                    plan_ref,
+                    y_start,
+                    y_end,
+                    || cancel_flag.load(Ordering::Relaxed),
+                    |y, row| {
+                        let rel_y = y - y_start as usize;
+                        if let Some(keep) = k_stripe.as_deref_mut() {
+                            keep[rel_y * dw..(rel_y + 1) * dw].copy_from_slice(row);
+                        }
+                        let dst_row = &mut c_stripe
+                            [rel_y * canvas_stride + dst_x..rel_y * canvas_stride + dst_x + dw];
+                        local_total = local_total.saturating_add(paint_row(y, row, dst_row));
+                    },
+                );
+                local_total
+            }));
+        }
+
+        let mut local0 = 0u64;
+        render_triangle_stripe_fused(
+            src,
+            stride,
+            crop_x,
+            crop_y,
+            cw,
+            dw,
+            &vertical,
+            &plan,
+            0,
+            rows0,
+            || match check_cancel() {
+                Ok(()) => false,
+                Err(err) => {
+                    cancelled.store(true, Ordering::Relaxed);
+                    first_err = Some(err);
+                    true
+                }
+            },
+            |y, row| {
+                if let Some(keep) = keep0.as_deref_mut() {
+                    keep[y * dw..(y + 1) * dw].copy_from_slice(row);
+                }
+                let dst_row =
+                    &mut canvas0[y * canvas_stride + dst_x..y * canvas_stride + dst_x + dw];
+                local0 = local0.saturating_add(paint_row(y, row, dst_row));
+            },
+        );
+        total_acc = total_acc.saturating_add(local0);
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                total_acc = total_acc.saturating_add(part);
+            }
+        }
+    });
+
+    if let Some(err) = first_err {
+        return Err(Err(err));
+    }
+    check_cancel().map_err(Err)?;
+    Ok(total_acc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

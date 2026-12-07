@@ -81,6 +81,6 @@ pub use spatial_dither::{
 };
 pub use triangle_q15::{
     SourceRect, resize_gray_triangle_q15, resize_gray_triangle_q15_fused,
-    resize_gray_triangle_q15_fused_parallel, resize_gray_triangle_q15_into_with_cancel,
-    using_c_neon_kernels,
+    resize_gray_triangle_q15_fused_into_canvas, resize_gray_triangle_q15_fused_parallel,
+    resize_gray_triangle_q15_into_with_cancel, using_c_neon_kernels,
 };

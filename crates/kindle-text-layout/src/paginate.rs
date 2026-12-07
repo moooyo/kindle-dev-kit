@@ -29,6 +29,11 @@ pub struct LayoutConfig {
     pub first_line_indent_em: f32,
     /// Whether non-final wrapped lines are eligible for full justification.
     pub justify: bool,
+    /// Prevent cross-page paragraph splits from leaving a single orphan line at
+    /// the top of the following page.
+    pub prevent_orphans: bool,
+    /// Additional uniform letter spacing in `em` units applied per character.
+    pub letter_spacing_em: f32,
 }
 
 impl Default for LayoutConfig {
@@ -42,6 +47,8 @@ impl Default for LayoutConfig {
             paragraph_spacing: 12.0,
             first_line_indent_em: 2.0,
             justify: true,
+            prevent_orphans: false,
+            letter_spacing_em: 0.0,
         }
     }
 }
@@ -162,6 +169,17 @@ pub fn extra_gap_per_break(line_width: f32, available_width: f32, gaps: usize) -
     (available_width - line_width) / (gaps as f32)
 }
 
+/// Same as [`extra_gap_per_break`] clamped to `max_extra_px` so sparse lines do
+/// not stretch excessively across wide margins.
+pub fn extra_gap_per_break_capped(
+    line_width: f32,
+    available_width: f32,
+    gaps: usize,
+    max_extra_px: f32,
+) -> f32 {
+    extra_gap_per_break(line_width, available_width, gaps).min(max_extra_px.max(0.0))
+}
+
 #[derive(Clone, Copy)]
 struct Cluster {
     byte_start: usize,
@@ -177,6 +195,7 @@ fn build_clusters_into(
     text: &str,
     base_offset: usize,
     font_size: f32,
+    letter_spacing_px: f32,
     measurer: &impl GlyphMeasurer,
     clusters: &mut Vec<Cluster>,
 ) {
@@ -199,7 +218,7 @@ fn build_clusters_into(
             byte_start: start,
             byte_end: end,
             first_char: ch,
-            width: measurer.advance(ch, font_size).max(0.0),
+            width: (measurer.advance(ch, font_size) + letter_spacing_px).max(0.0),
             is_space: ch == ' ' || ch == '\t',
         });
     }
@@ -229,7 +248,16 @@ fn wrap_paragraph_into(
     clusters: &mut Vec<Cluster>,
     mut emit: impl FnMut(LaidOutLine),
 ) {
-    build_clusters_into(para, para_doc_offset, config.font_size.max(1.0), measurer, clusters);
+    let font_size = config.font_size.max(1.0);
+    let letter_spacing_px = config.letter_spacing_em.max(0.0) * font_size;
+    build_clusters_into(
+        para,
+        para_doc_offset,
+        font_size,
+        letter_spacing_px,
+        measurer,
+        clusters,
+    );
     if clusters.is_empty() {
         return;
     }
@@ -460,6 +488,13 @@ impl<M: GlyphMeasurer> Iterator for Paginator<'_, M> {
             if !page_lines.is_empty() && y + line_h > max_h + 0.01 {
                 break;
             }
+            if self.config.prevent_orphans && !page_lines.is_empty() {
+                let remaining_after_this = self.pending_lines.len().saturating_sub(1);
+                if remaining_after_this == 1 && (y + 2.0 * line_h > max_h + 0.01) {
+                    // Placing this line would leave a single-line orphan on the next page.
+                    break;
+                }
+            }
             let mut line = self.pending_lines.pop_front().unwrap();
             line.y = y;
             let is_para_end = next_line.is_paragraph_end;
@@ -539,6 +574,7 @@ pub fn paginate_paragraphs(
         let lead_bytes = raw_no_cr.len() - trimmed_lead.len();
         let trimmed = trimmed_lead.trim_end_matches([' ', '\t', '\u{3000}']);
         if !trimmed.is_empty() {
+            let mut para_lines = Vec::new();
             wrap_paragraph_into(
                 trimmed,
                 doc_offset + lead_bytes,
@@ -547,26 +583,33 @@ pub fn paginate_paragraphs(
                 config,
                 measurer,
                 &mut clusters,
-                |mut line| {
-                    let max_h = config.page_height(pages.len());
-                    if !current_lines.is_empty() && y + line_h > max_h + 0.01 {
-                        let page_index = pages.len();
-                        let byte_start = current_lines.first().map_or(0, |l| l.byte_start);
-                        let byte_end = current_lines.last().map_or(0, |l| l.byte_end);
-                        pages.push(LaidOutPage {
-                            page_index,
-                            byte_start,
-                            byte_end,
-                            lines: std::mem::replace(&mut current_lines, Vec::with_capacity(cap)),
-                        });
-                        y = 0.0;
-                    }
-                    line.y = y;
-                    let is_para_end = line.is_paragraph_end;
-                    current_lines.push(line);
-                    y += line_h + if is_para_end { para_gap } else { 0.0 };
-                },
+                |line| para_lines.push(line),
             );
+            let total_in_para = para_lines.len();
+            for (li, mut line) in para_lines.into_iter().enumerate() {
+                let max_h = config.page_height(pages.len());
+                let overflows = !current_lines.is_empty() && y + line_h > max_h + 0.01;
+                let orphan_next = config.prevent_orphans
+                    && !current_lines.is_empty()
+                    && total_in_para.saturating_sub(li + 1) == 1
+                    && (y + 2.0 * line_h > max_h + 0.01);
+                if overflows || orphan_next {
+                    let page_index = pages.len();
+                    let byte_start = current_lines.first().map_or(0, |l| l.byte_start);
+                    let byte_end = current_lines.last().map_or(0, |l| l.byte_end);
+                    pages.push(LaidOutPage {
+                        page_index,
+                        byte_start,
+                        byte_end,
+                        lines: std::mem::replace(&mut current_lines, Vec::with_capacity(cap)),
+                    });
+                    y = 0.0;
+                }
+                line.y = y;
+                let is_para_end = line.is_paragraph_end;
+                current_lines.push(line);
+                y += line_h + if is_para_end { para_gap } else { 0.0 };
+            }
             non_empty_idx += 1;
         }
         doc_offset += raw.len();
