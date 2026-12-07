@@ -26,6 +26,7 @@ SLINT_PIN = "=1.17.1"
 
 # Allowed `[dependencies]` keys per crate (crate dir name -> (required_allowed, optional_allowed)).
 CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
+    "kindle-diag": (set(), set()),
     "kindle-ime": (set(), set()),
     "kindle-text-layout": (set(), set()),
     "kindle-fonts": ({"libc"}, set()),

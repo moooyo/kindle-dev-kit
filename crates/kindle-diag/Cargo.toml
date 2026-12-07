@@ -1,0 +1,9 @@
+[package]
+name = "kindle-diag"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Zero-dependency bounded rolling diagnostics and opt-in JSONL stage tracer for Kindle apps"
+
+[dependencies]

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/kindle-bench",
+    "crates/kindle-diag",
     "crates/kindle-fonts",
     "crates/kindle-hot-pages",
     "crates/kindle-hw",
