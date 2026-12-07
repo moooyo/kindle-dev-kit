@@ -76,6 +76,13 @@ echo "==> C dbus_lipc host + mock D-Bus tests"
     -o "$TMP_BIN/test_dbus_cli"
 KINDLE_DBUS_TEST_CLI="$TMP_BIN/test_dbus_cli" \
     python3 -m unittest "$ROOT/c/dbus_lipc/tests/test_dbus_lipc.py" -v
+"$CC_BIN" "${CFLAGS[@]}" \
+    "$ROOT/c/dbus_lipc/kindle_dbus.c" \
+    "$ROOT/c/dbus_lipc/kindle_power_observer.c" \
+    "$ROOT/c/dbus_lipc/tests/test_power_observer_cli.c" \
+    -o "$TMP_BIN/test_power_observer_cli"
+KINDLE_POWER_OBS_TEST_CLI="$TMP_BIN/test_power_observer_cli" \
+    python3 -m unittest "$ROOT/c/dbus_lipc/tests/test_power_observer.py" -v
 
 echo "==> C native_query host + mock D-Bus tests"
 "$CC_BIN" "${CFLAGS[@]}" \
@@ -118,6 +125,13 @@ if command -v zig >/dev/null 2>&1; then
         -c "$ROOT/c/launcher/kindle_cover_sleep.c" -o "$TMP_BIN/kindle_cover_sleep.arm.o"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         -c "$ROOT/c/dbus_lipc/kindle_dbus.c" -o "$TMP_BIN/kindle_dbus.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -c "$ROOT/c/dbus_lipc/kindle_power_observer.c" -o "$TMP_BIN/kindle_power_observer.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        "$TMP_BIN/kindle_dbus.arm.o" "$TMP_BIN/kindle_power_observer.arm.o" \
+        "$ROOT/c/dbus_lipc/tests/test_power_observer_cli.c" \
+        -o "$TMP_BIN/test_power_observer_cli.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/test_power_observer_cli.arm"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         -c "$ROOT/c/native_query/kindle_native_query.c" -o "$TMP_BIN/kindle_native_query.arm.o"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \

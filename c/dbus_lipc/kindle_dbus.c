@@ -930,6 +930,7 @@ int kindle_dbus_poll_signal(struct kindle_dbus_client *client,
             return 1;
         }
         free(f.payload);
-        if (timeout_ms == 0) return 0;
+        /* For timeout_ms == 0, keep draining any queued non-signal frames until
+         * a signal is found or poll(..., 0) confirms the socket buffer is empty. */
     }
 }
