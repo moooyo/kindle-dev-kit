@@ -1,11 +1,10 @@
-// Layer @kindle-ui/shell: Filter chips, radio rows, choice tiles, settings
-// sections/rows, and horizontal/vertical swipe area.
+// Layer @kindle-ui/shell: Filter chips, radio rows, choice tiles, and
+// horizontal/vertical swipe area.
 
 import {
     KindleTheme,
     KindleText,
     KindleCaption,
-    KindleChevron,
 } from "../base/index.slint";
 
 export component KindleFilterChip inherits Rectangle {
@@ -194,115 +193,6 @@ export component KindleChoiceTile inherits Rectangle {
     }
 
     tile-touch := TouchArea {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: parent.height;
-        enabled: root.enabled;
-        clicked => { root.clicked(); }
-    }
-}
-
-export component KindleSettingsSection inherits VerticalLayout {
-    in property <string> title: "";
-    spacing: 0px;
-
-    if root.title != "": Rectangle {
-        height: KindleTheme.scribe ? 40px : 34px;
-        KindleCaption {
-            x: 0px;
-            y: 4px;
-            width: parent.width;
-            height: parent.height - 8px;
-            text: root.title;
-            font-weight: 700;
-            color: KindleTheme.secondary;
-        }
-        Rectangle {
-            x: 0px;
-            y: parent.height - KindleTheme.rule-width;
-            width: parent.width;
-            height: KindleTheme.rule-width;
-            background: KindleTheme.ink;
-        }
-    }
-
-    @children
-}
-
-export component KindleSettingsRow inherits Rectangle {
-    in property <string> title;
-    in property <string> value: "";
-    in property <string> subtitle: "";
-    in property <bool> show-chevron: true;
-    in property <bool> enabled: true;
-    in property <bool> separator: true;
-    callback clicked();
-
-    height: root.subtitle == "" ? KindleTheme.row-height : (KindleTheme.scribe ? 72px : 62px);
-    background: row-touch.pressed && root.enabled ? KindleTheme.pale : transparent;
-    accessible-role: button;
-    accessible-label: root.value != "" ? root.title + " · " + root.value : root.title;
-    accessible-enabled: root.enabled;
-    accessible-action-default => {
-        if root.enabled { root.clicked(); }
-    }
-
-    HorizontalLayout {
-        x: 0px;
-        y: 0px;
-        width: parent.width;
-        height: parent.height - (root.separator ? KindleTheme.rule-width : 0px);
-        spacing: 10px;
-        alignment: stretch;
-
-        Rectangle {
-            horizontal-stretch: 1;
-            KindleText {
-                x: 0px;
-                y: root.subtitle == "" ? 0px : 8px;
-                width: parent.width;
-                height: root.subtitle == "" ? parent.height : parent.height * 0.50;
-                text: root.title;
-                color: root.enabled ? KindleTheme.ink : KindleTheme.disabled;
-            }
-            if root.subtitle != "": KindleCaption {
-                x: 0px;
-                y: parent.height * 0.52;
-                width: parent.width;
-                height: parent.height * 0.40;
-                text: root.subtitle;
-                font-size: KindleTheme.meta-size;
-                color: root.enabled ? KindleTheme.secondary : KindleTheme.disabled;
-            }
-        }
-
-        if root.value != "": KindleCaption {
-            text: root.value;
-            color: root.enabled ? KindleTheme.secondary : KindleTheme.disabled;
-            horizontal-alignment: right;
-        }
-
-        if root.show-chevron: Rectangle {
-            width: 20px;
-            KindleChevron {
-                x: 1px;
-                y: (parent.height - self.height) / 2;
-                forward: true;
-                foreground: root.enabled ? KindleTheme.secondary : KindleTheme.disabled;
-            }
-        }
-    }
-
-    if root.separator: Rectangle {
-        x: 0px;
-        y: parent.height - KindleTheme.rule-width;
-        width: parent.width;
-        height: KindleTheme.rule-width;
-        background: KindleTheme.line;
-    }
-
-    row-touch := TouchArea {
         x: 0px;
         y: 0px;
         width: parent.width;

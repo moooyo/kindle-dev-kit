@@ -74,13 +74,10 @@ import {
     KindlePageHeader,
     KindlePageBar,
     KindleBottomNav,
-    KindleStartupSplash,
     KindleSettingsShell,
     KindleFilterChip,
     KindleRadioRow,
     KindleChoiceTile,
-    KindleSettingsSection,
-    KindleSettingsRow,
     KindleSwipeArea,
     KindleCoverCard,
     KindleEmptyState,
@@ -88,19 +85,12 @@ import {
     KindleQrCard,
     KindleStorageSegment,
     KindleStorageMeter,
-    KindleResumeCard,
     KindleDetailShell,
     KindleTabItem,
-    KindleActionSheetItem,
     KindlePopoverItem,
     KindleSelectionAction,
-    KindleSearchBar,
     KindleTabStrip,
-    KindleBookListRow,
     KindleWaitingIndicator,
-    KindleDownloadRow,
-    KindleActionSheet,
-    KindleBanner,
     KindleToast,
     KindlePopoverMenu,
     KindleSelectionBar,
@@ -525,14 +515,8 @@ export component KindleUiSmokeWindow inherits Window {
             width: parent.width - KindleTheme.margin * 2;
             spacing: 12px;
 
-            KindleSettingsSection {
-                title: "Display";
-                KindleSettingsRow {
-                    title: "Refresh Policy";
-                    value: "Every 6 pages";
-                    subtitle: "Balanced quality and speed";
-                    clicked => { root.last-action = "settings:refresh"; }
-                }
+            VerticalLayout {
+                spacing: 0px;
                 KindleRadioRow {
                     title: "High Quality";
                     subtitle: "Full 16-level grayscale";
@@ -615,18 +599,9 @@ export component KindleUiSmokeWindow inherits Window {
         width: parent.width;
         height: parent.height;
 
-        KindleBanner {
-            x: 0px;
-            y: 0px;
-            width: parent.width;
-            message: "Offline mode — showing cached titles";
-            action-label: "Reconnect";
-            action-clicked => { root.last-action = "banner:reconnect"; }
-        }
-
         KindleTabStrip {
             x: 0px;
-            y: KindleTheme.scribe ? 54px : 46px;
+            y: 0px;
             width: parent.width;
             active-id: "books";
             tabs: [
@@ -635,43 +610,6 @@ export component KindleUiSmokeWindow inherits Window {
                 { id: "downloads", label: "Downloads", count: 2 },
             ];
             selected(id) => { root.last-action = "tab:" + id; }
-        }
-
-        KindleSearchBar {
-            x: KindleTheme.margin;
-            y: KindleTheme.scribe ? 120px : 104px;
-            width: parent.width - KindleTheme.margin * 2;
-            query: "三体";
-            focus-input => { root.last-action = "search:focus"; }
-            clear => { root.last-action = "search:clear"; }
-            submit => { root.last-action = "search:submit"; }
-        }
-
-        VerticalLayout {
-            x: KindleTheme.margin;
-            y: KindleTheme.scribe ? 192px : 168px;
-            width: parent.width - KindleTheme.margin * 2;
-            spacing: 0px;
-
-            KindleBookListRow {
-                title: "The Three-Body Problem";
-                subtitle: "Liu Cixin";
-                meta: "Chapter 14 · 42%";
-                badge: "Cached";
-                action-label: "Read";
-                clicked => { root.last-action = "book:open"; }
-                action-clicked => { root.last-action = "book:read"; }
-            }
-
-            KindleDownloadRow {
-                title: "Chapter 15 - 30";
-                status: "12 / 16";
-                progress: 0.75;
-                action-label: "Pause";
-                remove-label: "Remove";
-                action-clicked => { root.last-action = "dl:pause"; }
-                remove-clicked => { root.last-action = "dl:remove"; }
-            }
         }
 
         KindleWaitingIndicator {
@@ -686,32 +624,6 @@ export component KindleUiSmokeWindow inherits Window {
             width: self.preferred-width;
             message: "Added to shelf";
         }
-    }
-
-    if root.active-scene == "shell-action-sheet": Rectangle {
-        width: parent.width;
-        height: parent.height;
-
-        KindleActionSheet {
-            width: parent.width;
-            height: parent.height;
-            title: "Book Actions";
-            items: [
-                { id: "open", label: "Continue Reading", detail: "Ch. 14", enabled: true },
-                { id: "download", label: "Download Next 10 Chapters", detail: "4.2 MB", enabled: true },
-                { id: "remove", label: "Remove from Shelf", detail: "", enabled: true },
-            ];
-            chosen(id) => { root.last-action = "sheet:" + id; }
-            dismissed => { root.active-scene = "shell-library"; }
-        }
-    }
-
-    if root.active-scene == "shell-splash": KindleStartupSplash {
-        width: parent.width;
-        height: parent.height;
-        title: "Kindle Reader";
-        status: "Loading library…";
-        dark: KindleTheme.dark-surface;
     }
 
     if root.active-scene == "shell-t7a-controls": Rectangle {
@@ -834,17 +746,6 @@ export component KindleUiSmokeWindow inherits Window {
             width: parent.width - KindleTheme.margin * 2;
             spacing: KindleTheme.gap-sm;
 
-            KindleSearchBar {
-                query: "三体";
-                composition: "diqiu";
-                editing: true;
-                trailing-label: "Cancel";
-                focus-input => { root.last-action = "t7c:focus"; }
-                clear => { root.last-action = "t7c:clear"; }
-                submit => { root.last-action = "t7c:submit"; }
-                trailing-clicked => { root.last-action = "t7c:cancel"; }
-            }
-
             KindleCatalogRow {
                 ordinal: "01";
                 title: "Chapter 1: Silent Spring";
@@ -859,33 +760,6 @@ export component KindleUiSmokeWindow inherits Window {
                     label: "Download";
                     clicked => { root.last-action = "t7c:cat-dl"; }
                 }
-            }
-
-            KindleBookListRow {
-                cover-width: KindleTheme.scribe ? 56px : 46px;
-                cover-height: KindleTheme.scribe ? 78px : 64px;
-                placeholder-text: "Book";
-                title: "The Dark Forest";
-                subtitle: "Liu Cixin";
-                meta: "Reading · 62%";
-                trailing-slot-width: KindleTheme.touch;
-                clicked => { root.last-action = "t7c:book"; }
-                KindleIconButton {
-                    icon: "bookmark";
-                    label: "Saved";
-                    selected: true;
-                }
-            }
-
-            KindleDownloadRow {
-                show-cover: true;
-                title: "Volume 2";
-                subtitle: "Chapters 11–20";
-                status: "14 / 20";
-                progress: 0.7;
-                selected: true;
-                action-label: "Pause";
-                remove-label: "Remove";
             }
 
             HorizontalLayout {
@@ -958,14 +832,6 @@ export component KindleUiSmokeWindow inherits Window {
             VerticalLayout {
                 padding: KindleTheme.margin;
                 spacing: KindleTheme.gap-md;
-
-                KindleResumeCard {
-                    eyebrow: "CONTINUE READING";
-                    title: "Chapter 12";
-                    subtitle: "Page 42 of 68";
-                    progress: 0.62;
-                    action-label: "Resume";
-                }
 
                 HorizontalLayout {
                     spacing: KindleTheme.gap-sm;
@@ -1079,8 +945,8 @@ export component KindleUiSmokeWindow inherits Window {
         VerticalLayout {
             padding: KindleTheme.margin;
             spacing: KindleTheme.gap-sm;
-            KindleSettingsRow { title: "Auto Sync"; value: "Wi-Fi only"; }
-            KindleSettingsRow { title: "Cache Limit"; value: "512 MB"; }
+            KindleToggleRow { text: "Auto Sync"; checked: true; }
+            KindleRadioRow { title: "Wi-Fi only"; selected: true; }
         }
     }
 
