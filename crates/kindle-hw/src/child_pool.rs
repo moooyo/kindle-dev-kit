@@ -52,50 +52,60 @@ impl ChildPermitPool {
         self.counts.load(Ordering::Acquire) == 0
     }
 
+    fn update_counts(&self, mut f: impl FnMut(u64) -> Option<u64>) -> bool {
+        let mut cur = self.counts.load(Ordering::Acquire);
+        loop {
+            let Some(next) = f(cur) else {
+                return false;
+            };
+            match self.counts.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
     /// Acquire one active permit if `active + retired < max_in_flight`.
     pub fn try_acquire(&self) -> bool {
-        self.counts
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let (active, retired) = unpack(cur);
-                if active.saturating_add(retired) >= self.max_in_flight {
-                    return None;
-                }
-                Some(pack(active + 1, retired))
-            })
-            .is_ok()
+        self.update_counts(|cur| {
+            let (active, retired) = unpack(cur);
+            if active.saturating_add(retired) >= self.max_in_flight {
+                return None;
+            }
+            Some(pack(active + 1, retired))
+        })
     }
 
     /// Release an active permit after the child exited and was reaped normally.
     pub fn release_active_reaped(&self) -> bool {
-        self.counts
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let (active, retired) = unpack(cur);
-                active.checked_sub(1).map(|a| pack(a, retired))
-            })
-            .is_ok()
+        self.update_counts(|cur| {
+            let (active, retired) = unpack(cur);
+            active.checked_sub(1).map(|a| pack(a, retired))
+        })
     }
 
     /// Transition an active child into the retired-pending-reap state without
     /// freeing its capacity slot yet.
     pub fn mark_retired(&self) -> bool {
-        self.counts
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let (active, retired) = unpack(cur);
-                let a = active.checked_sub(1)?;
-                let r = retired.checked_add(1)?;
-                Some(pack(a, r))
-            })
-            .is_ok()
+        self.update_counts(|cur| {
+            let (active, retired) = unpack(cur);
+            let a = active.checked_sub(1)?;
+            let r = retired.checked_add(1)?;
+            Some(pack(a, r))
+        })
     }
 
     /// Release a retired permit once the child has been confirmed reaped.
     pub fn mark_retired_reaped(&self) -> bool {
-        self.counts
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let (active, retired) = unpack(cur);
-                retired.checked_sub(1).map(|r| pack(active, r))
-            })
-            .is_ok()
+        self.update_counts(|cur| {
+            let (active, retired) = unpack(cur);
+            retired.checked_sub(1).map(|r| pack(active, r))
+        })
     }
 }
 

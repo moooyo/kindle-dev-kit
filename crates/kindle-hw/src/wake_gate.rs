@@ -28,15 +28,21 @@ impl WakeGate {
     /// Returns `true` iff the gate is neither stopped nor already pending,
     /// meaning the caller should post a wake callback onto the event loop.
     pub fn request(&self) -> bool {
-        self.state
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                if (cur & (PENDING | STOPPED)) != 0 {
-                    None
-                } else {
-                    Some(cur | PENDING)
-                }
-            })
-            .is_ok()
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & (PENDING | STOPPED)) != 0 {
+                return false;
+            }
+            match self.state.compare_exchange_weak(
+                cur,
+                cur | PENDING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(observed) => cur = observed,
+            }
+        }
     }
 
     /// Release the pending slot at the start of event-loop dispatch.
