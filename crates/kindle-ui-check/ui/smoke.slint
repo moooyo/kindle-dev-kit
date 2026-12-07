@@ -20,6 +20,9 @@ import {
     KindleToggleRow,
     KindleStatusBar,
     KindleHeaderPager,
+    KindleSwitch,
+    KindleCheckbox,
+    KindleChip,
     KindleSlider,
     KindleSleepModel,
     KindleSleepScreen,
@@ -656,6 +659,9 @@ export component KindleUiSmokeWindow inherits Window {
                 KindleGlyph { name: "plus"; }
                 KindleGlyph { name: "wifi"; }
                 KindleGlyph { name: "bookmark"; active: true; }
+                KindleSwitch { checked: true; label: "Switch"; }
+                KindleCheckbox { checked: true; label: "Check"; }
+                KindleChip { text: "Filter"; selected: true; }
                 KindleHeaderPager {
                     current: 1;
                     total: 1;

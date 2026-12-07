@@ -1,8 +1,13 @@
 //! Compile-and-render smoke verification crate for `@kindle-ui` (T3-A + T3-B),
-//! driven by `kindle-ui-harness` (T4-D).
+//! driven by `kindle-ui-harness` (T4-D), plus reusable static E-ink UI
+//! constraint checks in [`constraints`].
 //!
-//! Consuming applications do not depend on this crate; they point `slint-build`
-//! directly at `third_party/kindle-dev-kit/ui` via `with_library_paths`.
+//! Consuming applications do not depend on this crate for runtime rendering;
+//! they point `slint-build` directly at `third_party/kindle-dev-kit/ui` via
+//! `with_library_paths`, and may depend on `kindle-ui-check` as a dev-dependency
+//! to reuse [`constraints`].
+
+pub mod constraints;
 
 slint::include_modules!();
 
@@ -104,5 +109,48 @@ mod tests {
         // Verify synthetic pointer tap replay executes cleanly without panicking.
         window.tap(100.0, 100.0);
         window.swipe(400.0, 400.0, 120.0, 400.0, 4);
+    }
+
+    #[test]
+    fn shared_ui_kit_passes_static_eink_constraints() {
+        let ui_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui");
+        let files = constraints::collect_slint_files(&ui_root).expect("collect kit ui/*.slint");
+        assert!(!files.is_empty());
+
+        let forbidden = constraints::check_forbidden_eink_primitives_with_options(
+            &ui_root,
+            &files,
+            constraints::EinkConstraintOptions {
+                forbid_scrolling_containers: false,
+                ..constraints::EinkConstraintOptions::default()
+            },
+        )
+        .expect("check forbidden primitives");
+        assert!(
+            forbidden.is_empty(),
+            "Kit @kindle-ui forbidden primitive violations:\n{}",
+            forbidden.join("\n")
+        );
+
+        let palette = constraints::check_monochrome_palette(&ui_root, &files)
+            .expect("check monochrome palette");
+        assert!(
+            palette.is_empty(),
+            "Kit @kindle-ui non-monochrome hex violations:\n{}",
+            palette.join("\n")
+        );
+
+        let touch = constraints::check_touch_targets(
+            &ui_root,
+            &files,
+            &["KindleSwitch", "KindleCheckbox", "KindleChip"],
+            constraints::DEFAULT_MIN_TOUCH_TARGET_PX,
+        )
+        .expect("check touch targets");
+        assert!(
+            touch.is_empty(),
+            "Kit @kindle-ui touch target violations:\n{}",
+            touch.join("\n")
+        );
     }
 }

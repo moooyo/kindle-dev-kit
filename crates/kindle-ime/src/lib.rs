@@ -863,6 +863,102 @@ impl PinyinInput {
     }
 }
 
+/// Stateful soft-keyboard controller pairing an application-defined target `T`
+/// with a [`PinyinInput`] session.
+#[derive(Clone, Debug)]
+pub struct ImeController<T> {
+    pub active_target: Option<T>,
+    pub title: String,
+    pub input: PinyinInput,
+}
+
+impl<T> Default for ImeController<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> ImeController<T> {
+    pub fn new() -> Self {
+        Self {
+            active_target: None,
+            title: String::new(),
+            input: PinyinInput::default(),
+        }
+    }
+
+    pub fn open(
+        &mut self,
+        target: T,
+        title: impl Into<String>,
+        initial_text: &str,
+        english_default: bool,
+    ) {
+        self.active_target = Some(target);
+        self.title = title.into();
+        self.input = PinyinInput::new(initial_text);
+        self.input.language = if english_default {
+            InputLanguage::English
+        } else {
+            InputLanguage::Chinese
+        };
+    }
+
+    pub fn close(&mut self) {
+        self.active_target = None;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.active_target.is_some()
+    }
+
+    pub fn press_key(&mut self, key: &str, dictionary: &Dictionary) -> InputIntent {
+        self.input.press(key, dictionary)
+    }
+
+    pub fn backspace(&mut self, dictionary: &Dictionary) -> InputIntent {
+        self.input.press("backspace", dictionary)
+    }
+
+    pub fn space(&mut self, dictionary: &Dictionary) -> InputIntent {
+        self.input.press("space", dictionary)
+    }
+
+    pub fn pick_candidate(&mut self, candidate: &str, dictionary: &Dictionary) -> bool {
+        self.input.choose(candidate, dictionary)
+    }
+
+    pub fn page_step(&mut self, delta: i32, dictionary: &Dictionary) {
+        self.input.step_candidate_page(delta, dictionary);
+    }
+
+    pub fn switch_mode(&mut self, mode: &str, dictionary: &Dictionary) -> bool {
+        self.input.set_mode(mode, dictionary)
+    }
+
+    pub const fn mode_str(&self) -> &'static str {
+        match self.input.language {
+            InputLanguage::Chinese => "pinyin",
+            InputLanguage::English => "english",
+            InputLanguage::Numeric => "numbers",
+        }
+    }
+
+    pub fn candidates(&self, dictionary: &Dictionary) -> Vec<String> {
+        self.input.candidates(dictionary)
+    }
+
+    pub fn pagination(&self, dictionary: &Dictionary) -> (usize, usize) {
+        self.input.candidate_pagination(dictionary)
+    }
+
+    pub fn submit_text(&mut self, dictionary: &Dictionary) -> Option<(T, String)> {
+        let target = self.active_target.take()?;
+        self.input.commit_first(dictionary);
+        Some((target, self.input.query.clone()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1018,5 +1114,36 @@ shujia\t书架\t2
             idle.candidate_pagination_with(|_| panic!("should not query dictionary")),
             (1, 1)
         );
+    }
+
+    #[test]
+    fn ime_controller_tracks_target_mode_and_submission() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Field {
+            Search,
+            Url,
+        }
+
+        let d = dict();
+        let mut ctrl = ImeController::<Field>::new();
+        assert!(!ctrl.is_open());
+
+        ctrl.open(Field::Search, "Search", "", false);
+        assert!(ctrl.is_open());
+        assert_eq!(ctrl.mode_str(), "pinyin");
+        ctrl.press_key("n", &d);
+        ctrl.press_key("i", &d);
+        assert!(!ctrl.candidates(&d).is_empty());
+        let (target, text) = ctrl.submit_text(&d).expect("submitted");
+        assert_eq!(target, Field::Search);
+        assert!(!text.is_empty());
+        assert!(!ctrl.is_open());
+
+        ctrl.open(Field::Url, "URL", "https://", true);
+        assert_eq!(ctrl.mode_str(), "english");
+        ctrl.switch_mode("numbers", &d);
+        assert_eq!(ctrl.mode_str(), "numbers");
+        ctrl.close();
+        assert!(!ctrl.is_open());
     }
 }
