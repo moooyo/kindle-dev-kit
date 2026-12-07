@@ -24,6 +24,7 @@ pub mod refresh;
 pub mod refresh_policy;
 pub mod sleep_presentation;
 pub mod sleep_runtime;
+pub mod startup_style;
 pub mod storage_io;
 pub mod supervisor_protocol;
 pub mod system;
@@ -84,6 +85,10 @@ pub use sleep_presentation::SleepPresentationControl;
 pub use sleep_runtime::{
     CoverProgress, DEFAULT_COVER_PRESENTATION_TIMEOUT, DEFAULT_RESUME_TIMEOUT,
     DEFAULT_SUSPEND_TIMEOUT, ManagedSleepCoordinator, SleepCoverRuntime, SleepPhase,
+};
+pub use startup_style::{
+    DEFAULT_SIDECAR_FILENAME, DatabaseStamp, StartupStyle, cached_style_for_db, database_stamp,
+    normalize_language, persist_style_for_db, read_cached_style, write_cached_style,
 };
 pub use storage_io::{
     CommitDurabilityError, RollingLogConfig, RollingRecordLog, commit_staged_file_durable,

@@ -36,6 +36,7 @@ mod portrait_events;
 mod portrait_pose;
 mod portrait_runtime;
 mod power;
+pub mod prepared_pixels;
 mod refresh;
 mod render_control;
 mod sleep_presentation;
@@ -69,6 +70,9 @@ pub use portrait::NativePortraitOrientation;
 pub use portrait_pose::{
     NativePortraitSensorHandle, NativePortraitSensorObservation, observe_native_portrait_sensor,
     observe_native_portrait_sensor_retained, read_native_portrait_pose,
+};
+pub use prepared_pixels::{
+    DEFAULT_MAX_VIEWPORT_PIXELS, PreparedPixels, PreparedPixelsError, unique_pixel_bytes,
 };
 pub use refresh::{
     PhysicalRect, RefreshArea, RefreshError, RefreshHandle, RefreshRequest, RefreshWaveform,
