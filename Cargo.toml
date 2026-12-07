@@ -13,15 +13,23 @@ members = [
     "crates/slint-backend-kindle",
 ]
 exclude = [
+    "vendor/i-slint-core",
     "vendor/i-slint-renderer-software",
+    "vendor/image-triangle-reference-0.25.10",
     "vendor/image-webp",
     "vendor/libjpeg-turbo-3.1.0",
     "vendor/png",
+    "vendor/swash",
+    "vendor/zeno",
+    "vendor/zip",
     "vendor/zune-jpeg",
 ]
 
 [patch.crates-io]
+i-slint-core = { path = "vendor/i-slint-core" }
 i-slint-renderer-software = { path = "vendor/i-slint-renderer-software" }
 image-webp = { path = "vendor/image-webp" }
 png = { path = "vendor/png" }
+swash = { path = "vendor/swash" }
+zeno = { path = "vendor/zeno" }
 zune-jpeg = { path = "vendor/zune-jpeg" }
