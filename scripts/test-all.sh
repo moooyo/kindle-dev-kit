@@ -127,8 +127,8 @@ python3 -m unittest "$ROOT/c/native_query/tests/test_startup_snapshot.py" -v
 echo "==> Rust workspace tests (kindle-fonts + kindle-hot-pages + kindle-hw + kindle-imaging + kindle-ime + kindle-text-layout + kindle-ui-harness + slint-backend-kindle + kindle-ui-check)"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test --workspace --manifest-path "$ROOT/Cargo.toml"
 
-echo "==> Rust kindle-imaging c-neon + jpeg-luma FFI parity tests"
-CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-imaging --features c-neon,jpeg-luma --manifest-path "$ROOT/Cargo.toml"
+echo "==> Rust kindle-imaging c-neon + jpeg-luma + png-luma + turbo-jpeg FFI parity tests"
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-imaging --features c-neon,jpeg-luma,png-luma,turbo-jpeg --manifest-path "$ROOT/Cargo.toml"
 
 if command -v zig >/dev/null 2>&1; then
     echo "==> ARMv7 musl static cross-compile check (C libraries)"

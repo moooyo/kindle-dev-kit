@@ -18,11 +18,15 @@ pub mod grayscale;
 #[cfg(feature = "jpeg-luma")]
 pub mod jpeg;
 mod parallel;
+#[cfg(feature = "png-luma")]
+pub mod png_luma;
 pub mod pool;
 pub mod qr;
 pub mod resize;
 pub mod spatial_dither;
 pub mod triangle_q15;
+#[cfg(feature = "turbo-jpeg")]
+pub mod turbo_jpeg;
 #[cfg(feature = "webp-luma")]
 pub mod webp;
 
@@ -60,6 +64,10 @@ pub use grayscale::{
 };
 #[cfg(feature = "jpeg-luma")]
 pub use jpeg::{JpegDecodeError, decode_jpeg_direct_luma};
+#[cfg(feature = "png-luma")]
+pub use png_luma::{PngDecodeError, decode_png_direct_luma_with_cancel};
+#[cfg(feature = "turbo-jpeg")]
+pub use turbo_jpeg::{TurboJpegError, decode_turbo_jpeg_gray_with_cancel};
 #[cfg(feature = "webp-luma")]
 pub use webp::{WebpDecodeError, decode_webp_direct_luma};
 pub use pool::PixelBufferPool;

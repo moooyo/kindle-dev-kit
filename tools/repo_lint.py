@@ -31,7 +31,7 @@ CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
     "kindle-fonts": ({"libc"}, set()),
     "kindle-hot-pages": ({"libc"}, set()),
     "kindle-hw": ({"libc", "log"}, set()),
-    "kindle-imaging": (set(), {"image-webp", "zune-core", "zune-jpeg"}),
+    "kindle-imaging": (set(), {"image-webp", "png", "zune-core", "zune-jpeg"}),
     "kindle-ui-harness": ({"kindle-hw", "slint"}, set()),
     "kindle-ui-check": ({"kindle-ui-harness", "slint"}, set()),
     "kindle-bench": (

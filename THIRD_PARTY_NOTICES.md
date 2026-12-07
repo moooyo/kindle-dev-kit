@@ -33,6 +33,10 @@ applications (`aidokuForKindle`, `weread`, `bilicomics`).
   `StartupSansSC.otf` (derived from Noto Sans CJK SC Regular under OFL-1.1 with
   original Adobe copyright and license metadata preserved). Large `.otf.gz` font
   binaries remain outside this repository.
+- `vendor/libjpeg-turbo-3.1.0/` — Decode-only subset of libjpeg-turbo 3.1.0 with
+  ARMv7 NEON SIMD routines, distributed under the IJG License, Modified (3-clause)
+  BSD License, and zlib License (see `vendor/libjpeg-turbo-3.1.0/LICENSE.md` and
+  `vendor/libjpeg-turbo-3.1.0/README.ijg`).
 
 ## Provenance
 

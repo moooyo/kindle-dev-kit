@@ -84,7 +84,7 @@ pub fn filesystem_free_bytes(path: &Path) -> u64 {
     filesystem_free_bytes_checked(path).unwrap_or(0)
 }
 
-fn terminate_child(child: &mut Child, kill_process_group: bool) {
+fn retire_child(mut child: Child, kill_process_group: bool, grace: Duration) -> Option<Child> {
     if kill_process_group {
         let pid = child.id() as libc::pid_t;
         if pid > 0 {
@@ -95,7 +95,18 @@ fn terminate_child(child: &mut Child, kill_process_group: bool) {
         }
     }
     let _ = child.kill();
-    let _ = child.wait();
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return Some(child);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 /// Execute a device helper command (such as `lipc-get-prop`) with a hard wall
@@ -125,6 +136,37 @@ pub fn bounded_command_with_options(
     options: BoundedCommandOptions,
     cancelled: impl Fn() -> bool,
 ) -> io::Result<String> {
+    let (res, _unreaped) =
+        bounded_command_internal(program, args, timeout, options, cancelled);
+    res
+}
+
+fn bounded_command_internal(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    options: BoundedCommandOptions,
+    cancelled: impl Fn() -> bool,
+) -> (io::Result<String>, Option<Child>) {
+    if cancelled() {
+        return (
+            Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("{program} cancelled"),
+            )),
+            None,
+        );
+    }
+    if timeout.is_zero() {
+        return (
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{program} timed out"),
+            )),
+            None,
+        );
+    }
+
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -141,44 +183,73 @@ pub fn bounded_command_with_options(
             });
         }
     }
-    let mut child = cmd.spawn()?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("bounded command missing stdout pipe"))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (Err(e), None),
+    };
+    let child_pid = child.id() as libc::pid_t;
+    let Some(mut stdout) = child.stdout.take() else {
+        let rem = retire_child(child, options.kill_process_group, Duration::from_millis(50));
+        return (
+            Err(io::Error::other("bounded command missing stdout pipe")),
+            rem,
+        );
+    };
     let fd = stdout.as_raw_fd();
     // SAFETY: owned pipe fd; O_NONBLOCK prevents inherited writers from
     // blocking past the deadline after child exit.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         let err = io::Error::last_os_error();
-        terminate_child(&mut child, options.kill_process_group);
-        return Err(err);
+        let rem = retire_child(child, options.kill_process_group, Duration::from_millis(50));
+        return (Err(err), rem);
     }
 
     let deadline = Instant::now() + timeout;
     let mut output = Vec::new();
     let mut buf = [0u8; 1024];
+    let mut stdout_eof = false;
+
+    struct DrainStatus {
+        overflow: bool,
+        eof: bool,
+    }
 
     let drain = |stdout: &mut std::process::ChildStdout,
                  output: &mut Vec<u8>,
                  buf: &mut [u8; 1024]|
-     -> io::Result<bool> {
+     -> io::Result<DrainStatus> {
         loop {
             match stdout.read(buf) {
-                Ok(0) => return Ok(false),
+                Ok(0) => {
+                    return Ok(DrainStatus {
+                        overflow: false,
+                        eof: true,
+                    });
+                }
                 Ok(n) => {
                     let remaining = options.max_output_bytes.saturating_sub(output.len());
                     if n > remaining && options.reject_on_overflow {
-                        return Ok(true);
+                        return Ok(DrainStatus {
+                            overflow: true,
+                            eof: false,
+                        });
                     }
                     let take = n.min(remaining);
                     output.extend_from_slice(&buf[..take]);
                     if output.len() >= options.max_output_bytes && !options.reject_on_overflow {
-                        return Ok(false);
+                        return Ok(DrainStatus {
+                            overflow: false,
+                            eof: false,
+                        });
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(false),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(DrainStatus {
+                        overflow: false,
+                        eof: false,
+                    });
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
@@ -187,67 +258,114 @@ pub fn bounded_command_with_options(
 
     loop {
         if cancelled() {
-            terminate_child(&mut child, options.kill_process_group);
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                format!("{program} cancelled"),
-            ));
+            let rem = retire_child(child, options.kill_process_group, Duration::from_millis(50));
+            return (
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    format!("{program} cancelled"),
+                )),
+                rem,
+            );
         }
 
-        match drain(&mut stdout, &mut output, &mut buf) {
-            Ok(true) => {
-                terminate_child(&mut child, options.kill_process_group);
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{program} output exceeded {} bytes",
-                        options.max_output_bytes
-                    ),
-                ));
+        if !stdout_eof {
+            match drain(&mut stdout, &mut output, &mut buf) {
+                Ok(st) if st.overflow => {
+                    let rem =
+                        retire_child(child, options.kill_process_group, Duration::from_millis(50));
+                    return (
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "{program} output exceeded {} bytes",
+                                options.max_output_bytes
+                            ),
+                        )),
+                        rem,
+                    );
+                }
+                Ok(st) => {
+                    if st.eof {
+                        stdout_eof = true;
+                    }
+                }
+                Err(e) => {
+                    let rem =
+                        retire_child(child, options.kill_process_group, Duration::from_millis(50));
+                    return (Err(e), rem);
+                }
             }
-            Ok(false) => {}
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if options.kill_process_group && child_pid > 0 {
+                    // Kill any lingering descendants that inherited the stdout pipe.
+                    unsafe {
+                        libc::kill(-child_pid, libc::SIGKILL);
+                    }
+                }
+                if !stdout_eof {
+                    if let Ok(st) = drain(&mut stdout, &mut output, &mut buf) {
+                        if st.overflow {
+                            return (
+                                Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "{program} output exceeded {} bytes",
+                                        options.max_output_bytes
+                                    ),
+                                )),
+                                None,
+                            );
+                        }
+                    }
+                }
+                if !status.success() {
+                    return (
+                        Err(io::Error::other(format!("{program} exited with {status}"))),
+                        None,
+                    );
+                }
+                return (
+                    String::from_utf8(output)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
+                    None,
+                );
+            }
+            Ok(None) => {}
             Err(e) => {
-                terminate_child(&mut child, options.kill_process_group);
-                return Err(e);
+                let rem =
+                    retire_child(child, options.kill_process_group, Duration::from_millis(50));
+                return (Err(e), rem);
             }
-        }
-
-        if let Some(status) = child.try_wait()? {
-            if let Ok(true) = drain(&mut stdout, &mut output, &mut buf) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{program} output exceeded {} bytes",
-                        options.max_output_bytes
-                    ),
-                ));
-            }
-            if !status.success() {
-                return Err(io::Error::other(format!("{program} exited with {status}")));
-            }
-            return String::from_utf8(output)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e));
         }
 
         let now = Instant::now();
         if now >= deadline {
-            terminate_child(&mut child, options.kill_process_group);
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{program} timed out"),
-            ));
+            let rem = retire_child(child, options.kill_process_group, Duration::from_millis(50));
+            return (
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{program} timed out"),
+                )),
+                rem,
+            );
         }
-        let wait_ms = (deadline - now)
-            .min(Duration::from_millis(25))
-            .as_millis()
-            .clamp(1, i32::MAX as u128) as i32;
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `pfd` points to valid stack storage.
-        let _ = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        let wait = (deadline - now).min(Duration::from_millis(25));
+        if stdout_eof {
+            // Avoid 100% CPU POLLHUP busy-spin when child closed stdout before exiting.
+            std::thread::sleep(wait);
+        } else {
+            let wait_ms = wait.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to valid stack storage.
+            let _ = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        }
     }
 }
 
@@ -547,10 +665,33 @@ impl CommandPool {
                 "command pool capacity reached",
             ));
         }
-        let result = bounded_command_with_options(program, args, timeout, options, || {
+        struct ActivePermitGuard<'a> {
+            pool: &'a CommandPool,
+            handled: bool,
+        }
+        impl Drop for ActivePermitGuard<'_> {
+            fn drop(&mut self) {
+                if !self.handled {
+                    self.pool.permits.release_active_reaped();
+                }
+            }
+        }
+        let mut guard = ActivePermitGuard {
+            pool: self,
+            handled: false,
+        };
+        let (result, unreaped) = bounded_command_internal(program, args, timeout, options, || {
             self.quiescing.load(Ordering::Acquire) || cancelled()
         });
-        self.permits.release_active_reaped();
+        if let Some(child) = unreaped {
+            self.permits.mark_retired();
+            let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+            retired.push(child);
+            guard.handled = true;
+        } else {
+            self.permits.release_active_reaped();
+            guard.handled = true;
+        }
         result
     }
 
@@ -648,6 +789,18 @@ mod tests {
             || false,
         );
         assert_eq!(timed_out.unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        let zero_timeout = bounded_command("sh", &["-c", "printf hi"], Duration::ZERO, || false);
+        assert_eq!(zero_timeout.unwrap_err().kind(), io::ErrorKind::TimedOut);
+
+        let closed_stdout = bounded_command(
+            "sh",
+            &["-c", "printf eof_ok; exec 1>&-; sleep 0.05"],
+            Duration::from_secs(2),
+            || false,
+        )
+        .expect("closed stdout before exit should not busy-spin");
+        assert_eq!(closed_stdout, "eof_ok");
 
         let cancel = Arc::new(AtomicBool::new(true));
         let c = cancel.clone();

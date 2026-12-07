@@ -21,8 +21,15 @@ jpeg-luma = ["dep:zune-core", "dep:zune-jpeg"]
 # Optional direct Y-plane (luma) WebP decoding via `image-webp` (with ARMv7 NEON
 # VP8 IDCT / IWHT / loop-filter fast paths when patched to `vendor/image-webp`).
 webp-luma = ["dep:image-webp"]
+# Optional row-streaming direct-to-luma PNG decoding via `png` (converts RGB/RGBA/
+# LumaA rows in L1 cache without allocating a full-page RGB/RGBA buffer).
+png-luma = ["dep:png"]
+# Optional vendored libjpeg-turbo 3.1.0 8-bit JPEG-to-luma decoder with ARMv7 NEON
+# IDCT and 16-scanline cooperative cancellation (zero extra Cargo dependencies).
+turbo-jpeg = []
 
 [dependencies]
 image-webp = { version = "0.2", optional = true }
+png = { version = "0.17", optional = true }
 zune-core = { version = "0.5", optional = true }
 zune-jpeg = { version = "0.5", optional = true }

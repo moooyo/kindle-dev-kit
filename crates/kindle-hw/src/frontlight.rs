@@ -202,9 +202,32 @@ impl LightWorker {
         self.replies.try_recv()
     }
 
+    /// Non-blocking reply poll that treats channel disconnect while stopping as
+    /// `Ok(None)` instead of an error.
+    pub fn try_recv_nonblocking(&self) -> io::Result<Option<LightReply>> {
+        match self.replies.try_recv() {
+            Ok(reply) => Ok(Some(reply)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => {
+                if self.stopping.load(Ordering::Acquire) {
+                    Ok(None)
+                } else {
+                    Err(io::Error::other("lighting worker channel closed"))
+                }
+            }
+        }
+    }
+
+    /// Signal the worker to stop without blocking; idempotent so repeated polls
+    /// enqueue at most one `Command::Stop` message.
+    pub fn request_stop(&self) {
+        if !self.stopping.swap(true, Ordering::AcqRel) {
+            let _ = self.commands.send(Command::Stop);
+        }
+    }
+
     pub fn stop(&mut self, timeout: Duration) -> io::Result<()> {
-        self.stopping.store(true, Ordering::Release);
-        let _ = self.commands.send(Command::Stop);
+        self.request_stop();
         let Some(handle) = self.thread.as_ref() else {
             return Ok(());
         };
@@ -238,6 +261,12 @@ impl LightWorker {
     }
 }
 
+impl Drop for LightWorker {
+    fn drop(&mut self) {
+        self.request_stop();
+    }
+}
+
 fn run_worker<B: LightBackend>(
     backend: &B,
     requests: &Receiver<Command>,
@@ -252,10 +281,17 @@ fn run_worker<B: LightBackend>(
             break;
         };
         let result = match request {
-            LightRequest::Query { brightness, warmth } => LightResult::Query {
-                brightness: brightness.then(|| backend.query(LightKind::Brightness)),
-                warmth: warmth.then(|| backend.query(LightKind::Warmth)),
-            },
+            LightRequest::Query { brightness, warmth } => {
+                let b = brightness.then(|| backend.query(LightKind::Brightness));
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                let w = warmth.then(|| backend.query(LightKind::Warmth));
+                LightResult::Query {
+                    brightness: b,
+                    warmth: w,
+                }
+            }
             LightRequest::Set { kind, value } => {
                 let clamped = clamp_level(value);
                 LightResult::Set {
@@ -265,6 +301,9 @@ fn run_worker<B: LightBackend>(
                 }
             }
         };
+        if stopping.load(Ordering::Acquire) {
+            break;
+        }
         if results.send(LightReply { id, result }).is_err() {
             break;
         }
@@ -334,5 +373,54 @@ mod tests {
         assert_eq!(replies.len(), 2);
         assert_eq!(*backend.brightness.lock().unwrap(), 24);
         worker.stop(Duration::from_secs(2)).unwrap();
+        assert!(worker.try_recv_nonblocking().unwrap().is_none());
+    }
+
+    #[test]
+    fn light_worker_request_stop_is_idempotent_and_cancels_mid_query() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct BlockingLight {
+            calls: AtomicUsize,
+            entered: Sender<()>,
+            release: Mutex<Option<Receiver<()>>>,
+        }
+
+        impl LightBackend for BlockingLight {
+            fn query(&self, _kind: LightKind) -> io::Result<u8> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                let _ = self.entered.send(());
+                if let Some(rx) = self.release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
+                }
+                Ok(10)
+            }
+
+            fn set(&self, _kind: LightKind, _value: u8) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let backend = Arc::new(BlockingLight {
+            calls: AtomicUsize::new(0),
+            entered: entered_tx,
+            release: Mutex::new(Some(release_rx)),
+        });
+
+        let mut worker = LightWorker::spawn(backend.clone(), "test-light-cancel").unwrap();
+        worker
+            .send(1, LightRequest::Query { brightness: true, warmth: true })
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Repeated zero-timeout stop polls must not block and must only enqueue one Stop.
+        assert!(worker.stop(Duration::ZERO).is_err());
+        assert!(worker.stop(Duration::ZERO).is_err());
+        let _ = release_tx.send(());
+        worker.stop(Duration::from_secs(2)).unwrap();
+        // Warmth query should have been skipped because stopping was set mid-query.
+        assert_eq!(backend.calls.load(Ordering::Acquire), 1);
     }
 }

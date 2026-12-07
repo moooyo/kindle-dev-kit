@@ -15,6 +15,7 @@ members = [
 exclude = [
     "vendor/i-slint-renderer-software",
     "vendor/image-webp",
+    "vendor/libjpeg-turbo-3.1.0",
     "vendor/png",
     "vendor/zune-jpeg",
 ]
