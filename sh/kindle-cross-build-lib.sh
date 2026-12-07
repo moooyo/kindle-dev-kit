@@ -71,6 +71,32 @@ kindle_write_build_profile_marker() {
     chmod 0644 "$_kcb_marker"
 }
 
+# Prepare a staging directory while enforcing official-bundle profile/path guards
+# and symlink rejection, then write `.kindle-build-profile`.
+kindle_prepare_stage_dir() {
+    _kcb_stage_dir="${1:-}"
+    if [ -z "$_kcb_stage_dir" ]; then
+        printf 'error: staging directory path is required\n' >&2
+        return 1
+    fi
+    _kcb_stage_profile=$(kindle_cargo_profile "${2:-}") || return $?
+    kindle_guard_official_bundle "$_kcb_stage_profile" || return $?
+    if [ "${KINDLE_OFFICIAL_BUNDLE:-0}" = "1" ]; then
+        case "$_kcb_stage_dir" in
+            *release-fast*|*kindle-fast*)
+                printf 'error: KINDLE_OFFICIAL_BUNDLE=1 forbids fast staging path: %s\n' "$_kcb_stage_dir" >&2
+                return 64
+                ;;
+        esac
+    fi
+    _kindle_reject_symlink_path "$_kcb_stage_dir" || return 1
+    if [ -e "$_kcb_stage_dir" ] && [ ! -d "$_kcb_stage_dir" ]; then
+        printf 'error: staging path exists and is not a directory: %s\n' "$_kcb_stage_dir" >&2
+        return 1
+    fi
+    kindle_write_build_profile_marker "$_kcb_stage_dir" "$_kcb_stage_profile"
+}
+
 kindle_require_cmd() {
     _kcb_cmd="$1"
     _kcb_hint="${2:-}"

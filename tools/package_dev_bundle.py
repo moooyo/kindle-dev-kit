@@ -25,6 +25,20 @@ import byte_verified_zip  # noqa: E402
 
 _FORBIDDEN_FAST_PATH_TOKENS = ("release-fast", "kindle-fast")
 _BUILD_PROFILE_MARKER = ".kindle-build-profile"
+REQUIRED_NOTICE_FILES = ("LICENSE", "README.md", "THIRD_PARTY_NOTICES.md")
+
+
+def _resolve_contained_relpath(root: Path, rel: str, *, label: str) -> Path:
+    rel_path = Path(rel)
+    if rel_path.is_absolute() or ".." in rel_path.parts:
+        raise ValueError(f"{label} must be a relative path inside staging: {rel!r}")
+    candidate = root / rel_path
+    resolved = candidate.resolve(strict=False)
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(f"{label} escapes staging root: {rel!r}") from exc
+    return candidate
 
 
 def assert_official_release_staging(
@@ -53,6 +67,8 @@ def assert_official_release_staging(
                 )
 
     root = staging.resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError(f"staging path is not a directory: {staging}")
     for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
         if _BUILD_PROFILE_MARKER not in filenames:
             continue
@@ -65,6 +81,69 @@ def assert_official_release_staging(
                 f"refusing official bundle packaging for staging tree marked "
                 f"{_BUILD_PROFILE_MARKER}={profile!r} (expected 'release'): {marker}"
             )
+
+
+def _validate_arm_binaries(
+    root: Path,
+    *,
+    static_arm_bins: list[str] | None = None,
+    dynamic_arm_bins: list[str] | None = None,
+    any_arm_bins: list[str] | None = None,
+) -> None:
+    for rel in static_arm_bins or []:
+        target = _resolve_contained_relpath(root, rel, label="--static-arm")
+        arm_elf_check.assert_arm32_le_elf(
+            target, label=rel, require_hard_float=True, require_static=True
+        )
+    for rel in dynamic_arm_bins or []:
+        target = _resolve_contained_relpath(root, rel, label="--dynamic-arm")
+        arm_elf_check.assert_arm32_le_elf(
+            target, label=rel, require_hard_float=True, require_dynamic=True
+        )
+    for rel in any_arm_bins or []:
+        target = _resolve_contained_relpath(root, rel, label="--arm-elf")
+        arm_elf_check.assert_arm32_le_elf(target, label=rel, require_hard_float=True)
+
+
+def _validate_required_notices(root: Path, require_notices_dir: str) -> None:
+    notices_dir = _resolve_contained_relpath(
+        root, require_notices_dir, label="--require-notices-dir"
+    )
+    if notices_dir.is_symlink() or not notices_dir.is_dir():
+        raise ValueError(
+            f"required notices directory missing or symlinked: {require_notices_dir!r}"
+        )
+    for name in REQUIRED_NOTICE_FILES:
+        notice_path = notices_dir / name
+        if notice_path.is_symlink() or not notice_path.is_file():
+            raise ValueError(
+                f"required notice file missing or symlinked: {require_notices_dir}/{name}"
+            )
+
+
+def validate_staging_dir(
+    staging: Path,
+    *,
+    static_arm_bins: list[str] | None = None,
+    dynamic_arm_bins: list[str] | None = None,
+    any_arm_bins: list[str] | None = None,
+    allowed_paths: set[str] | None = None,
+    require_notices_dir: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Validate an official Kindle release staging tree without emitting any archive."""
+    assert_official_release_staging(staging, None, env=env)
+    root = staging.resolve(strict=True)
+    members = byte_verified_zip.collect_staging_files(root, allowed_paths=allowed_paths)
+    if require_notices_dir is not None:
+        _validate_required_notices(root, require_notices_dir)
+    _validate_arm_binaries(
+        root,
+        static_arm_bins=static_arm_bins,
+        dynamic_arm_bins=dynamic_arm_bins,
+        any_arm_bins=any_arm_bins,
+    )
+    return members
 
 
 def _sha256_file(path: Path) -> str:
@@ -87,6 +166,7 @@ def package_bundle(
     any_arm_bins: list[str] | None = None,
     executable_paths: set[str] | None = None,
     allowed_paths: set[str] | None = None,
+    require_notices_dir: str | None = None,
     date_time: tuple[int, int, int, int, int, int] = byte_verified_zip.DEFAULT_ZIP_DATE_TIME,
     byte_verified: bool = True,
     manifest_path: Path | None = None,
@@ -95,18 +175,14 @@ def package_bundle(
     """Validate staged binaries, build a deterministic ZIP, and emit a manifest."""
     assert_official_release_staging(staging, output_zip)
     root = staging.resolve(strict=True)
-    for rel in static_arm_bins or []:
-        arm_elf_check.assert_arm32_le_elf(
-            root / rel, label=rel, require_hard_float=True, require_static=True
-        )
-    for rel in dynamic_arm_bins or []:
-        arm_elf_check.assert_arm32_le_elf(
-            root / rel, label=rel, require_hard_float=True, require_dynamic=True
-        )
-    for rel in any_arm_bins or []:
-        arm_elf_check.assert_arm32_le_elf(
-            root / rel, label=rel, require_hard_float=True
-        )
+    if require_notices_dir is not None:
+        _validate_required_notices(root, require_notices_dir)
+    _validate_arm_binaries(
+        root,
+        static_arm_bins=static_arm_bins,
+        dynamic_arm_bins=dynamic_arm_bins,
+        any_arm_bins=any_arm_bins,
+    )
 
     execs = set(executable_paths or set())
     for rel in (static_arm_bins or []) + (dynamic_arm_bins or []) + (any_arm_bins or []):
@@ -157,7 +233,9 @@ def package_bundle(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--staging", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, default=None)
+    parser.add_argument("--check-staging", action="store_true")
+    parser.add_argument("--require-notices-dir", type=str, default=None)
     parser.add_argument("--app", type=str, default=None)
     parser.add_argument("--manifest", type=Path, default=None)
     parser.add_argument("--static-arm", action="append", default=[])
@@ -167,6 +245,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-path", action="append", default=[])
     parser.add_argument("--no-byte-verified", action="store_true")
     args = parser.parse_args(argv)
+    allowed = set(args.allow_path) if args.allow_path else None
+    if args.check_staging:
+        try:
+            members = validate_staging_dir(
+                args.staging,
+                static_arm_bins=args.static_arm,
+                dynamic_arm_bins=args.dynamic_arm,
+                any_arm_bins=args.arm_elf,
+                allowed_paths=allowed,
+                require_notices_dir=args.require_notices_dir,
+            )
+        except Exception as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        print(f"Validated staging {args.staging} ({len(members)} files)")
+        return 0
+    if args.output is None:
+        parser.error("--output is required unless --check-staging is set")
     try:
         manifest = package_bundle(
             args.staging,
@@ -175,7 +271,8 @@ def main(argv: list[str] | None = None) -> int:
             dynamic_arm_bins=args.dynamic_arm,
             any_arm_bins=args.arm_elf,
             executable_paths=set(args.executable),
-            allowed_paths=set(args.allow_path) if args.allow_path else None,
+            allowed_paths=allowed,
+            require_notices_dir=args.require_notices_dir,
             byte_verified=not args.no_byte_verified,
             manifest_path=args.manifest,
             app_name=args.app,

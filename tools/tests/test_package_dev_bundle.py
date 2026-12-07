@@ -113,6 +113,80 @@ class PackageDevBundleTests(unittest.TestCase):
             marker.write_text("release\n", encoding="utf-8")
             package_dev_bundle.assert_official_release_staging(staging, out_zip, env={})
 
+    def test_check_staging_cli_and_validation_edge_cases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staging = root / "official-stage"
+            (staging / "demo/app").mkdir(parents=True)
+            (staging / "demo/app/demo").write_bytes(_make_arm_elf(hard_float=True, dynamic=False))
+            (staging / "demo/app/helper").write_bytes(_make_arm_elf(hard_float=True, dynamic=True))
+            notices = staging / "licenses/kindle-dev-kit"
+            notices.mkdir(parents=True)
+            for name in package_dev_bundle.REQUIRED_NOTICE_FILES:
+                (notices / name).write_text(f"{name}\n", encoding="utf-8")
+            (staging / ".kindle-build-profile").write_text("release\n", encoding="utf-8")
+
+            clean_env = {k: v for k, v in os.environ.items() if k != "KINDLE_CARGO_PROFILE"}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc = package_dev_bundle.main(
+                    [
+                        "--check-staging",
+                        "--staging",
+                        str(staging),
+                        "--require-notices-dir",
+                        "licenses/kindle-dev-kit",
+                        "--static-arm",
+                        "demo/app/demo",
+                        "--dynamic-arm",
+                        "demo/app/helper",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(list(root.rglob("*.zip")), [])
+
+            # Normal packaging mode still requires --output.
+            with self.assertRaises(SystemExit) as ctx:
+                package_dev_bundle.main(["--staging", str(staging)])
+            self.assertEqual(ctx.exception.code, 2)
+
+            # Reject path traversal in --require-notices-dir.
+            outside = root / "outside-notices"
+            outside.mkdir()
+            for name in package_dev_bundle.REQUIRED_NOTICE_FILES:
+                (outside / name).write_text("ok\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                package_dev_bundle.validate_staging_dir(
+                    staging, require_notices_dir="../outside-notices", env={}
+                )
+
+            # Reject missing required notice file.
+            (notices / "THIRD_PARTY_NOTICES.md").unlink()
+            with self.assertRaises(ValueError):
+                package_dev_bundle.validate_staging_dir(
+                    staging, require_notices_dir="licenses/kindle-dev-kit", env={}
+                )
+            (notices / "THIRD_PARTY_NOTICES.md").write_text("restored\n", encoding="utf-8")
+
+            # Reject nested runtime data/ directory.
+            (staging / "demo/data").mkdir()
+            (staging / "demo/data/state.db").write_text("x", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                package_dev_bundle.validate_staging_dir(staging, env={})
+            (staging / "demo/data/state.db").unlink()
+            (staging / "demo/data").rmdir()
+
+            # Reject nested symlink.
+            (staging / "demo/link").symlink_to(staging / "demo/app/demo")
+            with self.assertRaises(ValueError):
+                package_dev_bundle.validate_staging_dir(staging, env={})
+            (staging / "demo/link").unlink()
+
+            # Reject wrong ARM ELF type on --static-arm.
+            with self.assertRaises(ValueError):
+                package_dev_bundle.validate_staging_dir(
+                    staging, static_arm_bins=["demo/app/helper"], env={}
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

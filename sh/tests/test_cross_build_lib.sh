@@ -37,6 +37,32 @@ if kindle_write_build_profile_marker "$TMP/sym-parent/nested-stage" release 2>/d
 fi
 [ ! -e "$TMP/real-parent/nested-stage" ]
 
+KINDLE_OFFICIAL_BUNDLE=1 kindle_prepare_stage_dir "$TMP/official-stage" release
+[ "$(cat "$TMP/official-stage/.kindle-build-profile")" = "release" ]
+KINDLE_OFFICIAL_BUNDLE=0 kindle_prepare_stage_dir "$TMP/dev/kindle-fast" release-fast
+[ "$(cat "$TMP/dev/kindle-fast/.kindle-build-profile")" = "release-fast" ]
+
+_prep_rc=0
+(KINDLE_OFFICIAL_BUNDLE=1 kindle_prepare_stage_dir "$TMP/official-bad-prof" release-fast 2>/dev/null) || _prep_rc=$?
+[ "$_prep_rc" -eq 64 ]
+[ ! -e "$TMP/official-bad-prof" ]
+
+_prep_rc=0
+(KINDLE_OFFICIAL_BUNDLE=1 kindle_prepare_stage_dir "$TMP/official/kindle-fast" release 2>/dev/null) || _prep_rc=$?
+[ "$_prep_rc" -eq 64 ]
+[ ! -e "$TMP/official/kindle-fast" ]
+
+_prep_rc=0
+(KINDLE_OFFICIAL_BUNDLE=1 kindle_prepare_stage_dir "$TMP/official/release-fast-out" release 2>/dev/null) || _prep_rc=$?
+[ "$_prep_rc" -eq 64 ]
+[ ! -e "$TMP/official/release-fast-out" ]
+
+if kindle_prepare_stage_dir "$TMP/sym-parent/stage" release 2>/dev/null; then
+    echo "FAIL: kindle_prepare_stage_dir accepted symlink ancestor" >&2
+    exit 1
+fi
+[ ! -e "$TMP/real-parent/stage" ]
+
 kindle_require_cmd sh
 if kindle_require_cmd __definitely_missing_kindle_cmd__ 2>/dev/null; then
     echo "FAIL: missing command unexpectedly succeeded" >&2
