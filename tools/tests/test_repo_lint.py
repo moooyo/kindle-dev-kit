@@ -12,9 +12,21 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 class RepoLintTests(unittest.TestCase):
-    def test_live_repository_passes_core_checks(self) -> None:
-        errors = repo_lint.run_all_checks(REPO_ROOT, check_doc_links=False)
+    def test_live_repository_passes_all_checks(self) -> None:
+        errors = repo_lint.run_all_checks(REPO_ROOT)
         self.assertEqual(errors, [])
+
+    def test_detects_bashism_in_posix_shell_library(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sh").mkdir()
+            (root / "sh/bad.sh").write_text(
+                "#!/bin/sh\nf() {\n    local x=1\n    [[ $x == 1 ]]\n}\n",
+                encoding="utf-8",
+            )
+            errors = repo_lint.check_posix_shell_scripts(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("bashism", errors[0])
 
     def test_detects_disallowed_crate_dependency(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -35,14 +35,32 @@ kindle_guard_official_bundle() {
     fi
 }
 
+# Reject symlinks at the target path or any non-system ancestor component.
+_kindle_reject_symlink_path() {
+    _kcb_check="$1"
+    while [ "$_kcb_check" != "/" ] && [ "$_kcb_check" != "." ] && [ -n "$_kcb_check" ]; do
+        _kcb_check="${_kcb_check%/}"
+        [ -n "$_kcb_check" ] || break
+        case "$_kcb_check" in
+            /tmp|/var|/etc)
+                break
+                ;;
+        esac
+        if [ -L "$_kcb_check" ]; then
+            printf 'error: staging path must not traverse a symlink: %s\n' "$_kcb_check" >&2
+            return 1
+        fi
+        _kcb_parent=$(dirname "$_kcb_check")
+        [ "$_kcb_parent" != "$_kcb_check" ] || break
+        _kcb_check="$_kcb_parent"
+    done
+}
+
 # Write `.kindle-build-profile` inside a staging tree for downstream packager guards.
 kindle_write_build_profile_marker() {
     _kcb_dir="$1"
     _kcb_profile=$(kindle_cargo_profile "${2:-}") || return $?
-    if [ -L "$_kcb_dir" ]; then
-        printf 'error: staging directory must not be a symlink: %s\n' "$_kcb_dir" >&2
-        return 1
-    fi
+    _kindle_reject_symlink_path "$_kcb_dir" || return 1
     mkdir -p "$_kcb_dir"
     _kcb_marker="$_kcb_dir/.kindle-build-profile"
     if [ -L "$_kcb_marker" ]; then

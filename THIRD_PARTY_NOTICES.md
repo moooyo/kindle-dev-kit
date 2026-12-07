@@ -5,7 +5,11 @@ applications (`aidokuForKindle`, `weread`, `bilicomics`).
 
 ## Runtime Dependencies
 
-- `tools/` (Python 3 standard library only; zero third-party Python packages).
+- `tools/` runtime, CI, and packaging scripts (`arm_elf_check.py`,
+  `byte_verified_zip.py`, `device_lock.py`, `package_dev_bundle.py`,
+  `repo_lint.py`) use Python 3 standard library only; offline asset generators
+  (`prepare_startup_splash.py`, `prepare_startup_subsets.py`) use `PIL` and
+  `fontTools` respectively.
 - `c/hot_pages/` and `c/dbus_lipc/` (POSIX/Linux C11 standard headers only; zero
   external C libraries; compiles cleanly as static ARMv7 musl binaries).
 - `crates/kindle-fonts/` and `crates/kindle-hot-pages/` depend only on

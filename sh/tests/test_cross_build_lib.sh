@@ -29,6 +29,14 @@ kindle_write_build_profile_marker "$TMP/marked-stage" release-fast
 kindle_write_build_profile_marker "$TMP/marked-stage" release
 [ "$(cat "$TMP/marked-stage/.kindle-build-profile")" = "release" ]
 
+mkdir -p "$TMP/real-parent"
+ln -s "$TMP/real-parent" "$TMP/sym-parent"
+if kindle_write_build_profile_marker "$TMP/sym-parent/nested-stage" release 2>/dev/null; then
+    echo "FAIL: symlinked ancestor directory unexpectedly accepted" >&2
+    exit 1
+fi
+[ ! -e "$TMP/real-parent/nested-stage" ]
+
 kindle_require_cmd sh
 if kindle_require_cmd __definitely_missing_kindle_cmd__ 2>/dev/null; then
     echo "FAIL: missing command unexpectedly succeeded" >&2

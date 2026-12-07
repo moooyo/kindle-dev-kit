@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import struct
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import package_dev_bundle  # noqa: E402
@@ -44,24 +46,26 @@ class PackageDevBundleTests(unittest.TestCase):
 
             out_zip = root / "dist/demo-dev.zip"
             manifest_path = root / "dist/demo-dev.manifest.json"
-            rc = package_dev_bundle.main(
-                [
-                    "--staging",
-                    str(staging),
-                    "--output",
-                    str(out_zip),
-                    "--manifest",
-                    str(manifest_path),
-                    "--app",
-                    "demo",
-                    "--static-arm",
-                    "demo/app/demo",
-                    "--dynamic-arm",
-                    "demo/app/helper",
-                    "--executable",
-                    "demo/launch.sh",
-                ]
-            )
+            clean_env = {k: v for k, v in os.environ.items() if k != "KINDLE_CARGO_PROFILE"}
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc = package_dev_bundle.main(
+                    [
+                        "--staging",
+                        str(staging),
+                        "--output",
+                        str(out_zip),
+                        "--manifest",
+                        str(manifest_path),
+                        "--app",
+                        "demo",
+                        "--static-arm",
+                        "demo/app/demo",
+                        "--dynamic-arm",
+                        "demo/app/helper",
+                        "--executable",
+                        "demo/launch.sh",
+                    ]
+                )
             self.assertEqual(rc, 0)
             self.assertTrue(out_zip.is_file())
             self.assertTrue((root / "dist/demo-dev.byte-verification.json").is_file())

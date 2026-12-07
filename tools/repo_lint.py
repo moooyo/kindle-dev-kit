@@ -18,6 +18,7 @@ import ast
 import importlib.util
 from pathlib import Path
 import re
+import subprocess
 import sys
 import sysconfig
 
@@ -359,7 +360,36 @@ def check_project_markdown_links(root: Path) -> list[str]:
     return errors
 
 
-def run_all_checks(root: Path, *, check_doc_links: bool = False) -> list[str]:
+_POSIX_BASHISM_RE = re.compile(
+    r"(?m)^\s*local\s+|\[\[|\bfunction\s+[A-Za-z_][A-Za-z0-9_]*|\[[^\]]*\s==\s[^\]]*\]"
+)
+
+
+def check_posix_shell_scripts(root: Path) -> list[str]:
+    """Enforce POSIX sh (BusyBox ash) syntax and absence of bashisms in `sh/*.sh`."""
+    errors: list[str] = []
+    sh_dir = root / "sh"
+    if not sh_dir.is_dir():
+        return []
+    for sh_file in sorted(sh_dir.glob("*.sh")):
+        rel = sh_file.relative_to(root)
+        syn = subprocess.run(
+            ["sh", "-n", str(sh_file)],
+            text=True,
+            capture_output=True,
+        )
+        if syn.returncode != 0:
+            errors.append(f"{rel}: sh -n failed: {syn.stderr.strip()}")
+        code_lines = [
+            ln for ln in sh_file.read_text(encoding="utf-8").splitlines()
+            if not ln.lstrip().startswith("#")
+        ]
+        if _POSIX_BASHISM_RE.search("\n".join(code_lines)):
+            errors.append(f"{rel}: bashism detected in POSIX sh library")
+    return errors
+
+
+def run_all_checks(root: Path, *, check_doc_links: bool = True) -> list[str]:
     errors: list[str] = []
     errors.extend(check_crate_dependency_budgets(root))
     errors.extend(check_slint_version_pins(root))
@@ -367,6 +397,7 @@ def run_all_checks(root: Path, *, check_doc_links: bool = False) -> list[str]:
     errors.extend(check_tools_stdlib_only(root))
     errors.extend(check_template_build_profiles(root))
     errors.extend(check_required_notices(root))
+    errors.extend(check_posix_shell_scripts(root))
     if check_doc_links:
         errors.extend(check_project_markdown_links(root))
     return errors
@@ -381,12 +412,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Repository root directory",
     )
     parser.add_argument(
-        "--check-doc-links",
+        "--skip-doc-links",
         action="store_true",
-        help="Verify all relative markdown links in project-owned docs resolve",
+        help="Skip verifying relative markdown links in project-owned docs",
     )
     args = parser.parse_args(argv)
-    errors = run_all_checks(args.root.resolve(), check_doc_links=args.check_doc_links)
+    errors = run_all_checks(args.root.resolve(), check_doc_links=not args.skip_doc_links)
     if errors:
         for err in errors:
             print(f"repo_lint: {err}", file=sys.stderr)
