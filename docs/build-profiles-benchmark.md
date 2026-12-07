@@ -127,11 +127,13 @@ heuristics.
 
 ### `legado-kindle` Everyday Cold-Start Stage Breakdown (`release`, Kindle 5.19.5)
 
+Measured in `--demo` mode (in-memory DB seeded per launch):
+
 | Stage | Pure Cold (no `hot-pages.v1`) | Everyday Cold Median (`cold1–4`) | Share |
 | --- | --- | --- | --- |
 | Launcher snapshot + `hot-pages.v1` prefetch + `execve` -> `main` | 94.0 ms | 292.5 ms | 37.5% |
 | Slint Kindle backend install + portrait orientation | 39.5 ms | 1.4 ms | 0.2% |
-| `App::new` (SQLite open + shelf load) | 149.6 ms | 51.9 ms | 6.7% |
+| `App::new` (in-memory SQLite + demo seed) | 149.6 ms | 51.9 ms | 6.7% |
 | `AppWindow::new` (Slint component tree init) | 33.5 ms | 4.7 ms | 0.6% |
 | Stage-1 startup subset font registration | 3.9 ms | 0.2 ms | 0.0% |
 | Initial `sync_ui` + callbacks -> `event_loop_run` | 7.9 ms | 11.5 ms | 1.5% |
@@ -139,7 +141,32 @@ heuristics.
 | Frame #1 CPU software render (text shaping + raster) | 190.5 ms | 34.7 ms | 4.5% |
 | Frame #1 Gray8 -> framebuffer write + EPDC submit | 8.5 ms | 7.1 ms | 0.9% |
 | E-ink EPDC hardware refresh wait (submit -> complete) | 363.8 ms | 365.6 ms | 46.9% |
-| **Total launch -> first screen displayed** | **921.2 ms** | **779.8 ms** | **100.0%** |
+| **Total launch -> first screen displayed (`--demo`)** | **921.2 ms** | **779.8 ms** | **100.0%** |
+
+### Pre-`main` Launcher Sub-Stages & Real Non-Demo SQLite Cold Start
+
+Instrumenting `legado-launcher` (`KINDLE_STARTUP_TIMING=1`) against a real
+WAL-mode `legado.sqlite` on ext3 flash (6 books + 12 chapters, non-demo boot
+with `hot-pages.v1`, `drop_caches` before every run) gave the exact launcher
+breakdown and real everyday cold-start timing:
+
+| Sub-stage / Metric | Measured (`release`, non-demo) | Notes |
+| --- | --- | --- |
+| Launcher spawn -> `launcher_entry` | 3.6–3.9 ms | `execv` into `legado-launcher` |
+| D-Bus/LIPC startup snapshot (`kindle_startup_snapshot_run`) | 38.1–40.4 ms | Portrait orientation + WM PID scan |
+| Pause `awesome` / `KPPMainApp` (`SIGSTOP`) | 8.8–9.8 ms | Display takeover |
+| Sync `hot-pages.v1` + `legado.sqlite` prefetch | **223.7–227.3 ms** | 99 runs, **7.97 MiB** sequential flash read |
+| `fork` + `execve(legado)` -> `main_entry` | 1.3–1.4 ms | Entry into Rust `main()` |
+| `App::new` (real WAL `legado.sqlite` open + shelf load) | **9.9–10.0 ms** | Prefetched into page cache before `execve` |
+| `main` -> Frame #1 render / EPDC complete | 53.3–63.6 ms / 423.8–439.2 ms | Includes ~365 ms E-ink hardware refresh |
+| **Total real non-demo cold start (median / best)** | **706.8 ms / 695.3 ms** | `legado-kindle` `main` (`e7c24b2`) |
+
+> Note on async `RT0` prefetch contention: Spawning `kindle_sup_prefetch_spawn`
+> at `KINDLE_HP_IOPRIO_RT0` **before** `kindle_startup_snapshot_run` regressed
+> real cold start by **+56 ms** (D-Bus snapshot jumped from ~40 ms to
+> 274–292 ms because `RT0` flash I/O starved `dbus-daemon`/`winmgr` cold
+> page-ins and contended with `legado` Frame #1). Keeping synchronous prefetch
+> **after** WM pause avoids I/O starvation and remains the fastest ordering.
 
 ### Key Takeaways
 
