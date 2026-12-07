@@ -89,4 +89,27 @@ kindle_statusbar_restore_owned 0
 kindle_statusbar_restore_owned 1
 kindle_statusbar_running
 
+# Record matching, bounded line read, atomic lock dir, and bounded command
+kindle_acquire_lock_dir "$TMP_DIR/run.lock" "tok-123"
+! kindle_acquire_lock_dir "$TMP_DIR/run.lock" "tok-456"
+kindle_matches_record "$TMP_DIR/run.lock" owner "tok-123"
+! kindle_matches_record "$TMP_DIR/run.lock" owner "tok-456"
+! kindle_release_lock_dir "$TMP_DIR/run.lock" "tok-456"
+kindle_release_lock_dir "$TMP_DIR/run.lock" "tok-123"
+[ ! -d "$TMP_DIR/run.lock" ]
+
+printf 'hello-world\nsecond-line\n' >"$TMP_DIR/lines.txt"
+kindle_read_bounded_line "$TMP_DIR/lines.txt" 5
+[ "$KINDLE_LINE" = "hello" ]
+kindle_read_bounded_line "$TMP_DIR/lines.txt" 64
+[ "$KINDLE_LINE" = "hello-world" ]
+
+kindle_run_bounded 2 true
+if kindle_run_bounded 1 sleep 5; then
+    printf 'expected timeout failure\n' >&2
+    exit 1
+else
+    [ "$?" -eq 124 ]
+fi
+
 printf 'test_launcher_lib.sh: PASS\n'
