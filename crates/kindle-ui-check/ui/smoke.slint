@@ -939,13 +939,21 @@ export component KindleUiSmokeWindow inherits Window {
             y: w4-hdr.height;
             width: parent.width;
             height: max(0px, parent.height - w4-hdr.height - w4-sel.height);
+            cover-fallback-title: "Three-Body Problem";
             title: "Three-Body Problem";
             author: "Liu Cixin";
             meta: "Completed · 36 Chapters";
+            sub-meta: "Source · Built-in";
+            progress-label: "Chapter 12 · 62%";
+            progress: 0.62;
+            description-title: "Summary";
             description: "Responsive two-pane detail shell verified across KSC and KPW6.";
+            description-action-label: "Full text ›";
             primary-action-label: "Read";
             secondary-action-label: "In Library";
             secondary-selected: true;
+            tertiary-action-label: "Batch Download";
+            pw-summary-height: 224px;
 
             VerticalLayout {
                 padding: KindleTheme.margin;
@@ -1007,6 +1015,8 @@ export component KindleUiSmokeWindow inherits Window {
             detail-title: "Display";
             active-id: "display";
             detail-open: true;
+            rail-footer-label: "Exit App";
+            rail-footer-icon: "power";
             categories: [
                 { id: "display", label: "Display", detail: "High Quality · 6 pages" },
                 { id: "storage", label: "Storage", detail: "1.2 GB cached" },
@@ -1048,6 +1058,29 @@ export component KindleUiSmokeWindow inherits Window {
                 { id: "sync", label: "Sync Library", detail: "", enabled: true },
                 { id: "clear", label: "Clear Cache", detail: "0 B", enabled: false },
             ];
+        }
+    }
+
+    if root.active-scene == "shell-wave4-settings-tabs": KindleSettingsShell {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        show-header: false;
+        layout-mode: "tabs";
+        active-id: "sync";
+        categories: [
+            { id: "sync", label: "Sync", detail: "" },
+            { id: "reading", label: "Reading", detail: "" },
+            { id: "storage", label: "Storage", detail: "" },
+            { id: "display", label: "Display", detail: "" },
+        ];
+
+        VerticalLayout {
+            padding: KindleTheme.margin;
+            spacing: KindleTheme.gap-sm;
+            KindleSettingsRow { title: "Auto Sync"; value: "Wi-Fi only"; }
+            KindleSettingsRow { title: "Cache Limit"; value: "512 MB"; }
         }
     }
 

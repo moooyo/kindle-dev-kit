@@ -331,8 +331,10 @@ export component KindleStartupSplash inherits Rectangle {
 }
 
 // Responsive master-detail settings shell:
-// - Kindle Scribe (`KindleTheme.scribe == true`): persistent left category rail + vertical rule + right detail pane.
-// - Paperwhite 6 (`KindleTheme.scribe == false`): category list (`detail-open == false`) or full-width subpage (`detail-open == true`).
+// - `layout-mode == "adaptive"` (default):
+//   - Kindle Scribe (`KindleTheme.scribe == true`): persistent left category rail + vertical rule + right detail pane.
+//   - Paperwhite 6 (`KindleTheme.scribe == false`): category list (`detail-open == false`) or full-width subpage (`detail-open == true`).
+// - `layout-mode == "tabs"`: horizontal underline tab strip above a full-width `@children` pane on all screen sizes.
 export component KindleSettingsShell inherits Rectangle {
     in property <string> title: "";
     in property <string> detail-title: "";
@@ -341,12 +343,26 @@ export component KindleSettingsShell inherits Rectangle {
     in property <bool> detail-open: false;
     in property <string> back-label: "Back";
     in property <length> rail-width: 300px;
+    in property <bool> show-header: true;
+    in property <string> rail-title: "";
+    in property <string> layout-mode: "adaptive";
+    in property <length> row-height: KindleTheme.row-height;
+    in property <bool> show-detail-on-rail: true;
+    in property <string> rail-footer-label: "";
+    in property <string> rail-footer-icon: "";
     callback category-selected(string);
     callback detail-back();
+    callback rail-footer-clicked();
 
     background: KindleTheme.paper;
 
-    hdr := KindlePageHeader {
+    property <bool> is-tabs: root.layout-mode == "tabs";
+    property <length> hdr-h: root.show-header ? KindleTheme.header-height : 0px;
+    property <length> tabs-h: root.is-tabs ? (KindleTheme.scribe ? 56px : 52px) : 0px;
+    property <length> rail-hdr-h: (!root.show-header && root.rail-title != "") ? KindleTheme.header-height : 0px;
+    property <length> rail-footer-h: (KindleTheme.scribe && root.rail-footer-label != "") ? 72px : 0px;
+
+    if root.show-header: KindlePageHeader {
         x: 0px;
         y: 0px;
         width: parent.width;
@@ -357,22 +373,117 @@ export component KindleSettingsShell inherits Rectangle {
         back => { root.detail-back(); }
     }
 
-    if KindleTheme.scribe || !root.detail-open: Rectangle {
+    if root.is-tabs: Rectangle {
         x: 0px;
-        y: hdr.height;
-        width: KindleTheme.scribe ? root.rail-width : parent.width;
-        height: max(0px, parent.height - hdr.height);
+        y: root.hdr-h;
+        width: parent.width;
+        height: root.tabs-h;
         background: KindleTheme.paper;
 
-        VerticalLayout {
+        Rectangle {
+            x: KindleTheme.margin;
+            y: parent.height - KindleTheme.rule-width;
+            width: max(0px, parent.width - KindleTheme.margin * 2);
+            height: KindleTheme.rule-width;
+            background: KindleTheme.line;
+        }
+
+        HorizontalLayout {
+            x: KindleTheme.margin;
+            y: 0px;
+            width: max(0px, parent.width - KindleTheme.margin * 2);
+            height: parent.height;
+            spacing: 0px;
+
+            for cat in root.categories: tab-item := Rectangle {
+                property <bool> active: cat.id == root.active-id;
+                property <bool> inv: tab-touch.pressed && !self.active;
+                horizontal-stretch: 1;
+                background: self.inv ? KindleTheme.ink : KindleTheme.paper;
+                accessible-role: tab;
+                accessible-label: cat.label;
+                accessible-item-selected: self.active;
+
+                KindleText {
+                    x: 4px;
+                    y: 0px;
+                    width: max(0px, parent.width - 8px);
+                    height: parent.height;
+                    text: cat.label;
+                    font-size: KindleTheme.scribe ? 19px : 18px;
+                    font-weight: parent.active ? 700 : 400;
+                    color: parent.inv ? KindleTheme.paper : (parent.active ? KindleTheme.ink : KindleTheme.secondary);
+                    horizontal-alignment: center;
+                }
+
+                if self.active: Rectangle {
+                    x: 0px;
+                    y: parent.height - 4px;
+                    width: parent.width;
+                    height: 4px;
+                    background: KindleTheme.ink;
+                }
+
+                tab-touch := TouchArea {
+                    x: 0px;
+                    y: 0px;
+                    width: parent.width;
+                    height: parent.height;
+                    enabled: !parent.active;
+                    clicked => { root.category-selected(cat.id); }
+                }
+            }
+        }
+    }
+
+    if !root.is-tabs && (KindleTheme.scribe || !root.detail-open): Rectangle {
+        x: 0px;
+        y: root.hdr-h;
+        width: KindleTheme.scribe ? root.rail-width : parent.width;
+        height: max(0px, parent.height - root.hdr-h);
+        background: KindleTheme.paper;
+
+        if root.rail-hdr-h > 0px: Rectangle {
             x: 0px;
             y: 0px;
             width: parent.width;
-            spacing: 0px;
+            height: root.rail-hdr-h;
+            background: KindleTheme.paper;
 
-            for cat in root.categories: cat-row := Rectangle {
+            KindleTitle {
+                x: KindleTheme.scribe ? 20px : KindleTheme.margin;
+                y: 0px;
+                width: max(0px, parent.width - (KindleTheme.scribe ? 40px : KindleTheme.margin * 2));
+                height: parent.height - KindleTheme.rule-width;
+                text: root.rail-title;
+                font-size: KindleTheme.scribe ? 24px : 22px;
+            }
+
+            Rectangle {
+                x: 0px;
+                y: parent.height - KindleTheme.rule-width;
+                width: parent.width;
+                height: KindleTheme.rule-width;
+                background: KindleTheme.ink;
+            }
+        }
+
+        Flickable {
+            x: 0px;
+            y: root.rail-hdr-h;
+            width: parent.width;
+            height: max(0px, parent.height - root.rail-hdr-h - root.rail-footer-h);
+            viewport-width: self.width;
+            viewport-height: max(self.height, root.categories.length * root.row-height);
+            interactive: self.viewport-height > self.height;
+
+            for cat[index] in root.categories: cat-row := Rectangle {
                 property <bool> active: cat.id == root.active-id;
-                height: KindleTheme.row-height;
+                property <bool> show-sub: cat.detail != "" && (!KindleTheme.scribe || root.show-detail-on-rail);
+                x: 0px;
+                y: index * root.row-height;
+                width: parent.width;
+                height: root.row-height;
                 background: cat-touch.pressed ? KindleTheme.ink : (KindleTheme.scribe && self.active ? KindleTheme.pale : KindleTheme.paper);
                 accessible-role: button;
                 accessible-label: cat.label;
@@ -388,15 +499,15 @@ export component KindleSettingsShell inherits Rectangle {
 
                 KindleText {
                     x: KindleTheme.scribe ? 20px : KindleTheme.margin;
-                    y: cat.detail == "" ? 0px : 8px;
+                    y: parent.show-sub ? 8px : 0px;
                     width: max(0px, parent.width - (KindleTheme.scribe ? 32px : KindleTheme.margin * 2 + 28px));
-                    height: cat.detail == "" ? parent.height : parent.height * 0.50;
+                    height: parent.show-sub ? parent.height * 0.50 : parent.height;
                     text: cat.label;
                     font-weight: (!KindleTheme.scribe || parent.active) ? 700 : 400;
                     color: cat-touch.pressed ? KindleTheme.paper : KindleTheme.ink;
                 }
 
-                if cat.detail != "": KindleCaption {
+                if self.show-sub: KindleCaption {
                     x: KindleTheme.scribe ? 20px : KindleTheme.margin;
                     y: parent.height * 0.52;
                     width: max(0px, parent.width - (KindleTheme.scribe ? 32px : KindleTheme.margin * 2 + 28px));
@@ -431,22 +542,65 @@ export component KindleSettingsShell inherits Rectangle {
                 }
             }
         }
+
+        if root.rail-footer-h > 0px: Rectangle {
+            x: 0px;
+            y: parent.height - root.rail-footer-h;
+            width: parent.width;
+            height: root.rail-footer-h;
+            background: footer-touch.pressed ? KindleTheme.pale : KindleTheme.paper;
+            accessible-role: button;
+            accessible-label: root.rail-footer-label;
+
+            Rectangle {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: KindleTheme.rule-width;
+                background: KindleTheme.line;
+            }
+
+            if root.rail-footer-icon != "": KindleGlyph {
+                x: 20px;
+                y: (parent.height - self.height) / 2;
+                width: 22px;
+                name: root.rail-footer-icon;
+                foreground: KindleTheme.ink;
+            }
+
+            KindleText {
+                x: root.rail-footer-icon != "" ? 52px : 20px;
+                y: 0px;
+                width: max(0px, parent.width - self.x - 16px);
+                height: parent.height;
+                text: root.rail-footer-label;
+                color: KindleTheme.ink;
+            }
+
+            footer-touch := TouchArea {
+                x: 0px;
+                y: 0px;
+                width: parent.width;
+                height: parent.height;
+                clicked => { root.rail-footer-clicked(); }
+            }
+        }
     }
 
-    if KindleTheme.scribe: Rectangle {
+    if !root.is-tabs && KindleTheme.scribe: Rectangle {
         x: root.rail-width;
-        y: hdr.height;
+        y: root.hdr-h;
         width: KindleTheme.rule-width;
-        height: max(0px, parent.height - hdr.height);
+        height: max(0px, parent.height - root.hdr-h);
         background: KindleTheme.ink;
     }
 
     Rectangle {
-        visible: KindleTheme.scribe || root.detail-open;
-        x: KindleTheme.scribe ? root.rail-width + KindleTheme.rule-width : 0px;
-        y: hdr.height;
-        width: KindleTheme.scribe ? max(0px, parent.width - root.rail-width - KindleTheme.rule-width) : parent.width;
-        height: max(0px, parent.height - hdr.height);
+        visible: root.is-tabs || KindleTheme.scribe || root.detail-open;
+        x: (!root.is-tabs && KindleTheme.scribe) ? root.rail-width + KindleTheme.rule-width : 0px;
+        y: root.hdr-h + root.tabs-h;
+        width: (!root.is-tabs && KindleTheme.scribe) ? max(0px, parent.width - root.rail-width - KindleTheme.rule-width) : parent.width;
+        height: max(0px, parent.height - self.y);
         clip: true;
         @children
     }

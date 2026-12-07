@@ -59,6 +59,7 @@ mod tests {
             ("shell-t7c-rows", "frontlight", "", "all", "toc", "pinyin"),
             ("shell-wave4-detail", "frontlight", "", "all", "toc", "pinyin"),
             ("shell-wave4-settings-popover", "frontlight", "", "all", "toc", "pinyin"),
+            ("shell-wave4-settings-tabs", "frontlight", "", "all", "toc", "pinyin"),
             ("sleep", "frontlight", "", "all", "toc", "pinyin"),
         ];
 
