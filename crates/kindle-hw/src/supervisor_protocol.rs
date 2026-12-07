@@ -494,6 +494,10 @@ impl SupervisorContext {
         })
     }
 
+    pub fn dir_path(&self) -> &Path {
+        &self.dir_path
+    }
+
     pub const fn generation(&self) -> u64 {
         self.generation
     }
@@ -666,7 +670,7 @@ extern "C" fn signal_bridge_handler(sig: libc::c_int) {
     let bit = match sig {
         libc::SIGUSR1 => SIG_BIT_SUSPEND,
         libc::SIGUSR2 => SIG_BIT_RESUME,
-        libc::SIGTERM | libc::SIGINT => SIG_BIT_TERMINATE,
+        libc::SIGTERM | libc::SIGINT | libc::SIGHUP => SIG_BIT_TERMINATE,
         _ => return,
     };
     PENDING_SIGNAL_MASK.fetch_or(bit, Ordering::Release);
@@ -710,7 +714,13 @@ impl SignalBridge {
             sa.sa_flags = libc::SA_RESTART;
             libc::sigemptyset(&mut sa.sa_mask);
 
-            for sig in [libc::SIGUSR1, libc::SIGUSR2, libc::SIGTERM, libc::SIGINT] {
+            for sig in [
+                libc::SIGUSR1,
+                libc::SIGUSR2,
+                libc::SIGTERM,
+                libc::SIGINT,
+                libc::SIGHUP,
+            ] {
                 if libc::sigaction(sig, &sa, std::ptr::null_mut()) != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -722,6 +732,16 @@ impl SignalBridge {
     /// Update the wakeup descriptor after installation (pass `None` on teardown).
     pub fn set_wakeup_fd(wakeup_fd: Option<RawFd>) {
         SIGNAL_WAKEUP_FD.store(wakeup_fd.unwrap_or(-1), Ordering::Release);
+    }
+
+    /// Non-destructively inspect currently pending signals without clearing them.
+    pub fn peek_pending() -> PendingSignals {
+        let bits = PENDING_SIGNAL_MASK.load(Ordering::Acquire);
+        PendingSignals {
+            suspend: (bits & SIG_BIT_SUSPEND) != 0,
+            resume: (bits & SIG_BIT_RESUME) != 0,
+            terminate: (bits & SIG_BIT_TERMINATE) != 0,
+        }
     }
 
     /// Atomically take and clear all pending signals observed since the last call.

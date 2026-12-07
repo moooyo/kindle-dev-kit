@@ -259,6 +259,10 @@ static bool sup_take_display(struct kindle_supervisor_ctx *ctx) {
     if (ctx->display_ctl.display_owned) {
         return true;
     }
+    if (ctx->cfg->on_before_take_display &&
+        !ctx->cfg->on_before_take_display(ctx, ctx->cfg->user_data)) {
+        return false;
+    }
     if (ctx->cfg->skip_display_takeover) {
         ctx->display_ctl.display_owned = true;
         ctx->display_ctl.statusbar_quiesced = true;
@@ -310,14 +314,16 @@ static bool sup_take_display(struct kindle_supervisor_ctx *ctx) {
     return true;
 }
 
-static void sup_release_display(struct kindle_supervisor_ctx *ctx, bool do_xrefresh) {
+static void sup_release_display(struct kindle_supervisor_ctx *ctx,
+                                bool do_xrefresh,
+                                enum kindle_sup_release_reason reason) {
     if (!ctx->display_ctl.display_owned &&
         !ctx->display_ctl.statusbar_restore_required &&
         ctx->display_ctl.wm_list.count == 0) {
         return;
     }
     if (ctx->cfg->on_before_release_display) {
-        (void)ctx->cfg->on_before_release_display(ctx, ctx->cfg->user_data);
+        (void)ctx->cfg->on_before_release_display(ctx, reason, ctx->cfg->user_data);
     }
     if (!ctx->cfg->skip_display_takeover) {
         unsigned sb_timeout = ctx->cfg->statusbar_timeout_ms
@@ -373,11 +379,21 @@ static bool sup_spawn_app(struct kindle_supervisor_ctx *ctx,
         signal(SIGCHLD, SIG_DFL);
         signal(SIGPIPE, SIG_DFL);
 
+        if (ctx->cfg->app_stdout_fd >= 0 && ctx->cfg->app_stdout_fd != STDOUT_FILENO) {
+            (void)dup2(ctx->cfg->app_stdout_fd, STDOUT_FILENO);
+        }
+        if (ctx->cfg->app_stderr_fd >= 0 && ctx->cfg->app_stderr_fd != STDERR_FILENO) {
+            (void)dup2(ctx->cfg->app_stderr_fd, STDERR_FILENO);
+        }
+
         setenv(KINDLE_SUP_ENV_DIR, ctx->lock_dir, 1);
         setenv(KINDLE_SUP_ENV_GEN, gen_buf, 1);
         setenv(KINDLE_SUP_ENV_NONCE, ctx->nonce, 1);
         setenv(KINDLE_SUP_ENV_MODE, mode ? mode : "normal", 1);
         setenv(KINDLE_SUP_ENV_WAIT_DISPLAY, wait_display_ready ? "1" : "0", 1);
+        if (ctx->restart_env_key[0] != '\0') {
+            setenv(ctx->restart_env_key, ctx->restart_env_val, 1);
+        }
 
         if (ctx->cfg->app_argv && ctx->cfg->app_argv[0]) {
             execv(ctx->exec_path, ctx->cfg->app_argv);
@@ -553,14 +569,14 @@ static void sup_handle_sleep_entry(struct kindle_supervisor_ctx *ctx) {
         (void)kindle_sup_sleep_ack_suspend(&ctx->sleep_cycle, cycle, keep_cover);
         ctx->cover_sleep_active = keep_cover;
         if (!keep_cover) {
-            sup_release_display(ctx, false);
+            sup_release_display(ctx, false, KINDLE_SUP_RELEASE_SLEEP_STOCK);
         }
         return;
     }
 
     /* Timeout, error, or unexpected exit during suspend: fallback cleanly. */
     sup_kill_app(ctx, 500U);
-    sup_release_display(ctx, false);
+    sup_release_display(ctx, false, KINDLE_SUP_RELEASE_SLEEP_TIMEOUT);
     ctx->sleep_cycle.phase = KINDLE_SUP_SLEEP_SUSPENDED;
     ctx->sleep_cycle.cover_presented = false;
     if (ctx->cfg->cold_restart_on_sleep_timeout) {
@@ -710,6 +726,27 @@ static void sup_handle_wake_exit(struct kindle_supervisor_ctx *ctx,
     g_sup_terminate = 1;
 }
 
+void kindle_supervisor_request_restart(struct kindle_supervisor_ctx *ctx,
+                                       const char *mode,
+                                       const char *extra_env_key,
+                                       const char *extra_env_val) {
+    if (!ctx) {
+        return;
+    }
+    ctx->restart_requested = true;
+    ctx->custom_wait_active = false;
+    snprintf(ctx->restart_mode, sizeof(ctx->restart_mode), "%s",
+             (mode && mode[0] != '\0') ? mode : "normal");
+    if (extra_env_key && extra_env_key[0] != '\0') {
+        snprintf(ctx->restart_env_key, sizeof(ctx->restart_env_key), "%s", extra_env_key);
+        snprintf(ctx->restart_env_val, sizeof(ctx->restart_env_val), "%s",
+                 extra_env_val ? extra_env_val : "");
+    } else {
+        ctx->restart_env_key[0] = '\0';
+        ctx->restart_env_val[0] = '\0';
+    }
+}
+
 void kindle_supervisor_config_init(struct kindle_supervisor_config *cfg) {
     if (!cfg) {
         return;
@@ -726,6 +763,10 @@ void kindle_supervisor_config_init(struct kindle_supervisor_config *cfg) {
     cfg->max_wake_retries = SUP_DEFAULT_MAX_WAKE_RETRIES;
     cfg->statusbar_timeout_ms = SUP_DEFAULT_STATUSBAR_TIMEOUT_MS;
     cfg->fb_rotate_override = -1;
+    cfg->app_stdout_fd = -1;
+    cfg->app_stderr_fd = -1;
+    cfg->extra_poll_fd = -1;
+    cfg->poll_interval_ms = 250U;
 }
 
 int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
@@ -877,7 +918,29 @@ int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
             kindle_sup_prefetch_reap(&prefetch_pid, false);
         }
 
-        if (!ctx.app_running && !ctx.pending_cold_restart) {
+        if (ctx.restart_requested && !ctx.app_running) {
+            ctx.restart_requested = false;
+            ctx.generation += 1;
+            snprintf(gen_rec, sizeof(gen_rec), "%llu %s",
+                     (unsigned long long)ctx.generation, ctx.nonce);
+            (void)kindle_private_dir_write_atomic(&ctx.pdir, KINDLE_SUP_REC_GENERATION, gen_rec);
+            sup_run_snapshot(&ctx, cfg->cover_sleep_enabled);
+            (void)sup_write_native_snapshot(&ctx, &ctx.last_snapshot);
+            if (!ctx.display_ctl.display_owned && !sup_take_display(&ctx)) {
+                exit_code = 8;
+                break;
+            }
+            sup_signal_display_ready(&ctx);
+            if (!sup_spawn_app(&ctx, ctx.restart_mode[0] ? ctx.restart_mode : "normal", false)) {
+                exit_code = 7;
+                break;
+            }
+            ctx.restart_env_key[0] = '\0';
+            ctx.restart_env_val[0] = '\0';
+            continue;
+        }
+
+        if (!ctx.app_running && !ctx.pending_cold_restart && !ctx.custom_wait_active) {
             break;
         }
 
@@ -885,14 +948,33 @@ int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
             if (sup_has_ordinary_exit(&ctx)) {
                 exit_code = 0;
             }
+            enum kindle_sup_exit_action action = KINDLE_SUP_EXIT_STOP;
             if (cfg->on_app_exit) {
-                cfg->on_app_exit(&ctx, exit_code, cfg->user_data);
+                action = cfg->on_app_exit(&ctx, exit_code, cfg->user_data);
+            }
+            if (action == KINDLE_SUP_EXIT_RESTART) {
+                if (!ctx.restart_requested) {
+                    kindle_supervisor_request_restart(&ctx, "normal", NULL, NULL);
+                }
+                continue;
+            }
+            if (action == KINDLE_SUP_EXIT_WAIT_CUSTOM) {
+                ctx.custom_wait_active = true;
+                sup_release_display(&ctx, true, KINDLE_SUP_RELEASE_NATIVE_HANDOFF);
+                continue;
             }
             if (ctx.sleep_cycle.phase == KINDLE_SUP_SLEEP_SUSPENDED &&
                 ctx.pending_cold_restart) {
                 /* Wait for wake event to cold-restart. */
             } else {
                 break;
+            }
+        }
+
+        if (cfg->on_poll_tick) {
+            cfg->on_poll_tick(&ctx, cfg->user_data);
+            if (ctx.restart_requested && !ctx.app_running) {
+                continue;
             }
         }
 
@@ -915,21 +997,32 @@ int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
             }
         }
 
-        struct pollfd pfds[2];
+        struct pollfd pfds[3];
         nfds_t nfds = 1;
+        int power_idx = -1;
+        int extra_idx = -1;
         pfds[0].fd = sig_pipe[0];
         pfds[0].events = POLLIN;
         pfds[0].revents = 0;
 
         int pfd = kindle_power_observer_fd(&ctx.power_obs);
         if (pfd >= 0) {
-            pfds[1].fd = pfd;
-            pfds[1].events = POLLIN;
-            pfds[1].revents = 0;
-            nfds = 2;
+            power_idx = (int)nfds;
+            pfds[nfds].fd = pfd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+        if (cfg->extra_poll_fd >= 0) {
+            extra_idx = (int)nfds;
+            pfds[nfds].fd = cfg->extra_poll_fd;
+            pfds[nfds].events = POLLIN | POLLHUP | POLLERR;
+            pfds[nfds].revents = 0;
+            nfds++;
         }
 
-        int rc = poll(pfds, nfds, 250);
+        int poll_ms = cfg->poll_interval_ms ? (int)cfg->poll_interval_ms : 250;
+        int rc = poll(pfds, nfds, poll_ms);
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -942,7 +1035,11 @@ int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
             g_sup_child_exited = 0;
         }
 
-        if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
+        if (extra_idx >= 0 && pfds[extra_idx].revents != 0 && cfg->on_extra_poll_event) {
+            cfg->on_extra_poll_event(&ctx, pfds[extra_idx].revents, cfg->user_data);
+        }
+
+        if (power_idx >= 0 && (pfds[power_idx].revents & (POLLIN | POLLERR | POLLHUP))) {
             int pr = kindle_power_observer_poll(&ctx.power_obs, 0, &ev);
             if (pr == 1) {
                 if (ev == KINDLE_POWER_EVENT_GOING_TO_SCREEN_SAVER) {
@@ -967,7 +1064,10 @@ cleanup:
     if (prefetch_pid > 0) {
         kindle_sup_prefetch_reap(&prefetch_pid, true);
     }
-    sup_release_display(&ctx, !usb_exit);
+    sup_release_display(&ctx, !usb_exit, KINDLE_SUP_RELEASE_EXIT);
+    if (cfg->on_cleanup) {
+        (void)cfg->on_cleanup(&ctx, cfg->user_data);
+    }
     kindle_power_observer_close(&ctx.power_obs);
 
     g_sup_sig_write_fd = -1;
@@ -992,6 +1092,11 @@ cleanup:
     if (ctx.pdir.fd >= 0) {
         for (size_t i = 0; i < sizeof(k_cleanup_records) / sizeof(k_cleanup_records[0]); ++i) {
             (void)unlinkat(ctx.pdir.fd, k_cleanup_records[i], 0);
+        }
+        if (cfg->extra_cleanup_records) {
+            for (size_t i = 0; cfg->extra_cleanup_records[i] != NULL; ++i) {
+                (void)unlinkat(ctx.pdir.fd, cfg->extra_cleanup_records[i], 0);
+            }
         }
     }
 

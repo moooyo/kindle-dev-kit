@@ -62,10 +62,30 @@ extern "C" {
 
 struct kindle_supervisor_ctx;
 
+enum kindle_sup_release_reason {
+    KINDLE_SUP_RELEASE_EXIT = 0,
+    KINDLE_SUP_RELEASE_SLEEP_STOCK,
+    KINDLE_SUP_RELEASE_SLEEP_TIMEOUT,
+    KINDLE_SUP_RELEASE_NATIVE_HANDOFF,
+};
+
+enum kindle_sup_exit_action {
+    KINDLE_SUP_EXIT_STOP = 0,
+    KINDLE_SUP_EXIT_RESTART,
+    KINDLE_SUP_EXIT_WAIT_CUSTOM,
+};
+
 typedef bool (*kindle_sup_hook_fn)(struct kindle_supervisor_ctx *ctx, void *user_data);
-typedef void (*kindle_sup_exit_hook_fn)(struct kindle_supervisor_ctx *ctx,
-                                        int exit_code,
-                                        void *user_data);
+typedef bool (*kindle_sup_release_hook_fn)(struct kindle_supervisor_ctx *ctx,
+                                           enum kindle_sup_release_reason reason,
+                                           void *user_data);
+typedef enum kindle_sup_exit_action (*kindle_sup_exit_hook_fn)(struct kindle_supervisor_ctx *ctx,
+                                                               int exit_code,
+                                                               void *user_data);
+typedef void (*kindle_sup_poll_tick_fn)(struct kindle_supervisor_ctx *ctx, void *user_data);
+typedef void (*kindle_sup_extra_fd_fn)(struct kindle_supervisor_ctx *ctx,
+                                       short revents,
+                                       void *user_data);
 
 struct kindle_supervisor_config {
     /* Required app identifier (used for default `/tmp/<app_id>-launcher.lock`). */
@@ -123,11 +143,20 @@ struct kindle_supervisor_config {
     bool skip_display_takeover;
     bool skip_wake_power_check;
 
-    /* Optional app-specific extension hooks. */
+    /* Optional app-specific extension hooks and extra file descriptors. */
     void *user_data;
+    int app_stdout_fd; /* < 0 inherits supervisor stdout */
+    int app_stderr_fd; /* < 0 inherits supervisor stderr */
+    int extra_poll_fd; /* < 0 disables extra poll fd */
+    unsigned poll_interval_ms; /* 0 defaults to 250 ms */
+    const char *const *extra_cleanup_records; /* NULL-terminated record names removed on exit */
+    kindle_sup_hook_fn on_before_take_display;
     kindle_sup_hook_fn on_after_take_display;
-    kindle_sup_hook_fn on_before_release_display;
+    kindle_sup_release_hook_fn on_before_release_display;
     kindle_sup_exit_hook_fn on_app_exit;
+    kindle_sup_poll_tick_fn on_poll_tick;
+    kindle_sup_extra_fd_fn on_extra_poll_event;
+    kindle_sup_hook_fn on_cleanup;
 };
 
 struct kindle_supervisor_ctx {
@@ -146,12 +175,25 @@ struct kindle_supervisor_ctx {
     bool cover_sleep_supported;
     bool cover_sleep_active;
     bool pending_cold_restart;
+    bool custom_wait_active;
+    bool restart_requested;
+    char restart_mode[32];
+    char restart_env_key[64];
+    char restart_env_val[128];
     struct kindle_private_dir pdir;
     struct kindle_display_ctl display_ctl;
     struct kindle_power_observer power_obs;
     struct kindle_sup_sleep_cycle sleep_cycle;
     struct kindle_startup_snapshot_result last_snapshot;
 };
+
+/* Request the supervisor loop to increment `generation`, re-take display if
+ * needed, and spawn the app with `mode` and optional extra env var. Callable
+ * from `on_app_exit` (returning `KINDLE_SUP_EXIT_RESTART`) or `on_poll_tick`. */
+void kindle_supervisor_request_restart(struct kindle_supervisor_ctx *ctx,
+                                       const char *mode,
+                                       const char *extra_env_key,
+                                       const char *extra_env_val);
 
 /* Populate `cfg` with production defaults (1-hop, cover-sleep enabled,
  * `park_with_sigstop = true`, `cold_restart_on_sleep_timeout = true`). */
