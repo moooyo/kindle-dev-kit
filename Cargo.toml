@@ -8,6 +8,7 @@ members = [
     "crates/kindle-hw",
     "crates/kindle-imaging",
     "crates/kindle-ime",
+    "crates/kindle-local-import",
     "crates/kindle-text-layout",
     "crates/kindle-ui-check",
     "crates/kindle-ui-harness",

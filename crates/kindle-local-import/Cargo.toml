@@ -1,0 +1,10 @@
+[package]
+name = "kindle-local-import"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Zero-external-dependency bounded TXT, EPUB spine, and CBZ archive import helpers for Kindle apps"
+
+[dependencies]
+kindle-hw = { path = "../kindle-hw" }

@@ -28,6 +28,7 @@ SLINT_PIN = "=1.17.1"
 CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
     "kindle-diag": (set(), set()),
     "kindle-ime": (set(), set()),
+    "kindle-local-import": ({"kindle-hw"}, set()),
     "kindle-text-layout": (set(), set()),
     "kindle-fonts": ({"libc"}, set()),
     "kindle-hot-pages": ({"libc"}, set()),
