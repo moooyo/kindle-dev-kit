@@ -42,7 +42,7 @@ CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
             "kindle-imaging",
             "kindle-text-layout",
         },
-        {"image-webp", "png"},
+        {"image-webp", "png", "slint-backend-kindle"},
     ),
 }
 

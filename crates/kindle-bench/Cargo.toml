@@ -10,6 +10,7 @@ description = "Zero-external-dependency release benchmark harness for kindle-dev
 default = []
 c-neon = ["kindle-imaging/c-neon"]
 codecs = ["kindle-imaging/webp-luma", "dep:image-webp", "dep:png"]
+frame-observer = ["dep:slint-backend-kindle"]
 
 [dependencies]
 image-webp = { version = "0.2", optional = true }
@@ -19,3 +20,4 @@ kindle-hw = { path = "../kindle-hw" }
 kindle-imaging = { path = "../kindle-imaging" }
 kindle-text-layout = { path = "../kindle-text-layout" }
 png = { version = "0.18", optional = true }
+slint-backend-kindle = { path = "../slint-backend-kindle", optional = true }
