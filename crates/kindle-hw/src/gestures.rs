@@ -115,6 +115,9 @@ pub enum ReadingDirection {
     #[default]
     LeftToRight,
     RightToLeft,
+    /// Vertical scrolling/paging direction: top third goes backward, middle
+    /// third toggles the menu, bottom third advances forward.
+    Vertical,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -126,10 +129,17 @@ pub enum TapZonePreset {
     AsymmetricRightHanded,
     /// Any non-center tap advances forward (top-center band opens menu).
     FullScreenAdvance,
+    /// Bottom third always advances forward; upper two-thirds follow the
+    /// standard 3-column layout.
+    LShaped,
+    /// Disables tap-to-turn: center zone still opens the menu, while side taps
+    /// return [`TapAction::None`].
+    SwipeOnly,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum TapAction {
+    None,
     PreviousPage,
     NextPage,
     ToggleMenu,
@@ -139,7 +149,7 @@ pub enum TapAction {
 /// according to the active reading direction.
 pub const fn resolve_swipe_turn(raw_turn: i32, direction: ReadingDirection) -> i32 {
     match direction {
-        ReadingDirection::LeftToRight => raw_turn,
+        ReadingDirection::LeftToRight | ReadingDirection::Vertical => raw_turn,
         ReadingDirection::RightToLeft => -raw_turn,
     }
 }
@@ -158,9 +168,25 @@ pub fn resolve_tap_zone(
     }
     let nx = (x / width).clamp(0.0, 1.0);
     let ny = (y / height).clamp(0.0, 1.0);
+
+    if direction == ReadingDirection::Vertical {
+        if (1.0 / 3.0..=2.0 / 3.0).contains(&ny) {
+            return TapAction::ToggleMenu;
+        }
+        if preset == TapZonePreset::SwipeOnly {
+            return TapAction::None;
+        }
+        return if ny > 2.0 / 3.0 {
+            TapAction::NextPage
+        } else {
+            TapAction::PreviousPage
+        };
+    }
+
     let (left_action, right_action) = match direction {
         ReadingDirection::LeftToRight => (TapAction::PreviousPage, TapAction::NextPage),
         ReadingDirection::RightToLeft => (TapAction::NextPage, TapAction::PreviousPage),
+        ReadingDirection::Vertical => unreachable!(),
     };
     match preset {
         TapZonePreset::StandardThreeZone => {
@@ -186,6 +212,24 @@ pub fn resolve_tap_zone(
                 TapAction::ToggleMenu
             } else {
                 TapAction::NextPage
+            }
+        }
+        TapZonePreset::LShaped => {
+            if ny > 2.0 / 3.0 {
+                TapAction::NextPage
+            } else if nx < 0.30 {
+                left_action
+            } else if nx > 0.70 {
+                right_action
+            } else {
+                TapAction::ToggleMenu
+            }
+        }
+        TapZonePreset::SwipeOnly => {
+            if (0.30..=0.70).contains(&nx) {
+                TapAction::ToggleMenu
+            } else {
+                TapAction::None
             }
         }
     }
@@ -237,6 +281,56 @@ mod tests {
         assert_eq!(
             resolve_tap_zone(500.0, 500.0, 1000.0, 1000.0, ReadingDirection::LeftToRight, TapZonePreset::StandardThreeZone),
             TapAction::ToggleMenu
+        );
+    }
+
+    #[test]
+    fn l_shaped_swipe_only_and_vertical_presets_behave_as_documented() {
+        // L-shaped: bottom third always advances forward, even on the left side.
+        assert_eq!(
+            resolve_tap_zone(100.0, 800.0, 1000.0, 1000.0, ReadingDirection::LeftToRight, TapZonePreset::LShaped),
+            TapAction::NextPage
+        );
+        assert_eq!(
+            resolve_tap_zone(100.0, 200.0, 1000.0, 1000.0, ReadingDirection::LeftToRight, TapZonePreset::LShaped),
+            TapAction::PreviousPage
+        );
+        assert_eq!(
+            resolve_tap_zone(500.0, 200.0, 1000.0, 1000.0, ReadingDirection::LeftToRight, TapZonePreset::LShaped),
+            TapAction::ToggleMenu
+        );
+
+        // SwipeOnly: side taps return None; center still toggles menu.
+        assert_eq!(
+            resolve_tap_zone(100.0, 500.0, 1000.0, 1000.0, ReadingDirection::LeftToRight, TapZonePreset::SwipeOnly),
+            TapAction::None
+        );
+        assert_eq!(
+            resolve_tap_zone(900.0, 500.0, 1000.0, 1000.0, ReadingDirection::LeftToRight, TapZonePreset::SwipeOnly),
+            TapAction::None
+        );
+        assert_eq!(
+            resolve_tap_zone(500.0, 500.0, 1000.0, 1000.0, ReadingDirection::LeftToRight, TapZonePreset::SwipeOnly),
+            TapAction::ToggleMenu
+        );
+
+        // Vertical reading direction: top = previous, middle = menu, bottom = next.
+        assert_eq!(resolve_swipe_turn(1, ReadingDirection::Vertical), 1);
+        assert_eq!(
+            resolve_tap_zone(500.0, 100.0, 1000.0, 1000.0, ReadingDirection::Vertical, TapZonePreset::StandardThreeZone),
+            TapAction::PreviousPage
+        );
+        assert_eq!(
+            resolve_tap_zone(500.0, 500.0, 1000.0, 1000.0, ReadingDirection::Vertical, TapZonePreset::StandardThreeZone),
+            TapAction::ToggleMenu
+        );
+        assert_eq!(
+            resolve_tap_zone(500.0, 900.0, 1000.0, 1000.0, ReadingDirection::Vertical, TapZonePreset::StandardThreeZone),
+            TapAction::NextPage
+        );
+        assert_eq!(
+            resolve_tap_zone(500.0, 900.0, 1000.0, 1000.0, ReadingDirection::Vertical, TapZonePreset::SwipeOnly),
+            TapAction::None
         );
     }
 }

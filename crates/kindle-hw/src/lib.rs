@@ -6,10 +6,12 @@
 //! Cargo lockfile and can be shared by both the unified `slint-backend-kindle`
 //! layer and standalone Kindle probes/utilities.
 
+pub mod activity_worker;
 pub mod archive_guard;
 pub mod child_pool;
 pub mod clipboard;
 pub mod dbus_powerd;
+pub mod device_policy;
 pub mod dithering;
 pub mod epdc;
 pub mod frontlight;
@@ -33,6 +35,7 @@ pub mod wake_guard;
 pub mod wake_pipe;
 pub mod weighted_lru;
 
+pub use activity_worker::{ActivityState, ActivityWorker, DEFAULT_IDLE_TOUCH_INTERVAL};
 pub use archive_guard::{
     ArchiveBudget, ArchiveBudgetTracker, ArchiveGuardError, decode_text_with_bom,
     percent_decode_strict, resolve_archive_href, validate_archive_member_name,
@@ -40,6 +43,12 @@ pub use archive_guard::{
 pub use child_pool::ChildPermitPool;
 pub use clipboard::{ClipboardKind, ClipboardStore};
 pub use dbus_powerd::{PowerdObserver, PowerdSignal, resolve_system_bus_socket};
+pub use device_policy::{
+    DEFAULT_OBSERVATION_INTERVAL, DEFAULT_OBSERVATION_MAX_AGE, DevicePolicyCapabilities,
+    DevicePolicyError, DevicePolicyObservation, DevicePolicyResult, DevicePolicyWorker,
+    DeviceServices, NativeDeviceServices, WifiPolicy, WifiState, connected_state, read_switch,
+    read_wifi,
+};
 pub use dithering::{
     DitheringError, PhysicalImageRegion, RawImageRegion, read_supported_scribe, software_gray,
     software_gray_row, supported_scribe,
