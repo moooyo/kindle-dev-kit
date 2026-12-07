@@ -167,11 +167,16 @@ class PackageDevBundleTests(unittest.TestCase):
                 )
             (notices / "THIRD_PARTY_NOTICES.md").write_text("restored\n", encoding="utf-8")
 
-            # Reject nested runtime data/ directory.
+            # Reject nested runtime data/ directory by default; accept when --allow-data-dir is set.
             (staging / "demo/data").mkdir()
             (staging / "demo/data/state.db").write_text("x", encoding="utf-8")
             with self.assertRaises(ValueError):
                 package_dev_bundle.validate_staging_dir(staging, env={})
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc_data = package_dev_bundle.main(
+                    ["--check-staging", "--allow-data-dir", "--staging", str(staging)]
+                )
+            self.assertEqual(rc_data, 0)
             (staging / "demo/data/state.db").unlink()
             (staging / "demo/data").rmdir()
 

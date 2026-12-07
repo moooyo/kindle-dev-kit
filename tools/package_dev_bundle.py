@@ -128,13 +128,16 @@ def validate_staging_dir(
     dynamic_arm_bins: list[str] | None = None,
     any_arm_bins: list[str] | None = None,
     allowed_paths: set[str] | None = None,
+    forbidden_dir_names: tuple[str, ...] = ("data",),
     require_notices_dir: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Validate an official Kindle release staging tree without emitting any archive."""
     assert_official_release_staging(staging, None, env=env)
     root = staging.resolve(strict=True)
-    members = byte_verified_zip.collect_staging_files(root, allowed_paths=allowed_paths)
+    members = byte_verified_zip.collect_staging_files(
+        root, allowed_paths=allowed_paths, forbidden_dir_names=forbidden_dir_names
+    )
     if require_notices_dir is not None:
         _validate_required_notices(root, require_notices_dir)
     _validate_arm_binaries(
@@ -235,6 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--staging", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--check-staging", action="store_true")
+    parser.add_argument("--allow-data-dir", action="store_true")
     parser.add_argument("--require-notices-dir", type=str, default=None)
     parser.add_argument("--app", type=str, default=None)
     parser.add_argument("--manifest", type=Path, default=None)
@@ -254,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
                 dynamic_arm_bins=args.dynamic_arm,
                 any_arm_bins=args.arm_elf,
                 allowed_paths=allowed,
+                forbidden_dir_names=() if args.allow_data_dir else ("data",),
                 require_notices_dir=args.require_notices_dir,
             )
         except Exception as exc:
