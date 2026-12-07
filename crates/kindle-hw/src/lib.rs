@@ -12,11 +12,13 @@ pub mod child_pool;
 pub mod clipboard;
 pub mod dbus_powerd;
 pub mod device_policy;
+pub mod disk_cache;
 pub mod dithering;
 pub mod epdc;
 pub mod frontlight;
 pub mod gestures;
 pub mod input_discovery;
+pub mod log_sinks;
 pub mod orientation;
 pub mod power;
 pub mod powerd;
@@ -49,6 +51,10 @@ pub use device_policy::{
     DeviceServices, NativeDeviceServices, WifiPolicy, WifiState, connected_state, read_switch,
     read_wifi,
 };
+pub use disk_cache::{
+    DEFAULT_DISK_BUDGET_BYTES, DEFAULT_DISK_FILE_LIMIT, DEFAULT_MAX_OBJECT_BYTES, DiskCache,
+    DiskCacheConfig, MaintenanceRequest, MaintenanceResult,
+};
 pub use dithering::{
     DitheringError, PhysicalImageRegion, RawImageRegion, read_supported_scribe, software_gray,
     software_gray_row, supported_scribe,
@@ -68,6 +74,9 @@ pub use gestures::{
     TapAction, TapZonePreset, resolve_swipe_turn, resolve_tap_zone,
 };
 pub use input_discovery::{EventCandidate, EventSnapshot, MetadataKind, open_event};
+pub use log_sinks::{
+    LOG_BYTE_LIMIT, boost_startup_priority, restore_normal_priority, serve_logs,
+};
 pub use orientation::{
     NativeOutputMode, NativePortraitCalibration, NativePortraitOrientation,
     accelerometer_available, decode_portrait_pressure, parse_proc_input_accelerometer_present,
