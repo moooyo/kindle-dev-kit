@@ -1,0 +1,87 @@
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import repo_lint  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+class RepoLintTests(unittest.TestCase):
+    def test_live_repository_passes_core_checks(self) -> None:
+        errors = repo_lint.run_all_checks(REPO_ROOT, check_doc_links=False)
+        self.assertEqual(errors, [])
+
+    def test_detects_disallowed_crate_dependency(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for crate in repo_lint.CRATE_DEP_BUDGETS:
+                p = root / "crates" / crate
+                p.mkdir(parents=True)
+                (p / "Cargo.toml").write_text("[package]\nname = 'x'\n[dependencies]\n", encoding="utf-8")
+            (root / "crates/kindle-hw/Cargo.toml").write_text(
+                '[package]\nname = "kindle-hw"\n[dependencies]\nslint = "=1.17.1"\n',
+                encoding="utf-8",
+            )
+            errors = repo_lint.check_crate_dependency_budgets(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("kindle-hw", errors[0])
+            self.assertIn("slint", errors[0])
+
+    def test_detects_ui_cross_layer_import_and_animation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ui/base").mkdir(parents=True)
+            (root / "ui/reader/comic").mkdir(parents=True)
+            (root / "ui/reader/text").mkdir(parents=True)
+            (root / "ui/base/theme.slint").write_text("export global KindleTheme {}\n", encoding="utf-8")
+            (root / "ui/reader/text/typography.slint").write_text(
+                "export component T {}\n", encoding="utf-8"
+            )
+            (root / "ui/reader/comic/bad.slint").write_text(
+                'import { T } from "../text/typography.slint";\n'
+                "export component Bad {\n"
+                "    animate opacity { duration: 100ms; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            errors = repo_lint.check_ui_layer_isolation_and_eink_rules(root)
+            self.assertEqual(len(errors), 2)
+            self.assertTrue(any("animate" in e for e in errors))
+            self.assertTrue(any("forbidden cross-layer import" in e for e in errors))
+
+    def test_detects_non_stdlib_tool_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tools").mkdir()
+            (root / "tools/good.py").write_text("import json\nimport pathlib\n", encoding="utf-8")
+            (root / "tools/bad.py").write_text("import definitely_not_in_stdlib_xyz\n", encoding="utf-8")
+            errors = repo_lint.check_tools_stdlib_only(root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("definitely_not_in_stdlib_xyz", errors[0])
+
+    def test_detects_template_profile_drift_and_broken_doc_links(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tpl = root / "templates/new-kindle-app"
+            tpl.mkdir(parents=True)
+            (tpl / "Cargo.toml.example").write_text(
+                '[profile.release]\nlto = "thin"\ncodegen-units = 16\n'
+                '[profile.release-fast]\ninherits = "release"\nlto = "thin"\ncodegen-units = 16\n',
+                encoding="utf-8",
+            )
+            prof_errors = repo_lint.check_template_build_profiles(root)
+            self.assertEqual(len(prof_errors), 3)
+
+            (root / "README.md").write_text("See [missing](docs/does-not-exist.md).\n", encoding="utf-8")
+            link_errors = repo_lint.check_project_markdown_links(root)
+            self.assertEqual(len(link_errors), 1)
+            self.assertIn("docs/does-not-exist.md", link_errors[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

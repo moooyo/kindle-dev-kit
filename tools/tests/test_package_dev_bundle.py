@@ -76,6 +76,39 @@ class PackageDevBundleTests(unittest.TestCase):
                     staging, out_zip, static_arm_bins=["demo/app/demo"]
                 )
 
+    def test_official_release_staging_guards_reject_release_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            staging = root / "staging"
+            staging.mkdir()
+            (staging / "demo.txt").write_text("ok\n", encoding="utf-8")
+            out_zip = root / "dist/demo-dev.zip"
+
+            with self.assertRaises(ValueError):
+                package_dev_bundle.assert_official_release_staging(
+                    staging, out_zip, env={"KINDLE_CARGO_PROFILE": "release-fast"}
+                )
+
+            fast_staging = root / "kindle-fast"
+            fast_staging.mkdir()
+            with self.assertRaises(ValueError):
+                package_dev_bundle.assert_official_release_staging(
+                    fast_staging, out_zip, env={}
+                )
+
+            with self.assertRaises(ValueError):
+                package_dev_bundle.assert_official_release_staging(
+                    staging, root / "dist/demo-release-fast.zip", env={}
+                )
+
+            marker = staging / ".kindle-build-profile"
+            marker.write_text("release-fast\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                package_dev_bundle.package_bundle(staging, out_zip)
+
+            marker.write_text("release\n", encoding="utf-8")
+            package_dev_bundle.assert_official_release_staging(staging, out_zip, env={})
+
 
 if __name__ == "__main__":
     unittest.main()

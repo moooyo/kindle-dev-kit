@@ -9,8 +9,10 @@ optional `--byte-verified` receipt) and emits a SHA-256 JSON manifest.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -20,6 +22,49 @@ if str(_TOOLS_DIR) not in sys.path:
 
 import arm_elf_check  # noqa: E402
 import byte_verified_zip  # noqa: E402
+
+_FORBIDDEN_FAST_PATH_TOKENS = ("release-fast", "kindle-fast")
+_BUILD_PROFILE_MARKER = ".kindle-build-profile"
+
+
+def assert_official_release_staging(
+    staging: Path,
+    output_zip: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> None:
+    """Reject `release-fast` environment, paths, or markers for official bundles."""
+    active_env = os.environ if env is None else env
+    env_profile = active_env.get("KINDLE_CARGO_PROFILE", "").strip()
+    if env_profile and env_profile != "release":
+        raise ValueError(
+            f"refusing official bundle packaging with KINDLE_CARGO_PROFILE={env_profile!r} "
+            "(must be 'release')"
+        )
+
+    for label, candidate in [("staging path", staging), ("output path", output_zip)]:
+        if candidate is None:
+            continue
+        text = str(candidate)
+        for token in _FORBIDDEN_FAST_PATH_TOKENS:
+            if token in text:
+                raise ValueError(
+                    f"refusing official bundle packaging for {label} containing {token!r}: {text}"
+                )
+
+    root = staging.resolve(strict=True)
+    for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+        if _BUILD_PROFILE_MARKER not in filenames:
+            continue
+        marker = Path(dirpath) / _BUILD_PROFILE_MARKER
+        if marker.is_symlink():
+            raise ValueError(f"refusing symlinked {_BUILD_PROFILE_MARKER} marker: {marker}")
+        profile = marker.read_text(encoding="utf-8").strip()
+        if profile != "release":
+            raise ValueError(
+                f"refusing official bundle packaging for staging tree marked "
+                f"{_BUILD_PROFILE_MARKER}={profile!r} (expected 'release'): {marker}"
+            )
 
 
 def _sha256_file(path: Path) -> str:
@@ -48,6 +93,7 @@ def package_bundle(
     app_name: str | None = None,
 ) -> dict[str, object]:
     """Validate staged binaries, build a deterministic ZIP, and emit a manifest."""
+    assert_official_release_staging(staging, output_zip)
     root = staging.resolve(strict=True)
     for rel in static_arm_bins or []:
         arm_elf_check.assert_arm32_le_elf(

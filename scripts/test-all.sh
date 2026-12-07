@@ -8,6 +8,9 @@ trap 'rm -rf "$TMP_BIN"' EXIT
 CC_BIN="${CC:-cc}"
 CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror)
 
+echo "==> Repository invariant lint"
+python3 "$ROOT/tools/repo_lint.py"
+
 echo "==> Python tool tests"
 python3 -m unittest discover -s "$ROOT/tools/tests" -v
 

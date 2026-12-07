@@ -26,6 +26,33 @@ kindle_cargo_profile() {
     esac
 }
 
+# Guard official bundle flows against `release-fast` (exits 64 on misuse).
+kindle_guard_official_bundle() {
+    _kcb_profile=$(kindle_cargo_profile "${1:-}") || return $?
+    if [ "${KINDLE_OFFICIAL_BUNDLE:-0}" = "1" ] && [ "$_kcb_profile" != "release" ]; then
+        printf 'error: KINDLE_OFFICIAL_BUNDLE=1 forbids profile %s (must use release)\n' "$_kcb_profile" >&2
+        return 64
+    fi
+}
+
+# Write `.kindle-build-profile` inside a staging tree for downstream packager guards.
+kindle_write_build_profile_marker() {
+    _kcb_dir="$1"
+    _kcb_profile=$(kindle_cargo_profile "${2:-}") || return $?
+    if [ -L "$_kcb_dir" ]; then
+        printf 'error: staging directory must not be a symlink: %s\n' "$_kcb_dir" >&2
+        return 1
+    fi
+    mkdir -p "$_kcb_dir"
+    _kcb_marker="$_kcb_dir/.kindle-build-profile"
+    if [ -L "$_kcb_marker" ]; then
+        printf 'error: build profile marker must not be a symlink: %s\n' "$_kcb_marker" >&2
+        return 1
+    fi
+    printf '%s\n' "$_kcb_profile" >"$_kcb_marker"
+    chmod 0644 "$_kcb_marker"
+}
+
 kindle_require_cmd() {
     _kcb_cmd="$1"
     _kcb_hint="${2:-}"
