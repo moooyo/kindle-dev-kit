@@ -108,6 +108,114 @@ fn emit_slint_tree(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Strip generated Slint `EmbedForSoftwareRenderer` `BitmapFont` fallback blobs
+/// and their `register_bitmap_font` calls from `OUT_DIR/app.rs` while preserving
+/// SVG `StaticTextures`. Returns the number of stripped `BitmapFont` statics.
+pub fn strip_unused_bitmap_fonts(app_rs: &Path) -> io::Result<usize> {
+    let source = fs::read_to_string(app_rs)?;
+    let mut stripped_names = Vec::new();
+    let mut out = String::with_capacity(source.len());
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let line_end = source[i..]
+            .find('\n')
+            .map_or(bytes.len(), |offset| i + offset);
+        let header = &source[i..line_end];
+        let trimmed = header.trim_start();
+        if trimmed.starts_with("static SLINT_EMBEDDED_RESOURCE_") && trimmed.contains("BitmapFont") {
+            let leading = header.len() - trimmed.len();
+            let name_start = i + leading + "static ".len();
+            let name_end = source[name_start..]
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .map_or(line_end, |offset| name_start + offset);
+            stripped_names.push(source[name_start..name_end].to_owned());
+
+            let mut j = i;
+            let mut depth = 0usize;
+            let mut seen_brace = false;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if b == b'"' {
+                    j += 1;
+                    while j < bytes.len() {
+                        if bytes[j] == b'\\' {
+                            j += 2;
+                            continue;
+                        }
+                        if bytes[j] == b'"' {
+                            j += 1;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
+                if b == b'\'' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                        j += 2;
+                        while j < bytes.len() && bytes[j] != b'\'' {
+                            j += 1;
+                        }
+                        if j < bytes.len() {
+                            j += 1;
+                        }
+                        continue;
+                    } else if j + 2 < bytes.len() && bytes[j + 2] == b'\'' {
+                        j += 3;
+                        continue;
+                    } else if j + 1 < bytes.len()
+                        && let Some(ch) = source[j + 1..].chars().next()
+                    {
+                        let next_pos = j + 1 + ch.len_utf8();
+                        if next_pos < bytes.len() && bytes[next_pos] == b'\'' {
+                            j = next_pos + 1;
+                            continue;
+                        }
+                    }
+                }
+                if b == b'{' {
+                    depth += 1;
+                    seen_brace = true;
+                } else if b == b'}' {
+                    depth = depth.saturating_sub(1);
+                } else if b == b';' && seen_brace && depth == 0 {
+                    j += 1;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+        let next_nl = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            bytes.len()
+        };
+        out.push_str(&source[i..next_nl]);
+        i = next_nl;
+    }
+
+    let count = stripped_names.len();
+    if count == 0 {
+        return Ok(0);
+    }
+
+    let mut filtered = String::with_capacity(out.len());
+    for line in out.split_inclusive('\n') {
+        if line.contains("register_bitmap_font")
+            && stripped_names.iter().any(|name| line.contains(name.as_str()))
+        {
+            continue;
+        }
+        filtered.push_str(line);
+    }
+    fs::write(app_rs, filtered)?;
+    Ok(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +242,22 @@ mod tests {
         assert!(slint.contains("export global Strings {"));
         assert!(slint.contains("in-out property <string> app-title: \"Book \\\"A\\\"\\nLine 2\";"));
         assert!(slint.contains("in-out property <string> ok-btn: \"OK\";"));
+
+        let app_rs = std::env::temp_dir().join(format!("kdk-strip-bmf-{}.rs", std::process::id()));
+        let sample = concat!(
+            "static SLINT_EMBEDDED_RESOURCE_0: BitmapFont = BitmapFont { code_point: '}' };\n",
+            "static SLINT_EMBEDDED_RESOURCE_1: StaticTextures = StaticTextures { data: &[1] };\n",
+            "fn init() {\n",
+            "    register_bitmap_font(&SLINT_EMBEDDED_RESOURCE_0);\n",
+            "    use_tex(&SLINT_EMBEDDED_RESOURCE_1);\n",
+            "}\n"
+        );
+        fs::write(&app_rs, sample).unwrap();
+        assert_eq!(strip_unused_bitmap_fonts(&app_rs).unwrap(), 1);
+        let stripped = fs::read_to_string(&app_rs).unwrap();
+        assert!(!stripped.contains("SLINT_EMBEDDED_RESOURCE_0"));
+        assert!(!stripped.contains("register_bitmap_font"));
+        assert!(stripped.contains("SLINT_EMBEDDED_RESOURCE_1"));
+        let _ = fs::remove_file(&app_rs);
     }
 }

@@ -21,11 +21,18 @@ use std::{
 };
 
 pub mod bootstrap;
+pub mod budget;
 pub mod build_support;
 pub mod otf;
+pub mod two_stage;
 
 pub use bootstrap::{FontBootstrap, FontFaceRole, FontFaceSpec};
+pub use budget::{
+    FontBudget, FontBudgetError, FontLimitError, FontLimits, FontUsage, MAX_FAMILY_BYTES,
+    MAX_VARIATION_AXES, font_inventory, read_font_payload,
+};
 pub use otf::{OtfError, extract_otf_cmap_ranges, repack_otf_for_fast_startup, sfnt_table_checksum};
+pub use two_stage::{Stage1Selection, TwoStageFontPlan, TwoStageFontSet, select_stage1_sans};
 
 /// Unified immutable font payload handle usable for both embedded static slices
 /// (`.rodata.startup_hot` / `.rodata.cold_deferred`) and read-only `mmap` files.
