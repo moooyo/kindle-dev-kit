@@ -72,6 +72,20 @@ def encode_reply(reply_serial: int, serial: int) -> bytes:
     return bytes(buf)
 
 
+def encode_string_reply(reply_serial: int, serial: int, value: str) -> bytes:
+    body = bytearray()
+    _push_string(body, value)
+    buf = bytearray(struct.pack("<BBBBIII", ord("l"), 2, 0, 1, len(body), serial, 0))
+    _pad(buf, 8)
+    buf.extend(bytes((5, 1, ord("u"), 0)))
+    buf.extend(struct.pack("<I", reply_serial))
+    _push_header_signature(buf, "s")
+    struct.pack_into("<I", buf, 12, len(buf) - 16)
+    _pad(buf, 8)
+    buf.extend(body)
+    return bytes(buf)
+
+
 def encode_error(reply_serial: int, serial: int, error_name: str) -> bytes:
     buf = bytearray(struct.pack("<BBBBIII", ord("l"), 3, 0, 1, 0, serial, 0))
     _pad(buf, 8)
@@ -176,7 +190,7 @@ def _peer_pid(conn: socket.socket) -> int:
         creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
         pid, _, _ = struct.unpack("3i", creds)
         return pid
-    except OSError:
+    except (OSError, AttributeError):
         return 0
 
 
@@ -202,6 +216,7 @@ class MockDbusPowerServer:
         self._clients: list[socket.socket] = []
         self._client_threads: list[threading.Thread] = []
         self._serial = 100
+        self._client_id = 0
         self.rules: list[str] = []
         self.error: Exception | None = None
         self._thread = threading.Thread(target=self._serve, name="mock-dbus-power", daemon=True)
@@ -215,6 +230,11 @@ class MockDbusPowerServer:
         with self._lock:
             self._serial += 1
             return self._serial
+
+    def _next_unique_name(self) -> str:
+        with self._lock:
+            self._client_id += 1
+            return f":1.{self._client_id}"
 
     def _serve(self) -> None:
         try:
@@ -270,7 +290,8 @@ class MockDbusPowerServer:
         serial, _, _, member, _ = _read_message(conn)
         if member != "Hello":
             raise ValueError(f"Expected Hello, got {member!r}")
-        conn.sendall(encode_reply(serial, self._next_serial()))
+        unique_name = self._next_unique_name()
+        conn.sendall(encode_string_reply(serial, self._next_serial(), unique_name))
         conn.sendall(encode_signal("org.freedesktop.DBus", "NameAcquired", self._next_serial()))
 
         client_rules: list[str] = []
