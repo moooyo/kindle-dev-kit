@@ -712,18 +712,28 @@ mod linux_fb {
         }
 
         fn present(&mut self, plan: &DamagePlan) -> io::Result<()> {
-            let rects: Vec<PhysicalRect> = {
+            let mut fb_rects = [PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }; crate::diff::MAX_DAMAGE_RECTS];
+            let mut fb_rect_count = 0usize;
+            {
                 let surface = self.surface_mut();
-                plan.active_rects()
-                    .iter()
-                    .map(|r| surface.map_rect_to_fb(*r))
-                    .filter(|r| r.width > 0 && r.height > 0)
-                    .collect()
-            };
+                for r in plan.active_rects() {
+                    let mapped = surface.map_rect_to_fb(*r);
+                    if mapped.width > 0 && mapped.height > 0 && fb_rect_count < fb_rects.len() {
+                        fb_rects[fb_rect_count] = mapped;
+                        fb_rect_count += 1;
+                    }
+                }
+            }
+            let rects = &fb_rects[..fb_rect_count];
             let stride = self.obs.line_length as usize;
             // SAFETY: Mutable borrow of `self` grants exclusive access to the mapped `/dev/fb0` slice.
             let fb_slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.map_len) };
-            for fb_rect in &rects {
+            for fb_rect in rects {
                 let fx0 = fb_rect.x.max(0) as usize;
                 let fy0 = fb_rect.y.max(0) as usize;
                 let fw = fb_rect.width as usize;
@@ -747,7 +757,7 @@ mod linux_fb {
             let rotation = self.rotation;
             let night_mode_hw = self.night_mode_hw;
             let abi_slot = &mut self.abi;
-            for fb_rect in rects {
+            for &fb_rect in rects {
                 self.markers.submit(|marker| {
                     Self::send_update_ioctl(
                         fd,

@@ -140,6 +140,13 @@ STD_CORE_PREFIXES = (
 )
 
 SLINT_SHAPING_PREFIXES = (
+    "kindle_eink_ui::",
+    "kindle_fonts::",
+    "kindle_hw::",
+    "kindle_imaging::",
+    "kindle_text_layout::",
+    "kindle_ime::",
+    "kindle_hot_pages::",
     "i_slint_renderer_software::",
     "i_slint_core::",
     "fontique::",

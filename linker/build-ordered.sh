@@ -22,6 +22,9 @@
 #   KINDLE_ORDER_SCRIPT    Optional custom symbol-order generator script
 #   KINDLE_RODATA_SCRIPT   Linker script (default: <kit>/linker/kindle-rodata-buckets.ld)
 #   KINDLE_EXTRA_RUSTFLAGS Additional RUSTFLAGS appended to the standard set
+#   KINDLE_INSTRUMENT_TRACE 1 to build a single-pass `-fsanitize-coverage=trace-pc-guard`
+#                          instrumented binary linked with `trace_order_rt.c` + LLD `--Map`
+#                          for real-device chronological PC-order capture (default: 0)
 
 set -eu
 
@@ -34,6 +37,7 @@ CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${WORK_DIR}/target}"
 CARGO_OFFLINE="${KINDLE_CARGO_OFFLINE:-1}"
 CARGO_EXTRA_ARGS="${KINDLE_CARGO_EXTRA_ARGS:-}"
 SYMBOL_ORDERING="${KINDLE_SYMBOL_ORDERING:-1}"
+INSTRUMENT_TRACE="${KINDLE_INSTRUMENT_TRACE:-0}"
 RODATA_SCRIPT="${KINDLE_RODATA_SCRIPT:-${SCRIPT_DIR}/kindle-rodata-buckets.ld}"
 ORDER_SCRIPT="${KINDLE_ORDER_SCRIPT:-${SCRIPT_DIR}/generate_symbol_order.py}"
 ORDER_PROFILE="${KINDLE_ORDER_PROFILE:-}"
@@ -64,6 +68,30 @@ run_cargo_zigbuild() {
 }
 
 cd "${WORK_DIR}"
+
+if [ "${INSTRUMENT_TRACE}" = "1" ]; then
+    STUB_DIR="${CARGO_TARGET_DIR}/${TARGET}/musl-stubs"
+    MAP_FILE="${PROFILE_DIR}/kindle-trace-lld.map"
+    TRACE_RT_SRC="${SCRIPT_DIR}/../tools/physical/trace_order_rt.c"
+    TRACE_RT_OBJ="${STUB_DIR}/trace_order_rt.arm.o"
+    TRACE_RT_LIB="${STUB_DIR}/libkindle_trace_rt.a"
+
+    mkdir -p "${STUB_DIR}" "${PROFILE_DIR}"
+    if [ ! -f "${STUB_DIR}/libdl.a" ]; then
+        zig ar rcs "${STUB_DIR}/libdl.a"
+    fi
+    if [ ! -f "${STUB_DIR}/libm.a" ]; then
+        zig ar rcs "${STUB_DIR}/libm.a"
+    fi
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static -std=c11 -O2 -Wall -Wextra -Werror \
+        -c "${TRACE_RT_SRC}" -o "${TRACE_RT_OBJ}"
+    rm -f "${TRACE_RT_LIB}"
+    zig ar rcs "${TRACE_RT_LIB}" "${TRACE_RT_OBJ}"
+
+    export RUSTFLAGS="-C target-feature=+neon -C passes=sancov-module -C llvm-args=-sanitizer-coverage-level=1 -C llvm-args=-sanitizer-coverage-trace-pc-guard -C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-L${STUB_DIR} -C link-arg=-T${RODATA_SCRIPT} -C link-arg=--whole-archive -C link-arg=${TRACE_RT_LIB} -C link-arg=--no-whole-archive -C link-arg=--Map=${MAP_FILE} ${KINDLE_EXTRA_RUSTFLAGS:-}"
+    run_cargo_zigbuild
+    exit 0
+fi
 
 if [ "${SYMBOL_ORDERING}" = "0" ]; then
     export RUSTFLAGS="-C target-feature=+neon -C link-arg=-Wl,-T,${RODATA_SCRIPT} ${KINDLE_EXTRA_RUSTFLAGS:-}"

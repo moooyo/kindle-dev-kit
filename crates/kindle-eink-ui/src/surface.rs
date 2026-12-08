@@ -419,6 +419,22 @@ impl<'a> PhysicalSurface<'a> {
         }
     }
 
+    /// Map canvas `(x, y)` to a starting index in `self.buf` plus signed
+    /// `(col_step, row_step)` strides for `+1` in canvas `x` and `y`.
+    /// Caller must ensure `(x, y)` is within `self.bounds()`.
+    #[inline]
+    fn start_and_steps(&self, x: i32, y: i32) -> (isize, isize, isize) {
+        let (fx, fy) = self.map_point(x, y).expect("in-bounds canvas coordinate");
+        let start = ((fy as usize) * self.stride + (fx as usize)) as isize;
+        let s = self.stride as isize;
+        match self.rotation {
+            Rotation::Deg0 => (start, 1, s),
+            Rotation::Deg90 => (start, s, -1),
+            Rotation::Deg180 => (start, -1, -s),
+            Rotation::Deg270 => (start, -s, 1),
+        }
+    }
+
     /// Blit a rasterized [`GlyphBitmap`] at `(pen_x, baseline_y)`.
     pub fn blit_glyph(
         &mut self,
@@ -447,24 +463,71 @@ impl<'a> PhysicalSurface<'a> {
         } else {
             color.luma()
         };
+        let fg_enc = encode_native_gray(fg_luma, self.inverted_gray8);
         let src_w = glyph.width as usize;
+        let vis_w = vis.w as usize;
+        let vis_h = vis.h as usize;
+        let sx_start = (vis.x - gx0) as usize;
+        let sy_start = (vis.y - gy0) as usize;
 
-        for py in vis.y..vis.bottom() {
-            let sy = (py - gy0) as usize;
-            let row = &glyph.alpha[sy * src_w..(sy + 1) * src_w];
-            for px in vis.x..vis.right() {
-                let sx = (px - gx0) as usize;
-                let a = row[sx];
-                if a == 0 {
-                    continue;
-                }
-                if binary_only {
+        let (mut row_idx, col_step, row_step) = self.start_and_steps(vis.x, vis.y);
+
+        if binary_only {
+            for dy in 0..vis_h {
+                let row = &glyph.alpha[(sy_start + dy) * src_w + sx_start..][..vis_w];
+                let mut dst_idx = row_idx;
+                for &a in row {
                     if a >= 128 {
-                        self.put_luma(px, py, fg_luma);
+                        self.buf[dst_idx as usize] = fg_enc;
                     }
-                } else {
-                    self.blend_luma(px, py, fg_luma, a);
+                    dst_idx += col_step;
                 }
+                row_idx += row_step;
+            }
+            return;
+        }
+
+        // Alpha-blending commutes with Y8INV (`255 - x`), so blend directly in
+        // native encoded framebuffer space using exact zero-division `/ 255`.
+        let fg_u32 = u32::from(fg_enc);
+        if fg_u32 == 0 {
+            for dy in 0..vis_h {
+                let row = &glyph.alpha[(sy_start + dy) * src_w + sx_start..][..vis_w];
+                let mut dst_idx = row_idx;
+                for &a in row {
+                    if a != 0 {
+                        if a == 255 {
+                            self.buf[dst_idx as usize] = 0;
+                        } else {
+                            let inv = u32::from(255 - a);
+                            let prod = u32::from(self.buf[dst_idx as usize]) * inv;
+                            let t = prod + 128;
+                            self.buf[dst_idx as usize] = ((t + (t >> 8)) >> 8) as u8;
+                        }
+                    }
+                    dst_idx += col_step;
+                }
+                row_idx += row_step;
+            }
+        } else {
+            for dy in 0..vis_h {
+                let row = &glyph.alpha[(sy_start + dy) * src_w + sx_start..][..vis_w];
+                let mut dst_idx = row_idx;
+                for &a in row {
+                    if a != 0 {
+                        if a == 255 {
+                            self.buf[dst_idx as usize] = fg_enc;
+                        } else {
+                            let a32 = u32::from(a);
+                            let inv = 255 - a32;
+                            let sum = u32::from(self.buf[dst_idx as usize]) * inv + fg_u32 * a32;
+                            let t = sum + 128;
+                            self.buf[dst_idx as usize] = ((t + (t >> 8)) >> 8) as u8;
+                        }
+                    }
+                    dst_idx += col_step;
+                }
+                row_idx += row_step;
             }
         }
     }
@@ -502,11 +565,16 @@ impl<'a> PhysicalSurface<'a> {
         for (line_idx, line) in lines.iter().enumerate() {
             let line_top = start_y + (line_idx as i32) * line_h;
             let baseline_y = line_top + metrics.ascent.round() as i32;
-            let line_w = fonts.measure_text(style.font, px, line);
             let mut pen_x = match style.align {
                 TextAlign::Left => rect.x as f32,
-                TextAlign::Center => rect.x as f32 + ((max_w - line_w) * 0.5).max(0.0),
-                TextAlign::Right => rect.x as f32 + (max_w - line_w).max(0.0),
+                TextAlign::Center => {
+                    let line_w = fonts.measure_text(style.font, px, line);
+                    rect.x as f32 + ((max_w - line_w) * 0.5).max(0.0)
+                }
+                TextAlign::Right => {
+                    let line_w = fonts.measure_text(style.font, px, line);
+                    rect.x as f32 + (max_w - line_w).max(0.0)
+                }
             };
 
             for ch in line.chars() {
@@ -561,19 +629,31 @@ impl<'a> PhysicalSurface<'a> {
                 let fb_clip = self.map_rect_to_fb(vis.to_physical_rect());
                 let x0 = fb_clip.x as usize;
                 let w = fb_clip.width as usize;
+                let fy0 = fb_clip.y as usize;
+                let fy1 = fy0 + fb_clip.height as usize;
                 let src_stride = self.fb_width as usize;
-                for fy in (fb_clip.y as usize)..((fb_clip.y as usize) + (fb_clip.height as usize)) {
-                    let src_off = fy * src_stride + x0;
-                    let dst_off = fy * self.stride + x0;
-                    self.buf[dst_off..dst_off + w]
-                        .copy_from_slice(&image.pixels[src_off..src_off + w]);
+                if x0 == 0 && w == self.stride && src_stride == self.stride && fy1 > fy0 {
+                    let start = fy0 * self.stride;
+                    let end = fy1 * self.stride;
+                    self.buf[start..end].copy_from_slice(&image.pixels[start..end]);
+                } else {
+                    for fy in fy0..fy1 {
+                        let src_off = fy * src_stride + x0;
+                        let dst_off = fy * self.stride + x0;
+                        self.buf[dst_off..dst_off + w]
+                            .copy_from_slice(&image.pixels[src_off..src_off + w]);
+                    }
                 }
                 return;
             }
         }
 
         // Fast 1:1 unrotated row span copy with polarity encoding.
-        if self.rotation == Rotation::Deg0 && dst.w == src_crop.w && dst.h == src_crop.h {
+        if self.rotation == Rotation::Deg0
+            && dst.w == src_crop.w
+            && dst.h == src_crop.h
+            && image.preencoded_spec.is_none()
+        {
             let img_w = image.width as usize;
             let sx0 = (src_crop.x + (vis.x - dst.x)) as usize;
             let span_w = vis.w as usize;
@@ -594,23 +674,49 @@ impl<'a> PhysicalSurface<'a> {
             return;
         }
 
-        // General rotated and/or scaled blit using exact fixed-point sampling.
-        let img_w = image.width as i32;
-        let img_h = image.height as i32;
-        let inv_scale = image.preencoded_spec.is_some_and(|s| s.invert);
-        for py in vis.y..vis.bottom() {
-            let sy = src_crop.y
-                + (((i64::from(py - dst.y) * i64::from(src_crop.h)) / i64::from(dst.h)) as i32);
-            let sy = sy.clamp(0, img_h - 1) as usize;
-            let row_off = sy * (image.width as usize);
-            for px in vis.x..vis.right() {
-                let sx = src_crop.x
-                    + (((i64::from(px - dst.x) * i64::from(src_crop.w)) / i64::from(dst.w)) as i32);
-                let sx = sx.clamp(0, img_w - 1) as usize;
-                let raw = image.pixels[row_off + sx];
-                let luma = if inv_scale { !raw } else { raw };
-                self.put_luma(px, py, luma);
+        // General rotated and/or scaled blit using 16.16 fixed-point stepping
+        // and rotation-hoisted strides (eliminates per-pixel 64-bit division).
+        let img_w_max = (image.width as i32 - 1).max(0);
+        let img_h_max = (image.height as i32 - 1).max(0);
+        let img_stride = image.width as usize;
+        let xor_mask: u8 = if self.inverted_gray8 ^ image.preencoded_spec.is_some_and(|s| s.invert)
+        {
+            0xFF
+        } else {
+            0x00
+        };
+
+        let step_x_fp = ((i64::from(src_crop.w) << 16) / i64::from(dst.w.max(1))) as i64;
+        let step_y_fp = ((i64::from(src_crop.h) << 16) / i64::from(dst.h.max(1))) as i64;
+        let mut sy_fp = (i64::from(src_crop.y) << 16) + i64::from(vis.y - dst.y) * step_y_fp;
+        let sx_fp_start = (i64::from(src_crop.x) << 16) + i64::from(vis.x - dst.x) * step_x_fp;
+
+        let (mut row_idx, col_step, row_step) = self.start_and_steps(vis.x, vis.y);
+        let vis_w = vis.w as usize;
+        let vis_h = vis.h as usize;
+
+        for _ in 0..vis_h {
+            let sy = ((sy_fp >> 16) as i32).clamp(0, img_h_max) as usize;
+            let src_row = &image.pixels[sy * img_stride..][..img_stride];
+            let mut sx_fp = sx_fp_start;
+            let mut dst_idx = row_idx;
+            if xor_mask == 0 {
+                for _ in 0..vis_w {
+                    let sx = ((sx_fp >> 16) as i32).clamp(0, img_w_max) as usize;
+                    self.buf[dst_idx as usize] = src_row[sx];
+                    sx_fp += step_x_fp;
+                    dst_idx += col_step;
+                }
+            } else {
+                for _ in 0..vis_w {
+                    let sx = ((sx_fp >> 16) as i32).clamp(0, img_w_max) as usize;
+                    self.buf[dst_idx as usize] = !src_row[sx];
+                    sx_fp += step_x_fp;
+                    dst_idx += col_step;
+                }
             }
+            sy_fp += step_y_fp;
+            row_idx += row_step;
         }
     }
 
@@ -681,12 +787,36 @@ impl<'a> PhysicalSurface<'a> {
         fonts: &mut FontRegistry,
         scale: u32,
     ) {
+        let cmds = dl.commands();
         for dirty in dirty_rects {
             let dirty_clip = RectI32::from_physical_rect(*dirty).intersect(self.bounds());
             if dirty_clip.is_empty() {
                 continue;
             }
-            for tagged in dl.commands() {
+            // Skip commands completely occluded by a later opaque full-coverage
+            // `FillRect` (radius=0) or `DrawImage` (saves a redundant 4.6 MB
+            // background clear on full-screen manga page turns).
+            let mut start_idx = 0usize;
+            for (idx, tagged) in cmds.iter().enumerate().rev() {
+                let cmd_clip = tagged.clip.intersect(dirty_clip);
+                if cmd_clip != dirty_clip {
+                    continue;
+                }
+                let covers_all = match &tagged.cmd {
+                    PaintCmd::FillRect {
+                        rect, radius: 0, ..
+                    } => rect.intersect(dirty_clip) == dirty_clip,
+                    PaintCmd::DrawImage { dst, image, .. } => {
+                        image.is_valid() && dst.intersect(dirty_clip) == dirty_clip
+                    }
+                    _ => false,
+                };
+                if covers_all {
+                    start_idx = idx;
+                    break;
+                }
+            }
+            for tagged in &cmds[start_idx..] {
                 let cmd_clip = tagged.clip.intersect(dirty_clip);
                 if cmd_clip.is_empty() || tagged.bounds.intersect(cmd_clip).is_empty() {
                     continue;
@@ -931,5 +1061,68 @@ mod tests {
         assert_eq!(surf.get_luma(10, 4), Some(255));
         assert_eq!(surf.get_luma(13, 4), Some(255));
         assert_eq!(surf.get_luma(14, 4), Some(0));
+    }
+
+    #[test]
+    fn fast_blit_glyph_and_image_match_reference_across_rotations_and_polarity() {
+        let glyph = GlyphBitmap {
+            width: 5,
+            height: 4,
+            bearing_x: 1,
+            bearing_y: 3,
+            advance_x: 6.0,
+            alpha: std::sync::Arc::from(vec![
+                0, 64, 128, 192, 255, //
+                32, 96, 160, 224, 255, //
+                255, 200, 100, 50, 0, //
+                17, 85, 170, 238, 255,
+            ]),
+        };
+        for rotation in [
+            Rotation::Deg0,
+            Rotation::Deg90,
+            Rotation::Deg180,
+            Rotation::Deg270,
+        ] {
+            for inverted in [false, true] {
+                for color in [Gray::BLACK, Gray(0x44), Gray(0xC0)] {
+                    let fb_w = 24u32;
+                    let fb_h = 20u32;
+                    let stride = 28usize;
+                    let mut fast_buf = vec![0u8; stride * (fb_h as usize)];
+                    let mut ref_buf = vec![0u8; stride * (fb_h as usize)];
+
+                    let mut fast =
+                        PhysicalSurface::new(&mut fast_buf, fb_w, fb_h, stride, rotation, inverted);
+                    let mut reference =
+                        PhysicalSurface::new(&mut ref_buf, fb_w, fb_h, stride, rotation, inverted);
+                    fast.clear(Gray(0xE0));
+                    reference.clear(Gray(0xE0));
+
+                    let clip = RectI32::new(2, 2, 14, 14);
+                    fast.blit_glyph(3, 7, clip, &glyph, color, false);
+                    for sy in 0..glyph.height as i32 {
+                        for sx in 0..glyph.width as i32 {
+                            let px = 3 + i32::from(glyph.bearing_x) + sx;
+                            let py = 7 - i32::from(glyph.bearing_y) + sy;
+                            if clip.contains(px, py) {
+                                let a = glyph.alpha[(sy as usize) * (glyph.width as usize) + (sx as usize)];
+                                reference.blend_luma(px, py, color.luma(), a);
+                            }
+                        }
+                    }
+
+                    for i in 0..fast_buf.len() {
+                        let diff = (fast_buf[i] as i16 - ref_buf[i] as i16).abs();
+                        assert!(
+                            diff <= 1,
+                            "rotation={rotation:?} inv={inverted} color={color:?} idx={i}: fast={} ref={}",
+                            fast_buf[i],
+                            ref_buf[i]
+                        );
+                    }
+                }
+            }
+        }
     }
 }
