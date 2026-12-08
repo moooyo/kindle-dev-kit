@@ -906,6 +906,291 @@ impl AsRawFd for SupervisorSockEndpoint {
     }
 }
 
+/// Initial startup snapshot received from the supervisor during
+/// [`ManagedSocketLifecycle::wait_initial_handshake`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InitialHandshake {
+    pub generation: u64,
+    pub launch_mode: LaunchMode,
+    pub epdc: SnapshotEpdc,
+    pub portrait: SnapshotPortrait,
+    pub fb_rotate: u8,
+    pub wait_display_ready: bool,
+}
+
+/// High-level lifecycle event yielded by [`ManagedSocketLifecycle::poll_event`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SocketLifecycleEvent {
+    /// No message arrived before the requested timeout elapsed.
+    None,
+    /// Supervisor signaled that display takeover is complete.
+    DisplayReady,
+    /// Supervisor requested cooperative sleep entry.
+    SleepRequest {
+        cycle: u64,
+        allow_cover: bool,
+    },
+    /// Supervisor requested cooperative wake/resume.
+    WakeRequest {
+        cycle: u64,
+        epdc: SnapshotEpdc,
+        portrait: SnapshotPortrait,
+        fb_rotate: u8,
+    },
+    /// Supervisor closed the socketpair (hangup / crash / shutdown).
+    PeerClosed,
+}
+
+/// High-level event-driven supervisor lifecycle client built on
+/// [`SupervisorSockEndpoint`].
+#[derive(Debug)]
+pub struct ManagedSocketLifecycle {
+    endpoint: SupervisorSockEndpoint,
+    generation: u64,
+    display_ready: bool,
+}
+
+impl ManagedSocketLifecycle {
+    /// Attach to the inherited supervisor IPC socket advertised in
+    /// `KINDLE_SUP_IPC_FD`. Returns `Ok(None)` when running outside the
+    /// upgraded socket-IPC supervisor.
+    pub fn from_env() -> io::Result<Option<Self>> {
+        Ok(SupervisorSockEndpoint::from_env()?.map(Self::from_endpoint))
+    }
+
+    /// Wrap an already-constructed [`SupervisorSockEndpoint`].
+    pub fn from_endpoint(endpoint: SupervisorSockEndpoint) -> Self {
+        Self {
+            endpoint,
+            generation: 0,
+            display_ready: false,
+        }
+    }
+
+    /// Borrow the underlying socket descriptor for direct registration into an
+    /// application's main `poll(2)` loop.
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.endpoint.as_raw_fd()
+    }
+
+    /// Return the supervisor generation learned during the initial handshake
+    /// (`0` before [`Self::wait_initial_handshake`]).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Return whether display ownership has been signaled ready.
+    pub fn is_display_ready(&self) -> bool {
+        self.display_ready
+    }
+
+    /// Borrow the underlying low-level [`SupervisorSockEndpoint`].
+    pub fn endpoint(&self) -> &SupervisorSockEndpoint {
+        &self.endpoint
+    }
+
+    /// Wait for the supervisor's initial `HELLO_SNAPSHOT` frame and, when
+    /// `wait_display_ready` is set in its flags, also block until
+    /// `DISPLAY_READY` arrives before `timeout` expires.
+    pub fn wait_initial_handshake(&mut self, timeout: Duration) -> io::Result<InitialHandshake> {
+        let deadline = Instant::now() + timeout;
+
+        let hello = match self.endpoint.recv_timeout(Some(timeout))? {
+            RecvOutcome::Message(msg) => msg,
+            RecvOutcome::Timeout => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for supervisor HELLO_SNAPSHOT",
+                ));
+            }
+            RecvOutcome::PeerClosed => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "supervisor closed IPC socket before HELLO_SNAPSHOT",
+                ));
+            }
+        };
+
+        if hello.msg_type != IpcMsgType::HelloSnapshot {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected HELLO_SNAPSHOT as first supervisor IPC frame",
+            ));
+        }
+
+        let launch_mode = hello.launch_mode().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid launch_mode in HELLO_SNAPSHOT",
+            )
+        })?;
+        let portrait = hello.portrait().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid portrait in HELLO_SNAPSHOT",
+            )
+        })?;
+        let epdc = hello.epdc();
+        let fb_rotate = hello.fb_rotate();
+        let wait_display_ready = hello.wait_display();
+        let generation = hello.generation;
+
+        self.generation = generation;
+
+        if wait_display_ready {
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                match self.endpoint.recv_timeout(Some(rem))? {
+                    RecvOutcome::Message(msg) => {
+                        if msg.msg_type == IpcMsgType::DisplayReady && msg.generation == generation
+                        {
+                            self.display_ready = true;
+                            break;
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected supervisor IPC frame while waiting for DISPLAY_READY",
+                        ));
+                    }
+                    RecvOutcome::Timeout => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out waiting for supervisor DISPLAY_READY",
+                        ));
+                    }
+                    RecvOutcome::PeerClosed => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "supervisor closed IPC socket before DISPLAY_READY",
+                        ));
+                    }
+                }
+            }
+        } else {
+            self.display_ready = true;
+        }
+
+        Ok(InitialHandshake {
+            generation,
+            launch_mode,
+            epdc,
+            portrait,
+            fb_rotate,
+            wait_display_ready,
+        })
+    }
+
+    /// Advertise that the application's lifecycle loop is ready for sleep/wake
+    /// requests over the socketpair.
+    pub fn send_lifecycle_ready(&self, framebuffer8_cap: bool) -> io::Result<()> {
+        let msg = IpcMessage::lifecycle_ready(self.generation, framebuffer8_cap);
+        self.endpoint.send(&msg)
+    }
+
+    /// Poll for the next supervisor lifecycle event, waiting up to `timeout`
+    /// (`None` blocks indefinitely, `Some(Duration::ZERO)` checks without
+    /// blocking).
+    pub fn poll_event(&mut self, timeout: Option<Duration>) -> io::Result<SocketLifecycleEvent> {
+        let deadline = timeout.map(|d| Instant::now() + d);
+        loop {
+            let rem = match (timeout, deadline) {
+                (None, _) => None,
+                (Some(Duration::ZERO), _) => Some(Duration::ZERO),
+                (Some(_), Some(dl)) => Some(dl.saturating_duration_since(Instant::now())),
+                (Some(_), None) => Some(Duration::ZERO),
+            };
+            match self.endpoint.recv_timeout(rem)? {
+                RecvOutcome::Timeout => return Ok(SocketLifecycleEvent::None),
+                RecvOutcome::PeerClosed => return Ok(SocketLifecycleEvent::PeerClosed),
+                RecvOutcome::Message(msg) => {
+                    if self.generation != 0 && msg.generation != self.generation {
+                        if timeout == Some(Duration::ZERO)
+                            || deadline.is_some_and(|dl| Instant::now() >= dl)
+                        {
+                            return Ok(SocketLifecycleEvent::None);
+                        }
+                        continue;
+                    }
+                    match msg.msg_type {
+                        IpcMsgType::DisplayReady => {
+                            self.display_ready = true;
+                            return Ok(SocketLifecycleEvent::DisplayReady);
+                        }
+                        IpcMsgType::SleepReq => {
+                            return Ok(SocketLifecycleEvent::SleepRequest {
+                                cycle: msg.cycle,
+                                allow_cover: msg.allow_cover(),
+                            });
+                        }
+                        IpcMsgType::WakeReq => {
+                            let (epdc, portrait, fb_rotate) = if msg.has_snapshot() {
+                                (
+                                    msg.epdc(),
+                                    msg.portrait().unwrap_or(SnapshotPortrait::None),
+                                    msg.fb_rotate(),
+                                )
+                            } else {
+                                (SnapshotEpdc::None, SnapshotPortrait::None, 0)
+                            };
+                            return Ok(SocketLifecycleEvent::WakeRequest {
+                                cycle: msg.cycle,
+                                epdc,
+                                portrait,
+                                fb_rotate,
+                            });
+                        }
+                        IpcMsgType::HelloSnapshot => {
+                            if self.generation == 0 {
+                                self.generation = msg.generation;
+                            }
+                            if timeout == Some(Duration::ZERO)
+                                || deadline.is_some_and(|dl| Instant::now() >= dl)
+                            {
+                                return Ok(SocketLifecycleEvent::None);
+                            }
+                        }
+                        IpcMsgType::LifecycleReady
+                        | IpcMsgType::SleepAck
+                        | IpcMsgType::WakeAck
+                        | IpcMsgType::OrdinaryExit => {
+                            if timeout == Some(Duration::ZERO)
+                                || deadline.is_some_and(|dl| Instant::now() >= dl)
+                            {
+                                return Ok(SocketLifecycleEvent::None);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Acknowledge a [`SocketLifecycleEvent::SleepRequest`].
+    pub fn ack_sleep(&self, cycle: u64, cover_presented: bool, ok: bool) -> io::Result<()> {
+        let msg = IpcMessage::sleep_ack(self.generation, cycle, cover_presented, ok);
+        self.endpoint.send(&msg)
+    }
+
+    /// Acknowledge a [`SocketLifecycleEvent::WakeRequest`].
+    pub fn ack_wake(&self, cycle: u64, ok: bool) -> io::Result<()> {
+        let msg = IpcMessage::wake_ack(self.generation, cycle, ok);
+        self.endpoint.send(&msg)
+    }
+
+    /// Inform the supervisor that this process is performing a clean ordinary
+    /// exit so the supervisor exits 0 instead of treating termination as a crash.
+    pub fn send_ordinary_exit(&self) -> io::Result<()> {
+        let msg = IpcMessage::ordinary_exit(self.generation, std::process::id());
+        self.endpoint.send(&msg)
+    }
+}
+
+impl AsRawFd for ManagedSocketLifecycle {
+    fn as_raw_fd(&self) -> RawFd {
+        self.endpoint.as_raw_fd()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1056,5 +1341,187 @@ mod tests {
         assert!(parse_fd_env_value("-1").is_err());
         assert!(parse_fd_env_value("12abc").is_err());
         assert!(parse_fd_env_value(" 5").is_err());
+    }
+
+    #[test]
+    fn managed_lifecycle_full_handshake_sleep_wake_and_exit() {
+        let (sup, app_ep) = SupervisorSockEndpoint::pair().expect("create socketpair");
+        let mut lifecycle = ManagedSocketLifecycle::from_endpoint(app_ep);
+        assert!(lifecycle.as_raw_fd() >= 0);
+
+        let sup_thread = thread::spawn(move || {
+            sup.send(&IpcMessage::hello_snapshot(
+                9,
+                SnapshotEpdc::Y8,
+                SnapshotPortrait::Direction(NativePortraitOrientation::Up),
+                2,
+                LaunchMode::Normal,
+                true,
+            ))
+            .expect("send hello");
+            thread::sleep(Duration::from_millis(10));
+            sup.send(&IpcMessage::display_ready(9))
+                .expect("send display_ready");
+
+            let ready = sup
+                .recv_timeout(Some(Duration::from_secs(2)))
+                .expect("recv lifecycle_ready");
+            assert_eq!(
+                ready,
+                RecvOutcome::Message(IpcMessage::lifecycle_ready(9, true))
+            );
+
+            sup.send(&IpcMessage::sleep_req(9, 1, true))
+                .expect("send sleep_req");
+            let sack = sup
+                .recv_timeout(Some(Duration::from_secs(2)))
+                .expect("recv sleep_ack");
+            assert_eq!(
+                sack,
+                RecvOutcome::Message(IpcMessage::sleep_ack(9, 1, true, true))
+            );
+
+            sup.send(&IpcMessage::wake_req(
+                9,
+                1,
+                Some((SnapshotEpdc::Framebuffer, SnapshotPortrait::Calibrated, 0)),
+            ))
+            .expect("send wake_req");
+            let wack = sup
+                .recv_timeout(Some(Duration::from_secs(2)))
+                .expect("recv wake_ack");
+            assert_eq!(
+                wack,
+                RecvOutcome::Message(IpcMessage::wake_ack(9, 1, true))
+            );
+
+            let exit_msg = sup
+                .recv_timeout(Some(Duration::from_secs(2)))
+                .expect("recv ordinary_exit");
+            match exit_msg {
+                RecvOutcome::Message(m) => {
+                    assert_eq!(m.msg_type, IpcMsgType::OrdinaryExit);
+                    assert_eq!(m.generation, 9);
+                    assert_eq!(m.exit_pid(), Some(std::process::id()));
+                }
+                other => panic!("expected OrdinaryExit message, got {other:?}"),
+            }
+        });
+
+        let hs = lifecycle
+            .wait_initial_handshake(Duration::from_secs(2))
+            .expect("initial handshake");
+        assert_eq!(
+            hs,
+            InitialHandshake {
+                generation: 9,
+                launch_mode: LaunchMode::Normal,
+                epdc: SnapshotEpdc::Y8,
+                portrait: SnapshotPortrait::Direction(NativePortraitOrientation::Up),
+                fb_rotate: 2,
+                wait_display_ready: true,
+            }
+        );
+        assert!(lifecycle.is_display_ready());
+        assert_eq!(lifecycle.generation(), 9);
+
+        lifecycle
+            .send_lifecycle_ready(true)
+            .expect("send lifecycle ready");
+
+        let ev1 = lifecycle
+            .poll_event(Some(Duration::from_secs(2)))
+            .expect("poll sleep req");
+        assert_eq!(
+            ev1,
+            SocketLifecycleEvent::SleepRequest {
+                cycle: 1,
+                allow_cover: true,
+            }
+        );
+        lifecycle
+            .ack_sleep(1, true, true)
+            .expect("send sleep ack");
+
+        let ev2 = lifecycle
+            .poll_event(Some(Duration::from_secs(2)))
+            .expect("poll wake req");
+        assert_eq!(
+            ev2,
+            SocketLifecycleEvent::WakeRequest {
+                cycle: 1,
+                epdc: SnapshotEpdc::Framebuffer,
+                portrait: SnapshotPortrait::Calibrated,
+                fb_rotate: 0,
+            }
+        );
+        lifecycle.ack_wake(1, true).expect("send wake ack");
+        lifecycle
+            .send_ordinary_exit()
+            .expect("send ordinary exit");
+
+        sup_thread.join().unwrap();
+    }
+
+    #[test]
+    fn managed_lifecycle_immediate_handshake_without_wait_display() {
+        let (sup, app_ep) = SupervisorSockEndpoint::pair().expect("create socketpair");
+        let mut lifecycle = ManagedSocketLifecycle::from_endpoint(app_ep);
+
+        sup.send(&IpcMessage::hello_snapshot(
+            3,
+            SnapshotEpdc::Y8Inv,
+            SnapshotPortrait::Fixed,
+            0,
+            LaunchMode::Resume,
+            false,
+        ))
+        .expect("send hello");
+
+        let hs = lifecycle
+            .wait_initial_handshake(Duration::from_secs(1))
+            .expect("handshake without display wait");
+        assert_eq!(hs.generation, 3);
+        assert_eq!(hs.launch_mode, LaunchMode::Resume);
+        assert_eq!(hs.epdc, SnapshotEpdc::Y8Inv);
+        assert_eq!(hs.portrait, SnapshotPortrait::Fixed);
+        assert!(!hs.wait_display_ready);
+        assert!(lifecycle.is_display_ready());
+
+        assert_eq!(
+            lifecycle.poll_event(Some(Duration::ZERO)).unwrap(),
+            SocketLifecycleEvent::None
+        );
+
+        sup.send(&IpcMessage::display_ready(3))
+            .expect("send late display_ready");
+        assert_eq!(
+            lifecycle.poll_event(Some(Duration::from_secs(1))).unwrap(),
+            SocketLifecycleEvent::DisplayReady
+        );
+    }
+
+    #[test]
+    fn managed_lifecycle_peer_drop_yields_peer_closed() {
+        let (sup, app_ep) = SupervisorSockEndpoint::pair().expect("create socketpair");
+        let mut lifecycle = ManagedSocketLifecycle::from_endpoint(app_ep);
+
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            drop(sup);
+        });
+
+        let t0 = Instant::now();
+        let ev = lifecycle
+            .poll_event(Some(Duration::from_secs(5)))
+            .expect("poll after peer drop");
+        let elapsed = t0.elapsed();
+        handle.join().unwrap();
+
+        assert_eq!(ev, SocketLifecycleEvent::PeerClosed);
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected instant PeerClosed wake, took {elapsed:?}"
+        );
     }
 }

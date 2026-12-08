@@ -21,6 +21,7 @@
 
 #include "kindle_cover_sleep.h"
 #include "kindle_display_ctl.h"
+#include "kindle_ipc_sock.h"
 #include "kindle_launcher.h"
 #include "kindle_supervisor.h"
 #include "../dbus_lipc/kindle_power_observer.h"
@@ -133,6 +134,12 @@ struct kindle_supervisor_config {
     unsigned max_wake_retries;         /* default: 5 */
     unsigned statusbar_timeout_ms;     /* default: 3000 */
 
+    /* Event-driven Unix socketpair IPC (`SOCK_SEQPACKET` on Linux) and optional
+     * Upstart D-Bus socket override (NULL = `@/com/ubuntu/upstart` on Linux,
+     * `"none"` forces legacy PATH `status`/`stop`/`start` fallback). */
+    bool enable_ipc_socket;
+    const char *upstart_socket;
+
     /* Optional overrides for host/offline integration tests (NULL/-1 use hardware defaults). */
     const char *dbus_socket;
     const char *proc_root;
@@ -172,6 +179,9 @@ struct kindle_supervisor_ctx {
     bool app_running;
     bool app_sigstopped;
     bool app_framebuffer8_cap;
+    int ipc_fd;
+    bool ipc_peer_ready;
+    bool ipc_ordinary_exit;
     bool cover_sleep_supported;
     bool cover_sleep_active;
     bool pending_cold_restart;

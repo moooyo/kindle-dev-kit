@@ -75,7 +75,32 @@ static void test_statusbar_async_probe_stop_restore_and_xrefresh(void) {
     kindle_display_ctl_init(&ctl);
     assert(kindle_display_statusbar_quiesce(&ctl, NULL, 2000, true, true));
     assert(!ctl.statusbar_stopped && ctl.statusbar_quiesced && !ctl.statusbar_restore_required);
+    assert(!ctl.statusbar_used_dbus);
     assert(kindle_display_statusbar_restore(&ctl, 2000));
+
+    /* Case 2b: upstart_socket = "none" explicitly forces PATH fallback. */
+    assert(kindle_write_record_atomic(dir, "sb.state", "start/running, process 456\n"));
+    kindle_display_ctl_init(&ctl);
+    ctl.upstart_socket = "none";
+    assert(!kindle_display_statusbar_quiesce_dbus(&ctl, "none", 2000, true, true));
+    assert(kindle_display_statusbar_quiesce(&ctl, NULL, 2000, true, true));
+    assert(ctl.statusbar_stopped && ctl.statusbar_quiesced && ctl.statusbar_restore_required);
+    assert(!ctl.statusbar_used_dbus);
+    assert(kindle_display_statusbar_restore(&ctl, 2000));
+    assert(!ctl.statusbar_stopped && !ctl.statusbar_restore_required);
+
+    /* Case 2c: unreachable Upstart socket falls back cleanly to PATH tools. */
+    char missing_sock[PATH_MAX];
+    assert(kindle_join_path(missing_sock, dir, "missing-upstart.sock"));
+    assert(kindle_write_record_atomic(dir, "sb.state", "start/running, process 789\n"));
+    kindle_display_ctl_init(&ctl);
+    ctl.upstart_socket = missing_sock;
+    assert(!kindle_display_statusbar_quiesce_dbus(&ctl, missing_sock, 500, true, true));
+    assert(kindle_display_statusbar_quiesce(&ctl, NULL, 2000, true, true));
+    assert(ctl.statusbar_stopped && ctl.statusbar_quiesced && ctl.statusbar_restore_required);
+    assert(!ctl.statusbar_used_dbus);
+    assert(kindle_display_statusbar_restore(&ctl, 2000));
+    assert(!ctl.statusbar_stopped && !ctl.statusbar_restore_required);
 
     char buf[512] = { 0 };
     int fd = open(trace, O_RDONLY);
@@ -84,7 +109,10 @@ static void test_statusbar_async_probe_stop_restore_and_xrefresh(void) {
     assert(kindle_read_all_bounded(fd, buf, sizeof(buf) - 1, &len));
     close(fd);
     buf[len] = '\0';
-    assert(strcmp(buf, "stop:statusbar\nstart:statusbar\nxrefresh:\n") == 0);
+    assert(strcmp(buf,
+                  "stop:statusbar\nstart:statusbar\nxrefresh:\n"
+                  "stop:statusbar\nstart:statusbar\n"
+                  "stop:statusbar\nstart:statusbar\n") == 0);
 
     /* Case 3: pause & resume a dummy child via display_ctl. */
     pid_t child = fork();

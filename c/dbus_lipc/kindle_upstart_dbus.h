@@ -41,8 +41,8 @@ bool kindle_upstart_get_job_path(struct kindle_dbus_client *client,
                                  uint64_t deadline_ms);
 
 /* Resolve an Upstart job instance object path via
- * `com.ubuntu.Upstart0_6.Job.GetInstanceByName(as) -> (o)`.
- * Pass `inst_name == NULL` or `""` for the default (empty array `[]`) instance. */
+ * `com.ubuntu.Upstart0_6.Job.GetInstanceByName(s) -> (o)`.
+ * Pass `inst_name == NULL` or `""` for the default singleton instance. */
 bool kindle_upstart_get_instance_path(struct kindle_dbus_client *client,
                                       const char *job_path,
                                       const char *inst_name,

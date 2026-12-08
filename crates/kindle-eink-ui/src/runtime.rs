@@ -4,6 +4,11 @@
 
 use std::collections::VecDeque;
 use std::io;
+use std::time::Instant;
+
+use kindle_hw::refresh_policy::{
+    RefreshKind, RefreshPolicyConfig, RefreshPreset, RefreshReason, RefreshScheduler,
+};
 
 use crate::arena::{FrameArena, Ui};
 use crate::diff::{DamagePlan, TileDiffer};
@@ -11,7 +16,7 @@ use crate::display_list::DisplayList;
 use crate::font::FontRegistry;
 use crate::input::{Gesture, GestureRecognizer, TouchEvent};
 use crate::layout::{compute_layout, hit_test};
-use crate::surface::{PhysicalSurface, SurfaceGeometry};
+use crate::surface::{PhysicalSurface, Rotation, SurfaceGeometry};
 use crate::theme::ThemeMetrics;
 use crate::types::{PressStyle, RefreshIntent};
 
@@ -89,10 +94,15 @@ pub trait DisplayBackend {
     fn wait_for_complete(&mut self) -> io::Result<()> {
         Ok(())
     }
+    /// Update active framebuffer scanout rotation (e.g. on supervisor wake).
+    fn set_rotation(&mut self, _rotation: Rotation) {}
+    /// Update hardware grayscale polarity (`Y8` vs `Y8INV`) when signaled by supervisor.
+    fn set_inverted_gray8(&mut self, _inverted: bool) {}
 }
 
 /// Complete single-threaded Kindle E-ink UI runtime owning the reusable frame
-/// arena, display list, 64x64 tile differ, glyph atlas, and gesture recognizer.
+/// arena, display list, 64x64 tile differ, glyph atlas, gesture recognizer,
+/// and ghosting-budget [`RefreshScheduler`].
 pub struct EinkRuntime<App: EinkApp, B: DisplayBackend> {
     app: App,
     backend: B,
@@ -102,6 +112,8 @@ pub struct EinkRuntime<App: EinkApp, B: DisplayBackend> {
     display_list: DisplayList,
     differ: TileDiffer,
     gesture: GestureRecognizer,
+    refresh_scheduler: RefreshScheduler,
+    started_at: Instant,
     frame_count: u64,
     active_press_node: Option<u32>,
     should_quit: bool,
@@ -120,6 +132,8 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
             display_list: DisplayList::new(),
             differ: TileDiffer::new(cw, ch),
             gesture: GestureRecognizer::new(),
+            refresh_scheduler: RefreshScheduler::default(),
+            started_at: Instant::now(),
             frame_count: 0,
             active_press_node: None,
             should_quit: false,
@@ -128,6 +142,11 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
 
     pub fn with_fonts(mut self, fonts: FontRegistry) -> Self {
         self.fonts = fonts;
+        self
+    }
+
+    pub fn with_refresh_policy(mut self, config: RefreshPolicyConfig) -> Self {
+        self.refresh_scheduler = RefreshScheduler::new(config);
         self
     }
 
@@ -172,6 +191,20 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
     }
 
     #[inline]
+    pub fn refresh_scheduler(&self) -> &RefreshScheduler {
+        &self.refresh_scheduler
+    }
+
+    #[inline]
+    pub fn refresh_scheduler_mut(&mut self) -> &mut RefreshScheduler {
+        &mut self.refresh_scheduler
+    }
+
+    pub fn set_refresh_policy(&mut self, config: RefreshPolicyConfig) {
+        self.refresh_scheduler = RefreshScheduler::new(config);
+    }
+
+    #[inline]
     pub fn arena(&self) -> &FrameArena<App::Action> {
         &self.arena
     }
@@ -189,6 +222,55 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
     #[inline]
     pub fn should_quit(&self) -> bool {
         self.should_quit
+    }
+
+    #[inline]
+    pub fn request_quit(&mut self) {
+        self.should_quit = true;
+    }
+
+    /// Cancel any in-progress touch sequence and clear active press highlight.
+    pub fn cancel_touch(&mut self) {
+        self.gesture.reset();
+        self.active_press_node = None;
+    }
+
+    /// Reset tile diff history so the next frame repaints the full panel.
+    pub fn reset_differ(&mut self) {
+        self.differ.reset();
+    }
+
+    /// Force a clean full-panel flashing repaint (used after wake or rotation).
+    pub fn force_full_repaint(&mut self) -> io::Result<DamagePlan> {
+        self.differ.reset();
+        self.render_frame(RefreshIntent::CleanFlash)
+    }
+
+    fn resolve_policy_intent(&mut self, intent: RefreshIntent, is_first: bool) -> RefreshIntent {
+        if is_first || matches!(intent, RefreshIntent::CleanFlash) {
+            self.refresh_scheduler.reset_budgets();
+            return intent;
+        }
+        match intent {
+            RefreshIntent::PageTurn { swipe } => {
+                let elapsed = self.started_at.elapsed();
+                if let Some(plan) = self
+                    .refresh_scheduler
+                    .plan(RefreshReason::ReaderTurn, elapsed)
+                    && plan.kind == RefreshKind::Full
+                {
+                    return RefreshIntent::CleanFlash;
+                }
+                match self.refresh_scheduler.config().preset {
+                    RefreshPreset::Fast => RefreshIntent::PageTurn { swipe: None },
+                    RefreshPreset::HighQuality => RefreshIntent::CleanFlash,
+                    RefreshPreset::Normal | RefreshPreset::KindleSwipe => {
+                        RefreshIntent::PageTurn { swipe }
+                    }
+                }
+            }
+            other => other,
+        }
     }
 
     /// Build, lay out, tile-diff, rasterize dirty regions, and present one frame.
@@ -219,7 +301,10 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
         );
 
         let is_first = self.frame_count == 0;
-        let plan = self.differ.diff(&self.display_list, intent, is_first);
+        let effective_intent = self.resolve_policy_intent(intent, is_first);
+        let plan = self
+            .differ
+            .diff(&self.display_list, effective_intent, is_first);
 
         if !plan.is_empty() {
             {
@@ -338,7 +423,6 @@ mod linux_fb {
     use kindle_hw::refresh::{PhysicalRect, RefreshWaveform};
 
     use super::*;
-    use crate::surface::Rotation;
     use crate::types::SurfaceClass;
 
     /// Native Linux `/dev/fb0` EPDC backend backed directly by `kindle_hw::epdc`.
@@ -675,6 +759,14 @@ mod linux_fb {
                     Ok(())
                 }
             })
+        }
+
+        fn set_rotation(&mut self, rotation: Rotation) {
+            self.rotation = rotation;
+        }
+
+        fn set_inverted_gray8(&mut self, inverted: bool) {
+            self.obs.inverted_gray8 = inverted;
         }
     }
 }

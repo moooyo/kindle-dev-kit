@@ -138,8 +138,9 @@ pub use supervisor_protocol::{
 };
 pub use supervisor_sock::{
     ENV_SUP_IPC_FD, IPC_HEADER_BYTES, IPC_MAGIC, IPC_MAX_FRAME_BYTES, IPC_MAX_PAYLOAD_BYTES,
-    IPC_PROTOCOL_VERSION, IpcMessage, IpcMsgType, RecvOutcome, SupervisorSockEndpoint,
-    pack_snapshot_flags, parse_fd_env_value,
+    IPC_PROTOCOL_VERSION, InitialHandshake, IpcMessage, IpcMsgType, ManagedSocketLifecycle,
+    RecvOutcome, SocketLifecycleEvent, SupervisorSockEndpoint, pack_snapshot_flags,
+    parse_fd_env_value,
 };
 pub use system::{
     BoundedCommandOptions, CommandPool, ProcStatSummary, abort_own_outbound_tcp,

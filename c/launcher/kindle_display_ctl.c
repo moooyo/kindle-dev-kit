@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "kindle_display_ctl.h"
+#include "../dbus_lipc/kindle_upstart_dbus.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +10,110 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+enum sb_dbus_status {
+    SB_DBUS_CONNECT_FAILED = 0,
+    SB_DBUS_OK,
+    SB_DBUS_STRICT_FAILED,
+};
+
+static bool upstart_socket_disabled(const char *socket_path) {
+    return socket_path != NULL && strcmp(socket_path, "none") == 0;
+}
+
+static bool upstart_socket_explicit(const char *socket_path) {
+    return socket_path != NULL && socket_path[0] != '\0' && !upstart_socket_disabled(socket_path);
+}
+
+static uint64_t sb_dbus_deadline_ms(unsigned timeout_ms) {
+    uint64_t now = kindle_dbus_monotonic_ms();
+    unsigned budget = timeout_ms > 0 ? timeout_ms : 2000U;
+    if (now == UINT64_MAX) {
+        now = kindle_monotonic_ms();
+    }
+    return now + (uint64_t)budget;
+}
+
+static enum sb_dbus_status sb_quiesce_dbus_impl(struct kindle_display_ctl *ctl,
+                                                const char *socket_path,
+                                                unsigned timeout_ms,
+                                                bool strict_stop,
+                                                bool verify_quiesced) {
+    if (!ctl || upstart_socket_disabled(socket_path)) {
+        return SB_DBUS_CONNECT_FAILED;
+    }
+    uint64_t deadline = sb_dbus_deadline_ms(timeout_ms);
+    struct kindle_dbus_client dbus;
+    memset(&dbus, 0, sizeof(dbus));
+    dbus.fd = -1;
+    if (!kindle_upstart_connect(&dbus, socket_path, deadline)) {
+        return SB_DBUS_CONNECT_FAILED;
+    }
+
+    ctl->statusbar_stopped = false;
+    ctl->statusbar_quiesced = false;
+    ctl->statusbar_used_dbus = true;
+
+    char state[64] = { 0 };
+    if (!kindle_upstart_job_status(&dbus, "statusbar", state, sizeof(state), deadline)) {
+        kindle_dbus_close(&dbus);
+        return SB_DBUS_OK;
+    }
+
+    if (strcmp(state, "running") == 0) {
+        bool stop_ok = kindle_upstart_stop_job(&dbus, "statusbar", true, deadline);
+        if (stop_ok) {
+            ctl->statusbar_stopped = true;
+            ctl->statusbar_restore_required = true;
+            if (verify_quiesced) {
+                char check_state[64] = { 0 };
+                if (kindle_upstart_job_status(&dbus, "statusbar", check_state,
+                                              sizeof(check_state), deadline) &&
+                    strcmp(check_state, "waiting") == 0) {
+                    ctl->statusbar_quiesced = true;
+                }
+            } else {
+                ctl->statusbar_quiesced = true;
+            }
+            kindle_dbus_close(&dbus);
+            return SB_DBUS_OK;
+        }
+        ctl->statusbar_restore_required = true;
+        kindle_dbus_close(&dbus);
+        return strict_stop ? SB_DBUS_STRICT_FAILED : SB_DBUS_OK;
+    }
+
+    if (strcmp(state, "waiting") == 0) {
+        ctl->statusbar_quiesced = true;
+    }
+    kindle_dbus_close(&dbus);
+    return SB_DBUS_OK;
+}
+
+static enum sb_dbus_status sb_restore_dbus_impl(struct kindle_display_ctl *ctl,
+                                                const char *socket_path,
+                                                unsigned timeout_ms) {
+    if (!ctl || upstart_socket_disabled(socket_path)) {
+        return SB_DBUS_CONNECT_FAILED;
+    }
+    uint64_t deadline = sb_dbus_deadline_ms(timeout_ms);
+    struct kindle_dbus_client dbus;
+    memset(&dbus, 0, sizeof(dbus));
+    dbus.fd = -1;
+    if (!kindle_upstart_connect(&dbus, socket_path, deadline)) {
+        return SB_DBUS_CONNECT_FAILED;
+    }
+    bool ok = kindle_upstart_start_job(&dbus, "statusbar", true, deadline);
+    kindle_dbus_close(&dbus);
+    if (ok) {
+        ctl->statusbar_stopped = false;
+        ctl->statusbar_quiesced = false;
+        ctl->statusbar_restore_required = false;
+        ctl->statusbar_used_dbus = false;
+        return SB_DBUS_OK;
+    }
+    return SB_DBUS_STRICT_FAILED;
+}
 
 void kindle_display_ctl_init(struct kindle_display_ctl *ctl) {
     if (!ctl) return;
@@ -173,6 +278,28 @@ static bool drain_statusbar_probe(struct kindle_statusbar_probe *probe,
     return true;
 }
 
+bool kindle_display_statusbar_quiesce_dbus(struct kindle_display_ctl *ctl,
+                                           const char *socket_path,
+                                           unsigned timeout_ms,
+                                           bool strict_stop,
+                                           bool verify_quiesced) {
+    if (!ctl) return false;
+    return sb_quiesce_dbus_impl(ctl, socket_path, timeout_ms, strict_stop, verify_quiesced) ==
+           SB_DBUS_OK;
+}
+
+bool kindle_display_statusbar_restore_dbus(struct kindle_display_ctl *ctl,
+                                           const char *socket_path,
+                                           unsigned timeout_ms) {
+    if (!ctl) return false;
+    if (!ctl->statusbar_stopped && !ctl->statusbar_restore_required) {
+        ctl->statusbar_quiesced = false;
+        ctl->statusbar_used_dbus = false;
+        return true;
+    }
+    return sb_restore_dbus_impl(ctl, socket_path, timeout_ms) == SB_DBUS_OK;
+}
+
 bool kindle_display_statusbar_quiesce(struct kindle_display_ctl *ctl,
                                       struct kindle_statusbar_probe *probe,
                                       unsigned timeout_ms,
@@ -181,6 +308,35 @@ bool kindle_display_statusbar_quiesce(struct kindle_display_ctl *ctl,
     if (!ctl) return false;
     ctl->statusbar_stopped = false;
     ctl->statusbar_quiesced = false;
+    ctl->statusbar_used_dbus = false;
+
+    bool try_dbus = false;
+    const char *dbus_sock = NULL;
+    if (upstart_socket_explicit(ctl->upstart_socket)) {
+        try_dbus = true;
+        dbus_sock = ctl->upstart_socket;
+    }
+#if defined(__linux__)
+    else if (!upstart_socket_disabled(ctl->upstart_socket) && !(probe && probe->pid > 1)) {
+        try_dbus = true;
+        dbus_sock = NULL;
+    }
+#endif
+
+    if (try_dbus) {
+        enum sb_dbus_status st = sb_quiesce_dbus_impl(ctl, dbus_sock, timeout_ms,
+                                                      strict_stop, verify_quiesced);
+        if (st == SB_DBUS_OK) {
+            if (probe) kindle_display_statusbar_probe_abort(probe);
+            return true;
+        }
+        if (st == SB_DBUS_STRICT_FAILED) {
+            if (probe) kindle_display_statusbar_probe_abort(probe);
+            return false;
+        }
+        /* D-Bus connect failed (e.g. non-Upstart test harness): fall back to PATH tools. */
+        ctl->statusbar_used_dbus = false;
+    }
 
     char status_bin[PATH_MAX], stop_bin[PATH_MAX];
     if (!kindle_find_in_path("status", status_bin) ||
@@ -242,13 +398,30 @@ bool kindle_display_statusbar_restore(struct kindle_display_ctl *ctl,
     if (!ctl) return false;
     if (!ctl->statusbar_stopped && !ctl->statusbar_restore_required) {
         ctl->statusbar_quiesced = false;
+        ctl->statusbar_used_dbus = false;
         return true;
     }
+
+    if (!upstart_socket_disabled(ctl->upstart_socket) &&
+        (ctl->statusbar_used_dbus || upstart_socket_explicit(ctl->upstart_socket))) {
+        const char *dbus_sock = upstart_socket_explicit(ctl->upstart_socket)
+                                    ? ctl->upstart_socket
+                                    : NULL;
+        enum sb_dbus_status st = sb_restore_dbus_impl(ctl, dbus_sock, timeout_ms);
+        if (st == SB_DBUS_OK) {
+            return true;
+        }
+        if (st == SB_DBUS_STRICT_FAILED) {
+            return false;
+        }
+    }
+
     char start_bin[PATH_MAX];
     if (!kindle_find_in_path("start", start_bin)) {
         ctl->statusbar_stopped = false;
         ctl->statusbar_quiesced = false;
         ctl->statusbar_restore_required = false;
+        ctl->statusbar_used_dbus = false;
         return true;
     }
     char *argv[] = { start_bin, (char *)"statusbar", NULL };
@@ -258,6 +431,7 @@ bool kindle_display_statusbar_restore(struct kindle_display_ctl *ctl,
         ctl->statusbar_stopped = false;
         ctl->statusbar_quiesced = false;
         ctl->statusbar_restore_required = false;
+        ctl->statusbar_used_dbus = false;
     }
     return ok;
 }

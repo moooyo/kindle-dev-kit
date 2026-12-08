@@ -19,10 +19,12 @@ pub mod font;
 pub mod headless;
 pub mod icons;
 pub mod input;
+pub mod kindle_loop;
 pub mod layout;
 pub mod raster;
 pub mod runtime;
 pub mod surface;
+pub mod text_input;
 pub mod theme;
 pub mod types;
 pub mod widgets;
@@ -36,11 +38,21 @@ pub use font::{
 };
 #[cfg(feature = "skrifa-font")]
 pub use font::{MmapFont, SkrifaFace};
-pub use headless::{HeadlessBackend, RecordedFrame, encode_gray8_png};
+pub use headless::{
+    HeadlessBackend, RecordedFrame, encode_gray8_png, encode_rgb8_png, waveform_heatmap_colors,
+};
 pub use icons::{IconId, draw_icon};
 pub use input::{
     Gesture, GestureOutcome, GestureRecognizer, LONG_PRESS_MS, MAX_SWIPE_MS, SWIPE_DISTANCE_PX,
     TouchEvent,
+};
+#[cfg(target_os = "linux")]
+pub use kindle_loop::{
+    EvdevTouchReader, KindleRunConfig, libc_event_to_raw, run_kindle_app, run_kindle_event_loop,
+};
+pub use kindle_loop::{
+    AppProxy, EVDEV_READ_BATCH, EvdevTouchDecoder, EventLoopCore, FrontlightControl, HardwareEvent,
+    LifecyclePhase, RawEvdevEvent, TimerQueue, TouchCalibration,
 };
 pub use layout::{compute_layout, hit_node_id, hit_test};
 pub use raster::{
@@ -51,13 +63,17 @@ pub use raster::{
 pub use runtime::KindleFbBackend;
 pub use runtime::{AppContext, DisplayBackend, EinkApp, EinkRuntime};
 pub use surface::{PhysicalSurface, Rotation, SurfaceGeometry};
+pub use text_input::{AdmissionPolicy, AdmissionRejectReason, TextInputState, text_input};
 pub use theme::{Palette, ThemeMetrics};
 pub use types::{
     Align, BoxStyle, Edges, FontFamily, Gray, GrayImageRef, ImageFit, Justify, LayoutStyle,
     PointI32, PressStyle, RectI32, RefreshIntent, Size, SurfaceClass, TextAlign, TextStyle,
 };
 pub use widgets::{
-    KeyboardAction, KeyboardOutcome, action_button, apply_keyboard_action, cover_card, icon_button,
-    modal_dialog, page_bar, page_header, reader_header, reader_toolbar, segmented_control,
-    sleep_screen, toast, toggle_row, touch_keyboard,
+    CatalogEntry, DEFAULT_FRONTLIGHT_PRESETS, FrontlightPreset, KeyboardAction, KeyboardOutcome,
+    PopoverItem, action_button, apply_keyboard_action, bottom_nav, catalog_shell, cover_card,
+    empty_state, filter_chip, frontlight_panel, icon_button, modal_dialog, page_bar, page_header,
+    popover_menu, radio_row, reader_header, reader_toolbar, refresh_policy_panel,
+    segmented_control, sleep_screen, slider, tab_strip, toast, toggle_row, touch_keyboard,
+    waiting_indicator,
 };

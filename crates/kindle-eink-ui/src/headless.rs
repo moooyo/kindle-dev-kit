@@ -199,6 +199,77 @@ impl HeadlessBackend {
         fs::write(path, bytes)
     }
 
+    /// Render the current upright Gray8 framebuffer as an RGB8 image overlaid
+    /// with translucent color-coded dirty rectangles from `plan` (or the latest
+    /// recorded frame when `plan` is `None`):
+    /// - Green tint + border: `DU` / `A2`
+    /// - Blue tint + border: `GL16` / `REAGL` / `Auto`
+    /// - Red tint + border: `GC16` (brighter thicker border when `flashing == true`)
+    pub fn render_waveform_heatmap_rgb(&self, plan: Option<&DamagePlan>) -> (Vec<u8>, u32, u32) {
+        let (gray, cw, ch) = self.snapshot_upright_luma();
+        let mut rgb = Vec::with_capacity(gray.len() * 3);
+        for &g in &gray {
+            rgb.push(g);
+            rgb.push(g);
+            rgb.push(g);
+        }
+
+        let active_plan = plan.copied().or_else(|| self.last_frame().map(|f| f.plan));
+        if let Some(p) = active_plan {
+            let (tint, border, border_px) = waveform_heatmap_colors(p.waveform, p.flashing);
+            for rect in p.active_rects() {
+                let x0 = rect.x.max(0) as u32;
+                let y0 = rect.y.max(0) as u32;
+                let x1 = x0.saturating_add(rect.width).min(cw);
+                let y1 = y0.saturating_add(rect.height).min(ch);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                for y in y0..y1 {
+                    let on_y_edge = y.saturating_sub(y0) < border_px || y1.saturating_sub(y) <= border_px;
+                    let row_base = (y as usize) * (cw as usize) * 3;
+                    for x in x0..x1 {
+                        let on_x_edge =
+                            x.saturating_sub(x0) < border_px || x1.saturating_sub(x) <= border_px;
+                        let off = row_base + (x as usize) * 3;
+                        if on_x_edge || on_y_edge {
+                            rgb[off] = border[0];
+                            rgb[off + 1] = border[1];
+                            rgb[off + 2] = border[2];
+                        } else {
+                            // 25% translucent color tint over underlying monochrome luma.
+                            rgb[off] = ((u16::from(rgb[off]) * 3 + u16::from(tint[0])) / 4) as u8;
+                            rgb[off + 1] =
+                                ((u16::from(rgb[off + 1]) * 3 + u16::from(tint[1])) / 4) as u8;
+                            rgb[off + 2] =
+                                ((u16::from(rgb[off + 2]) * 3 + u16::from(tint[2])) / 4) as u8;
+                        }
+                    }
+                }
+            }
+        }
+        (rgb, cw, ch)
+    }
+
+    /// Encode the waveform diagnostic heatmap of the latest frame as a
+    /// zero-dependency 24-bit RGB8 PNG byte stream.
+    pub fn encode_waveform_heatmap_png(&self) -> io::Result<Vec<u8>> {
+        let (rgb, w, h) = self.render_waveform_heatmap_rgb(None);
+        encode_rgb8_png(&rgb, w, h)
+    }
+
+    /// Export the current framebuffer with translucent color-coded dirty rects
+    /// from the latest [`DamagePlan`] to an RGB8 PNG file.
+    pub fn export_waveform_heatmap_png(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let bytes = self.encode_waveform_heatmap_png()?;
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, bytes)
+    }
+
     fn verify_dirty_binary(&self, plan: &DamagePlan) -> bool {
         let geom = self.geometry();
         let (cw, ch) = geom.canvas_size();
@@ -270,13 +341,61 @@ impl DisplayBackend for HeadlessBackend {
         });
         Ok(())
     }
+
+    fn set_rotation(&mut self, rotation: Rotation) {
+        self.rotation = rotation;
+    }
+
+    fn set_inverted_gray8(&mut self, inverted: bool) {
+        if self.inverted_gray8 != inverted {
+            for b in &mut self.buf {
+                *b = !*b;
+            }
+            self.inverted_gray8 = inverted;
+        }
+    }
+}
+
+/// Map an EPDC [`RefreshWaveform`] + `flashing` flag to `(interior_tint, border_rgb, border_px)`.
+pub fn waveform_heatmap_colors(waveform: RefreshWaveform, flashing: bool) -> ([u8; 3], [u8; 3], u32) {
+    match waveform {
+        RefreshWaveform::Du | RefreshWaveform::A2 => ([0, 220, 80], [0, 185, 55], 4),
+        RefreshWaveform::Gc16 => {
+            if flashing {
+                ([255, 60, 40], [255, 16, 16], 6)
+            } else {
+                ([220, 70, 70], [195, 32, 32], 4)
+            }
+        }
+        RefreshWaveform::Gl16 | RefreshWaveform::Reagl | RefreshWaveform::Auto => {
+            ([40, 125, 255], [20, 95, 235], 4)
+        }
+    }
 }
 
 /// Zero-dependency 8-bit grayscale PNG encoder using stored DEFLATE blocks.
 pub fn encode_gray8_png(pixels: &[u8], width: u32, height: u32) -> io::Result<Vec<u8>> {
+    encode_png_common(pixels, width, height, 1, 0)
+}
+
+/// Zero-dependency 24-bit RGB8 PNG encoder using stored DEFLATE blocks.
+pub fn encode_rgb8_png(pixels: &[u8], width: u32, height: u32) -> io::Result<Vec<u8>> {
+    encode_png_common(pixels, width, height, 3, 2)
+}
+
+fn encode_png_common(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    bytes_per_pixel: usize,
+    color_type: u8,
+) -> io::Result<Vec<u8>> {
     let w = width as usize;
     let h = height as usize;
-    let expected = w
+    let row_bytes = w
+        .checked_mul(bytes_per_pixel)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PNG row width overflow"))?;
+    let expected = row_bytes
         .checked_mul(h)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PNG dimensions overflow"))?;
     if width == 0 || height == 0 || pixels.len() != expected {
@@ -287,10 +406,10 @@ pub fn encode_gray8_png(pixels: &[u8], width: u32, height: u32) -> io::Result<Ve
     }
 
     let raw_len = h
-        .checked_mul(w + 1)
+        .checked_mul(row_bytes + 1)
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PNG scanline overflow"))?;
     let mut raw = Vec::with_capacity(raw_len);
-    for row in pixels.chunks_exact(w) {
+    for row in pixels.chunks_exact(row_bytes) {
         raw.push(0u8);
         raw.extend_from_slice(row);
     }
@@ -303,7 +422,7 @@ pub fn encode_gray8_png(pixels: &[u8], width: u32, height: u32) -> io::Result<Ve
     ihdr[0..4].copy_from_slice(&width.to_be_bytes());
     ihdr[4..8].copy_from_slice(&height.to_be_bytes());
     ihdr[8] = 8;
-    ihdr[9] = 0;
+    ihdr[9] = color_type;
     ihdr[10] = 0;
     ihdr[11] = 0;
     ihdr[12] = 0;
@@ -548,5 +667,39 @@ mod tests {
         // PNG encoding produces valid PNG header.
         let png = rt.backend().encode_png().unwrap();
         assert_eq!(&png[0..8], &PNG_SIGNATURE);
+
+        // Waveform heatmap PNG renders Green DU tint & border in RGB8 format (color_type = 2).
+        let (rgb, w, h) = rt.backend().render_waveform_heatmap_rgb(None);
+        assert_eq!(rgb.len(), (w as usize) * (h as usize) * 3);
+        let dirty = press_plan.active_rects()[0];
+        // Border pixel at top-left of dirty rect is pure green border.
+        let border_off = ((dirty.y as usize) * (w as usize) + (dirty.x as usize)) * 3;
+        assert!(rgb[border_off + 1] > rgb[border_off] && rgb[border_off + 1] > rgb[border_off + 2]);
+        // Pixel outside dirty rect remains pure monochrome grayscale (R == G == B).
+        let outside_off = 0usize;
+        assert_eq!(rgb[outside_off], rgb[outside_off + 1]);
+        assert_eq!(rgb[outside_off + 1], rgb[outside_off + 2]);
+
+        let heatmap_png = rt.backend().encode_waveform_heatmap_png().unwrap();
+        assert_eq!(&heatmap_png[0..8], &PNG_SIGNATURE);
+        // IHDR starts at byte 8 (4 len + 4 "IHDR" + 4 w + 4 h + 1 depth + 1 color_type).
+        assert_eq!(&heatmap_png[12..16], b"IHDR");
+        assert_eq!(heatmap_png[24], 8); // 8-bit depth
+        assert_eq!(heatmap_png[25], 2); // RGB truecolor
+    }
+
+    #[test]
+    fn waveform_heatmap_distinguishes_du_gl16_gc16_and_flashing_gc16() {
+        let (_, du_border, du_w) = waveform_heatmap_colors(RefreshWaveform::Du, false);
+        let (_, gl_border, _) = waveform_heatmap_colors(RefreshWaveform::Gl16, false);
+        let (_, gc_border, gc_w) = waveform_heatmap_colors(RefreshWaveform::Gc16, false);
+        let (_, gc_flash_border, gc_flash_w) = waveform_heatmap_colors(RefreshWaveform::Gc16, true);
+
+        // Green for DU, Blue for GL16, Red for GC16, brighter + thicker border for flashing GC16.
+        assert!(du_border[1] > du_border[0] && du_border[1] > du_border[2]);
+        assert!(gl_border[2] > gl_border[0] && gl_border[2] > gl_border[1]);
+        assert!(gc_border[0] > gc_border[1] && gc_border[0] > gc_border[2]);
+        assert!(gc_flash_border[0] > gc_border[0]);
+        assert!(gc_flash_w > gc_w && gc_w == du_w);
     }
 }

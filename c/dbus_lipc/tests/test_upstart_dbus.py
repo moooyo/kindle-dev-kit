@@ -238,7 +238,7 @@ class UpstartDbusTests(unittest.TestCase):
                     )
                 elif iface == "com.ubuntu.Upstart0_6.Job" and member == "GetInstanceByName":
                     assert path == "/com/ubuntu/Upstart/jobs/statusbar"
-                    assert call["arg_as"] == []
+                    assert call["arg_s"] == ""
                     if not state["running"]:
                         conn.sendall(
                             encode_frame(
@@ -310,7 +310,7 @@ class UpstartDbusTests(unittest.TestCase):
             conn.sendall(encode_frame(2, 10, [(5, "u", c0["serial"]), (8, "g", "o")], bytes(b0)))
 
             c1 = read_dbus_call(conn)
-            assert c1["member"] == "GetInstanceByName" and c1["arg_as"] == ["tty1"]
+            assert c1["member"] == "GetInstanceByName" and c1["arg_s"] == "tty1"
             b1 = bytearray()
             _dbus_str(b1, "/com/ubuntu/Upstart/jobs/tty/tty1")
             conn.sendall(encode_frame(2, 11, [(5, "u", c1["serial"]), (8, "g", "o")], bytes(b1)))

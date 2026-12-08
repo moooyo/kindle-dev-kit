@@ -22,6 +22,10 @@ int main(int argc, char **argv) {
             cfg.lock_dir = argv[++i];
         } else if (strcmp(argv[i], "--dbus-socket") == 0 && i + 1 < argc) {
             cfg.dbus_socket = argv[++i];
+        } else if (strcmp(argv[i], "--upstart-socket") == 0 && i + 1 < argc) {
+            cfg.upstart_socket = argv[++i];
+        } else if (strcmp(argv[i], "--no-ipc-socket") == 0) {
+            cfg.enable_ipc_socket = false;
         } else if (strcmp(argv[i], "--exe") == 0 && i + 1 < argc) {
             cfg.exe_path = argv[++i];
         } else if (strcmp(argv[i], "--suspend-timeout-ms") == 0 && i + 1 < argc) {

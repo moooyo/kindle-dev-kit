@@ -123,14 +123,14 @@ static bool call_get_instance_raw(struct kindle_dbus_client *client,
     if (!client || !job_path || job_path[0] != '/' || !reply_out) return false;
     struct upstart_body_buf b;
     ub_init(&b);
-    ub_str_array_opt(&b, inst_name);
+    ub_str(&b, inst_name ? inst_name : "");
     if (b.overflow) return false;
     return kindle_dbus_call_raw(client,
                                 KINDLE_UPSTART_SERVICE,
                                 job_path,
                                 KINDLE_UPSTART_JOB_IFACE,
                                 "GetInstanceByName",
-                                "as",
+                                "s",
                                 b.data,
                                 b.len,
                                 deadline_ms,
