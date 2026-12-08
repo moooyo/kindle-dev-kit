@@ -11,6 +11,9 @@ CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror)
 echo "==> Repository invariant lint"
 python3 "$ROOT/tools/repo_lint.py"
 
+echo "==> Schema-first KIPC v2 wire codegen drift check"
+python3 "$ROOT/tools/gen_kipc.py" --check
+
 echo "==> Python tool tests"
 python3 -m unittest discover -s "$ROOT/tools/tests" -v
 
@@ -252,6 +255,9 @@ if command -v zig >/dev/null 2>&1; then
         "$ROOT/tools/physical/mincore_dump.c" \
         -o "$TMP_BIN/mincore_dump.arm"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        "$ROOT/tools/physical/emr_stylus_probe.c" \
+        -o "$TMP_BIN/emr_stylus_probe.arm"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         -c "$ROOT/tools/physical/trace_order_rt.c" \
         -o "$TMP_BIN/trace_order_rt.arm.o"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
@@ -268,6 +274,7 @@ if command -v zig >/dev/null 2>&1; then
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/firmware_touch_probe.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/physical_framebuffer.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/mincore_dump.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/emr_stylus_probe.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/test_native_query_cli.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-dynamic "$TMP_BIN/kindle_catalog_client.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-dynamic "$TMP_BIN/kindle_frame_guard.arm"

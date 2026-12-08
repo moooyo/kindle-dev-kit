@@ -85,7 +85,11 @@ pub use gestures::{
     MAX_SWIPE_DURATION, PaginationDecision, PointerPagination, ReadingDirection, SWIPE_DISTANCE,
     TapAction, TapZonePreset, resolve_swipe_turn, resolve_tap_zone,
 };
-pub use input_discovery::{EventCandidate, EventSnapshot, MetadataKind, open_event};
+pub use input_discovery::{
+    EVDEV_BTN_STYLUS, EVDEV_BTN_TOOL_PEN, EVDEV_BTN_TOOL_RUBBER, EVDEV_BTN_TOUCH, EventCandidate,
+    EventSnapshot, KEY_CAPS_WORDS, MetadataKind, open_event, parse_key_caps,
+    parse_key_caps_with_word_bits,
+};
 pub use log_sinks::{
     LOG_BYTE_LIMIT, boost_startup_priority, restore_normal_priority, serve_logs,
 };

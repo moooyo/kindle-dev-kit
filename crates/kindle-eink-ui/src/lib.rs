@@ -31,7 +31,10 @@ pub mod types;
 pub mod widgets;
 
 pub use arena::{FrameArena, HitBox, NodeId, TextPagePayload, Ui};
-pub use diff::{DamagePlan, MAX_DAMAGE_RECTS, TILE_SIZE, TileDiffer, arbitrate_waveform};
+pub use diff::{
+    DamagePlan, DamageRegion, MAX_DAMAGE_RECTS, TILE_SIZE, TileDiffer, arbitrate_waveform,
+    resolve_non_overlapping_regions,
+};
 pub use display_list::{DisplayList, PaintCmd, TaggedCmd};
 pub use font::{
     DEFAULT_ATLAS_BUDGET_BYTES, FallbackFont, FontError, FontFaceEngine, FontId, FontMetrics,
@@ -59,11 +62,15 @@ pub use kindle_loop::{
 pub use layout::{compute_layout, hit_node_id, hit_test};
 pub use raster::{
     BoundedRasterizer, FLATNESS_PX, MAX_EDGE, MAX_SEGMENTS, MAX_SUBDIV_DEPTH, RasterError,
-    RasterizedMask, eink_gamma_lut,
+    RasterizedMask, StemDarkeningProfile, eink_gamma_lut, eink_gamma_lut_for,
+    eink_gamma_lut_profile,
 };
 #[cfg(target_os = "linux")]
 pub use runtime::KindleFbBackend;
-pub use runtime::{AppContext, DisplayBackend, EinkApp, EinkRuntime};
+pub use runtime::{
+    AppContext, DisplayBackend, EinkApp, EinkRuntime, InFlightTracker, InFlightUpdate,
+    MAX_IN_FLIGHT_UPDATES,
+};
 pub use stylus::{
     DEFAULT_INK_FLUSH_INTERVAL_MS, DEFAULT_INK_REFINE_DELAY_MS, DEFAULT_PALM_COOLDOWN_MS,
     EvdevStylusDecoder, InkConfig, InkFastPath, InkFlushRequest, PalmRejectionGate,

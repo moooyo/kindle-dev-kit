@@ -143,6 +143,29 @@ pub struct StylusCalibration {
 }
 
 impl StylusCalibration {
+    /// Verified hardware axis calibration for Kindle Scribe's `WacomDigitizer`
+    /// (`/dev/input/event3`, 8.4x subpixel resolution over the `1860x2480` panel,
+    /// 4096 pressure levels, `±9000` centidegree tilt, `0..255` hover distance).
+    pub const fn scribe_wacom() -> Self {
+        Self {
+            min_x: 0,
+            max_x: 15624,
+            min_y: 0,
+            max_y: 20832,
+            min_pressure: 0,
+            max_pressure: 4095,
+            min_tilt_x: -9000,
+            max_tilt_x: 9000,
+            min_tilt_y: -9000,
+            max_tilt_y: 9000,
+            min_distance: 0,
+            max_distance: 255,
+            swap_xy: false,
+            invert_x: false,
+            invert_y: false,
+        }
+    }
+
     pub const fn for_framebuffer(fb_width: u32, fb_height: u32) -> Self {
         Self {
             min_x: 0,
@@ -789,6 +812,25 @@ impl Default for InkConfig {
 pub struct InkFlushRequest {
     pub rect: PhysicalRect,
     pub waveform: RefreshWaveform,
+}
+
+impl InkFlushRequest {
+    /// Convert this direct ink flush request into a [`crate::diff::DamageRegion`]
+    /// suitable for [`crate::runtime::DisplayBackend::present_direct_region`].
+    #[inline]
+    pub const fn to_damage_region(self) -> crate::diff::DamageRegion {
+        let class = match self.waveform {
+            RefreshWaveform::A2 | RefreshWaveform::Du => crate::types::SurfaceClass::Binary,
+            _ => crate::types::SurfaceClass::UiGray,
+        };
+        crate::diff::DamageRegion {
+            rect: self.rect,
+            class,
+            waveform: self.waveform,
+            flashing: false,
+            animation: None,
+        }
+    }
 }
 
 /// Direct-to-[`PhysicalSurface`] low-latency ink rasterizer bypassing
