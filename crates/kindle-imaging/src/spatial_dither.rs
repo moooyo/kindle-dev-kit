@@ -40,7 +40,7 @@ unsafe extern "C" {
     );
 }
 
-const WORK_BLOCK: usize = 4096;
+const WORK_BLOCK: usize = 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SpatialDither {
@@ -411,7 +411,7 @@ pub fn apply_spatial_dither_with_cancel<E>(
             if workers <= 1 {
                 for (y, row) in active.chunks_exact_mut(width).enumerate() {
                     let thresh = &row_thresh[y & 7];
-                    // `WORK_BLOCK` (4096) is a multiple of 16 and 8, preserving exact Bayer phase.
+                    // `WORK_BLOCK` (1024) is a multiple of 16 and 8, preserving exact Bayer phase.
                     for chunk in row.chunks_mut(WORK_BLOCK) {
                         check_cancel().map_err(Err)?;
                         quantize_row_in_place_with_thresholds(chunk, thresh);
