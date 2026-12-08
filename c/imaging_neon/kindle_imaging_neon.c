@@ -620,14 +620,34 @@ void kindle_neon_horiz_q15_4rows(uint8_t *restrict out0, uint8_t *restrict out1,
 #endif
 }
 
+#if KINDLE_HAS_NEON
+static inline uint8_t neon_min_u8x16(uint8x16_t v) {
+    uint8x8_t m8 = vmin_u8(vget_low_u8(v), vget_high_u8(v));
+    uint8x8_t m4 = vpmin_u8(m8, m8);
+    uint8x8_t m2 = vpmin_u8(m4, m4);
+    uint8x8_t m1 = vpmin_u8(m2, m2);
+    return vget_lane_u8(m1, 0);
+}
+#endif
+
 size_t kindle_neon_find_first_below(const uint8_t *row, size_t len, uint8_t threshold) {
     size_t x = 0;
 #if KINDLE_HAS_NEON
-    uint8x16_t thresh = vdupq_n_u8(threshold);
+    /* 64-byte vminq_u8 reduction avoids NEON->ARM lane transfers on white runs. */
+    for (; len - x >= 64; x += 64) {
+        uint8x16_t v0 = vld1q_u8(row + x);
+        uint8x16_t v1 = vld1q_u8(row + x + 16);
+        uint8x16_t v2 = vld1q_u8(row + x + 32);
+        uint8x16_t v3 = vld1q_u8(row + x + 48);
+        uint8x16_t m = vminq_u8(vminq_u8(v0, v1), vminq_u8(v2, v3));
+        if (neon_min_u8x16(m) < threshold) {
+            for (size_t i = 0; i < 64; ++i) {
+                if (row[x + i] < threshold) return x + i;
+            }
+        }
+    }
     for (; len - x >= 16; x += 16) {
-        uint8x16_t cmp = vcltq_u8(vld1q_u8(row + x), thresh);
-        uint64x2_t bits = vreinterpretq_u64_u8(cmp);
-        if ((vgetq_lane_u64(bits, 0) | vgetq_lane_u64(bits, 1)) != 0) {
+        if (neon_min_u8x16(vld1q_u8(row + x)) < threshold) {
             for (size_t i = 0; i < 16; ++i) {
                 if (row[x + i] < threshold) return x + i;
             }
@@ -643,12 +663,23 @@ size_t kindle_neon_find_first_below(const uint8_t *row, size_t len, uint8_t thre
 size_t kindle_neon_find_last_below(const uint8_t *row, size_t len, uint8_t threshold) {
     size_t x = len;
 #if KINDLE_HAS_NEON
-    uint8x16_t thresh = vdupq_n_u8(threshold);
+    while (x >= 64) {
+        size_t base = x - 64;
+        uint8x16_t v0 = vld1q_u8(row + base);
+        uint8x16_t v1 = vld1q_u8(row + base + 16);
+        uint8x16_t v2 = vld1q_u8(row + base + 32);
+        uint8x16_t v3 = vld1q_u8(row + base + 48);
+        uint8x16_t m = vminq_u8(vminq_u8(v0, v1), vminq_u8(v2, v3));
+        if (neon_min_u8x16(m) < threshold) {
+            for (size_t i = 64; i > 0; --i) {
+                if (row[base + i - 1] < threshold) return base + i - 1;
+            }
+        }
+        x = base;
+    }
     while (x >= 16) {
         size_t base = x - 16;
-        uint8x16_t cmp = vcltq_u8(vld1q_u8(row + base), thresh);
-        uint64x2_t bits = vreinterpretq_u64_u8(cmp);
-        if ((vgetq_lane_u64(bits, 0) | vgetq_lane_u64(bits, 1)) != 0) {
+        if (neon_min_u8x16(vld1q_u8(row + base)) < threshold) {
             for (size_t i = 16; i > 0; --i) {
                 if (row[base + i - 1] < threshold) return base + i - 1;
             }
@@ -708,6 +739,56 @@ void kindle_neon_quantize_row_in_place(uint8_t *restrict row, size_t len,
         uint8_t lvl = (uint8_t)(q + (r >= thresh16[x & 15u]));
         row[x] = (uint8_t)((lvl << 4) | lvl);
     }
+}
+
+uint32_t kindle_neon_quantize_row_with_thresholds(const uint8_t *restrict src,
+                                                  uint8_t *restrict dst,
+                                                  size_t len,
+                                                  const uint8_t thresh16[16],
+                                                  uint8_t dark_cutoff) {
+    uint32_t dark = 0;
+    size_t x = 0;
+#if KINDLE_HAS_NEON
+    const uint8x16_t thresh = vld1q_u8(thresh16);
+    const uint8x16_t c17 = vdupq_n_u8(17);
+    const uint8x16_t cutoff = vdupq_n_u8(dark_cutoff);
+    /* Accumulate dark counts in 16 x u8 lanes up to 255 chunks (4080 pixels)
+     * before widening so the inner loop performs no horizontal reductions. */
+    while (len - x >= 16) {
+        size_t chunks = (len - x) / 16u;
+        if (chunks > 255u) chunks = 255u;
+        uint8x16_t lane_dark = vdupq_n_u8(0);
+        for (size_t c = 0; c < chunks; ++c, x += 16) {
+            uint8x16_t v = vld1q_u8(src + x);
+            uint8x16_t hi = vshrq_n_u8(v, 4);
+            uint8x16_t hi17 = vorrq_u8(vshlq_n_u8(hi, 4), hi);
+            uint8x16_t under = vcltq_u8(v, hi17); /* 0xFF when v < hi17 */
+            uint8x16_t q = vaddq_u8(hi, under);   /* hi - (v < hi17) */
+            uint8x16_t r = vaddq_u8(vsubq_u8(v, hi17), vandq_u8(under, c17));
+            uint8x16_t inc = vcgeq_u8(r, thresh); /* 0xFF when r >= thresh */
+            uint8x16_t lvl = vsubq_u8(q, inc);    /* q + (r >= thresh) */
+            vst1q_u8(dst + x, vorrq_u8(vshlq_n_u8(lvl, 4), lvl));
+            /* vcleq_u8 yields 0xFF (-1 in u8) when lvl <= cutoff; subtracting adds 1. */
+            lane_dark = vsubq_u8(lane_dark, vcleq_u8(lvl, cutoff));
+        }
+        uint16x8_t sum16 = vpaddlq_u8(lane_dark);
+        uint32x4_t sum32 = vpaddlq_u16(sum16);
+        uint64x2_t sum64 = vpaddlq_u32(sum32);
+        dark += (uint32_t)(vgetq_lane_u64(sum64, 0) + vgetq_lane_u64(sum64, 1));
+    }
+#endif
+    for (; x < len; ++x) {
+        uint8_t v = src[x];
+        uint8_t hi = (uint8_t)(v >> 4);
+        uint8_t hi17 = (uint8_t)((hi << 4) | hi);
+        uint8_t under = (uint8_t)(v < hi17);
+        uint8_t q = (uint8_t)(hi - under);
+        uint8_t r = (uint8_t)(v - hi17 + under * 17u);
+        uint8_t lvl = (uint8_t)(q + (r >= thresh16[x & 15u]));
+        dst[x] = (uint8_t)((lvl << 4) | lvl);
+        dark += (uint32_t)(lvl <= dark_cutoff);
+    }
+    return dark;
 }
 
 static inline int32_t quantize_fs_q8_c(int32_t value) {

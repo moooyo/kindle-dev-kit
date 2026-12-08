@@ -913,15 +913,20 @@ impl Platform for KindlePlatform {
                         }
                     }
                 }
-                // Refresh GETVAR on every ready batch, even a duplicate pose or
-                // ordinary wakeup. Native observation failure retires the source
-                // until resume, preserving the applied scene and input gate.
-                if self.observe_portrait(
-                    &frame_buffer,
-                    &mut touch_input,
-                    &mut portrait,
-                    &mut input_epoch,
-                )? {
+                // Refresh GETVAR when a sensor batch arrived or portrait state
+                // is not yet settled (startup, resume, calibration change, or
+                // pending holding reconciliation). Settled ordinary wakeups
+                // (touch, timers, wakeup pipe) skip redundant /dev/fb0 ioctls.
+                // Native observation failure retires the source until resume,
+                // preserving the applied scene and input gate.
+                if portrait.needs_framebuffer_observation()
+                    && self.observe_portrait(
+                        &frame_buffer,
+                        &mut touch_input,
+                        &mut portrait,
+                        &mut input_epoch,
+                    )?
+                {
                     last_interaction = Instant::now();
                 }
                 if sleep_token.is_none()

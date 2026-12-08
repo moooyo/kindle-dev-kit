@@ -236,7 +236,7 @@ pub fn render_window_to_gray(
     window.set_size(logical_size);
     window.request_redraw();
 
-    let mode = kindle_hw::GrayMode {
+    let mode = crate::render_control::GrayMode {
         dark_mode: spec.invert,
         black_and_white: spec.black_and_white,
     };
@@ -246,7 +246,7 @@ pub fn render_window_to_gray(
     struct DirectGrayLineSink<'a> {
         pixels: &'a mut [u8],
         width: usize,
-        mode: kindle_hw::GrayMode,
+        mode: crate::render_control::GrayMode,
     }
 
     impl LineBufferProvider for DirectGrayLineSink<'_> {
@@ -261,11 +261,7 @@ pub fn render_window_to_gray(
             let dst =
                 &mut self.pixels[line * self.width + range.start..line * self.width + range.end];
             render_fn(gray_target::Gray8Pixel::from_u8_slice_mut(dst));
-            if self.mode.dark_mode || self.mode.black_and_white {
-                for px in dst {
-                    *px = self.mode.grayscale(*px);
-                }
-            }
+            self.mode.transform_gray_span_in_place(dst);
         }
     }
 
@@ -273,7 +269,7 @@ pub fn render_window_to_gray(
         pixels: &'a mut [u8],
         line_rgb: &'a mut [slint::Rgb8Pixel],
         width: usize,
-        mode: kindle_hw::GrayMode,
+        mode: crate::render_control::GrayMode,
     }
 
     impl LineBufferProvider for RgbLineSink<'_> {
@@ -289,13 +285,7 @@ pub fn render_window_to_gray(
             render_fn(slice);
             let dst =
                 &mut self.pixels[line * self.width + range.start..line * self.width + range.end];
-            for (out, px) in dst.iter_mut().zip(slice.iter()) {
-                let luma = ((77 * u32::from(px.r)
-                    + 150 * u32::from(px.g)
-                    + 29 * u32::from(px.b))
-                    >> 8) as u8;
-                *out = self.mode.grayscale(luma);
-            }
+            self.mode.transform_rgb_span(dst, slice);
         }
     }
 

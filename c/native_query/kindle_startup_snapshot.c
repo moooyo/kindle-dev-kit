@@ -301,15 +301,12 @@ static bool ss_acquire_sensor(const struct kindle_startup_snapshot_opts *opts, s
             }
             if (sysfs_ok) {
                 if (sysfs_matches > 1) return false;
-                struct kindle_evdev_snapshot recheck;
-                if (ss_capture_evdev_snapshot(opts, &recheck) &&
-                    kindle_evdev_snapshots_equal(&snap, &recheck)) {
-                    h->has_sensor = (sysfs_matches == 1);
-                    h->used_fast_path = true;
-                    h->used_sysfs_fast_path = true;
-                    h->snapshot = snap;
-                    return true;
-                }
+                /* Final stability across calibration is verified by ss_reverify_sensor(). */
+                h->has_sensor = (sysfs_matches == 1);
+                h->used_fast_path = true;
+                h->used_sysfs_fast_path = true;
+                h->snapshot = snap;
+                return true;
             }
         }
 
@@ -347,18 +344,15 @@ static bool ss_acquire_sensor(const struct kindle_startup_snapshot_opts *opts, s
             found_st = st;
         }
         if (current && found_fd >= 0) {
-            struct kindle_evdev_snapshot recheck;
-            if (ss_capture_evdev_snapshot(opts, &recheck) &&
-                kindle_evdev_snapshots_equal(&snap, &recheck)) {
-                h->fd = found_fd;
-                h->has_sensor = true;
-                h->used_fast_path = true;
-                h->fs_dev = (uint64_t)found_st.st_dev;
-                h->inode = (uint64_t)found_st.st_ino;
-                h->rdev = found_st.st_rdev;
-                h->snapshot = snap;
-                return true;
-            }
+            /* Final stability across calibration is verified by ss_reverify_sensor(). */
+            h->fd = found_fd;
+            h->has_sensor = true;
+            h->used_fast_path = true;
+            h->fs_dev = (uint64_t)found_st.st_dev;
+            h->inode = (uint64_t)found_st.st_ino;
+            h->rdev = found_st.st_rdev;
+            h->snapshot = snap;
+            return true;
         }
         if (found_fd >= 0) close(found_fd);
     }

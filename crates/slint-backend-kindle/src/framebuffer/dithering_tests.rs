@@ -817,3 +817,149 @@ fn direct_gray_fallback_rewrite_matches_retained_scene_across_rotation_and_polar
         }
     }
 }
+
+#[test]
+fn row_buffered_fill_and_rewrite_match_scalar_reference_pixel_for_pixel() {
+    let (pw, ph) = (19u32, 9u32);
+    let (sw, sh, paper) = (11u32, 5u32, 0xc7u8);
+    let rgb_scene: Vec<Rgb8Pixel> = (0..(pw * ph) as usize)
+        .map(|i| Rgb8Pixel::new(((i * 31) % 256) as u8, ((i * 67 + 13) % 256) as u8, ((i * 113 + 7) % 256) as u8))
+        .collect();
+    let gray_scene: Vec<Gray8Pixel> = (0..(pw * ph) as usize)
+        .map(|i| Gray8Pixel::from_rgb(((i * 53 + 19) % 256) as u8, ((i * 53 + 19) % 256) as u8, ((i * 53 + 19) % 256) as u8))
+        .collect();
+    let direct_src: Vec<u8> = (0..(sw * sh) as usize)
+        .map(|i| ((i * 43 + 29) % 256) as u8)
+        .collect();
+
+    for bpp in [1usize, 4] {
+        let stride = pw as usize * bpp + 7;
+        for inverted in [false, true] {
+            // 1. Verify software-dithered fill() across all 4 Bayer rows & odd width.
+            for fill_value in [0u8, 73, 128, 211, 255] {
+                let mut fb = Framebuffer::memory_for_test(pw, ph, stride, bpp, SENTINEL).unwrap();
+                let handle = DitheringHandle::for_test(false);
+                handle.set_hardware_y4(true);
+                fb.set_dithering(handle, false);
+                fb.inverted_gray8.set(inverted);
+                fb.fill(fill_value);
+                let bytes = fb.mapped_bytes_for_test();
+                for y in 0..ph as usize {
+                    for x in 0..pw as usize {
+                        let g = software_gray(fill_value, x, y);
+                        let off = y * stride + x * bpp;
+                        if bpp == 1 {
+                            assert_eq!(bytes[off], encode_native_gray(g, inverted));
+                        } else {
+                            assert_eq!(&bytes[off..off + 4], &[g, g, g, 0xff]);
+                        }
+                    }
+                    assert_eq!(&bytes[y * stride + pw as usize * bpp..(y + 1) * stride], &[SENTINEL; 7]);
+                }
+            }
+
+            // 2. Verify rewrite_software_scene() for Gray, RGB, and DirectGray.
+            for dark_mode in [false, true] {
+                for black_and_white in [false, true] {
+                    let mode = GrayMode {
+                        dark_mode,
+                        black_and_white,
+                    };
+
+                    // Gray scene
+                    let fb_gray = Framebuffer::memory_for_test(pw, ph, stride, bpp, SENTINEL).unwrap();
+                    fb_gray.inverted_gray8.set(inverted);
+                    fb_gray
+                        .rewrite_software_scene(FallbackScene {
+                            pixels: ScenePixels::Gray(&gray_scene).into(),
+                            mode,
+                        })
+                        .unwrap();
+                    let bytes = fb_gray.mapped_bytes_for_test();
+                    for y in 0..ph as usize {
+                        for x in 0..pw as usize {
+                            let raw = gray_scene[y * pw as usize + x].value();
+                            let g = software_gray(mode.grayscale(raw), x, y);
+                            let off = y * stride + x * bpp;
+                            if bpp == 1 {
+                                assert_eq!(bytes[off], encode_native_gray(g, inverted));
+                            } else {
+                                assert_eq!(&bytes[off..off + 4], &[g, g, g, 0xff]);
+                            }
+                        }
+                        assert_eq!(&bytes[y * stride + pw as usize * bpp..(y + 1) * stride], &[SENTINEL; 7]);
+                    }
+
+                    // RGB scene
+                    let fb_rgb = Framebuffer::memory_for_test(pw, ph, stride, bpp, SENTINEL).unwrap();
+                    fb_rgb.inverted_gray8.set(inverted);
+                    fb_rgb
+                        .rewrite_software_scene(FallbackScene {
+                            pixels: ScenePixels::Rgb(&rgb_scene).into(),
+                            mode,
+                        })
+                        .unwrap();
+                    let bytes = fb_rgb.mapped_bytes_for_test();
+                    for y in 0..ph as usize {
+                        for x in 0..pw as usize {
+                            let g = software_gray(mode.pixel(rgb_scene[y * pw as usize + x]), x, y);
+                            let off = y * stride + x * bpp;
+                            if bpp == 1 {
+                                assert_eq!(bytes[off], encode_native_gray(g, inverted));
+                            } else {
+                                assert_eq!(&bytes[off..off + 4], &[g, g, g, 0xff]);
+                            }
+                        }
+                        assert_eq!(&bytes[y * stride + pw as usize * bpp..(y + 1) * stride], &[SENTINEL; 7]);
+                    }
+
+                    // DirectGray with margins + rotate_180
+                    for rotate_180 in [false, true] {
+                        let fb_dir = Framebuffer::memory_for_test(pw, ph, stride, bpp, SENTINEL).unwrap();
+                        fb_dir.inverted_gray8.set(inverted);
+                        fb_dir
+                            .rewrite_software_scene(FallbackScene {
+                                pixels: FallbackPixels::DirectGray {
+                                    src: &direct_src,
+                                    width: sw,
+                                    height: sh,
+                                    paper,
+                                    rotate_180,
+                                },
+                                mode,
+                            })
+                            .unwrap();
+                        let bytes = fb_dir.mapped_bytes_for_test();
+                        let (pwu, phu, swu, shu) = (pw as usize, ph as usize, sw as usize, sh as usize);
+                        let x0 = (pwu - swu) / 2;
+                        let y0 = (phu - shu) / 2;
+                        let right_margin = pwu - x0 - swu;
+                        let x_start = if !rotate_180 { x0 } else { right_margin };
+                        let x_end = x_start + swu;
+                        let y_start = if !rotate_180 { y0 } else { phu - y0 - shu };
+                        let y_end = y_start + shu;
+                        for y in 0..phu {
+                            for x in 0..pwu {
+                                let raw = if y >= y_start && y < y_end && x >= x_start && x < x_end {
+                                    let sy = if !rotate_180 { y - y0 } else { (phu - 1 - y) - y0 };
+                                    let sx = if !rotate_180 { x - x0 } else { (swu - 1) - (x - right_margin) };
+                                    direct_src[sy * swu + sx]
+                                } else {
+                                    paper
+                                };
+                                let g = software_gray(mode.grayscale(raw), x, y);
+                                let off = y * stride + x * bpp;
+                                if bpp == 1 {
+                                    assert_eq!(bytes[off], encode_native_gray(g, inverted));
+                                } else {
+                                    assert_eq!(&bytes[off..off + 4], &[g, g, g, 0xff]);
+                                }
+                            }
+                            assert_eq!(&bytes[y * stride + pwu * bpp..(y + 1) * stride], &[SENTINEL; 7]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -60,18 +60,22 @@ pub use blend::{blend_gray8_pixel, blend_gray8_slice};
 pub use fit::{FitMode, FitOptions, FitPlan, RectU32, plan_image_fit, plan_reader_fit};
 pub use grayscale::{
     composite_on_white, find_first_below, find_last_below, gray8_to_rgb8, gray8_to_rgb8_into,
-    luma_a8_row_to_gray, luma_a8_to_gray_with_cancel, rgb_to_luma, rgb_to_luma_exact,
-    rgb8_row_to_gray, rgb8_row_to_gray_exact, rgb8_to_gray_with_cancel, rgba8_row_to_gray,
-    rgba8_to_gray_with_cancel,
+    gray8_to_rgb8_pooled, luma_a8_row_to_gray, luma_a8_to_gray_with_cancel,
+    luma_a8_to_gray_with_cancel_pooled, rgb_to_luma, rgb_to_luma_exact, rgb8_row_to_gray,
+    rgb8_row_to_gray_exact, rgb8_to_gray_with_cancel, rgb8_to_gray_with_cancel_pooled,
+    rgba8_row_to_gray, rgba8_to_gray_with_cancel, rgba8_to_gray_with_cancel_pooled,
 };
 #[cfg(feature = "jpeg-luma")]
-pub use jpeg::{JpegDecodeError, decode_jpeg_direct_luma};
+pub use jpeg::{JpegDecodeError, decode_jpeg_direct_luma, decode_jpeg_direct_luma_pooled};
 #[cfg(feature = "png-luma")]
 pub use png_luma::{PngDecodeError, decode_png_direct_luma_with_cancel};
 #[cfg(feature = "turbo-jpeg")]
-pub use turbo_jpeg::{TurboJpegError, decode_turbo_jpeg_gray_with_cancel};
+pub use turbo_jpeg::{
+    TurboJpegError, decode_jpeg_turbo_gray_scaled, decode_jpeg_turbo_gray_scaled_into,
+    decode_turbo_jpeg_gray_with_cancel,
+};
 #[cfg(feature = "webp-luma")]
-pub use webp::{WebpDecodeError, decode_webp_direct_luma};
+pub use webp::{WebpDecodeError, decode_webp_direct_luma, decode_webp_direct_luma_pooled};
 pub use pool::PixelBufferPool;
 pub use qr::render_qr_matrix_gray8;
 pub use resize::{ResizeFilter, resize_gray, resize_gray_with_cancel};
@@ -84,5 +88,6 @@ pub use spatial_dither::{
 pub use triangle_q15::{
     SourceRect, resize_gray_triangle_q15, resize_gray_triangle_q15_fused,
     resize_gray_triangle_q15_fused_into_canvas, resize_gray_triangle_q15_fused_parallel,
-    resize_gray_triangle_q15_into_with_cancel, using_c_neon_kernels,
+    resize_gray_triangle_q15_into_with_cancel, resize_gray_triangle_q15_pooled,
+    using_c_neon_kernels,
 };

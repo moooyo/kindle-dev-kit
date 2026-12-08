@@ -223,13 +223,13 @@ static bool sup_has_ordinary_exit(const struct kindle_supervisor_ctx *ctx) {
            (pid_t)pid == ctx->app_pid;
 }
 
-static void sup_run_snapshot(struct kindle_supervisor_ctx *ctx, bool with_cover_sleep) {
+static bool sup_run_snapshot(struct kindle_supervisor_ctx *ctx, bool with_cover_sleep) {
     memset(&ctx->last_snapshot, 0, sizeof(ctx->last_snapshot));
     ctx->last_snapshot.cover_sleep = -1;
     ctx->last_snapshot.power_active = -1;
     struct kindle_dbus_client *dbus = kindle_power_observer_dbus(&ctx->power_obs);
     if (!dbus) {
-        return;
+        return false;
     }
     struct kindle_startup_snapshot_opts opts;
     memset(&opts, 0, sizeof(opts));
@@ -253,17 +253,36 @@ static void sup_run_snapshot(struct kindle_supervisor_ctx *ctx, bool with_cover_
             ctx->cover_sleep_supported = (ctx->last_snapshot.cover_sleep == 1);
         }
     }
+    return !opts.skip_wm_scan && ctx->last_snapshot.wm_state[0] != '\0';
 }
 
-static bool sup_take_display(struct kindle_supervisor_ctx *ctx) {
+static bool sup_take_display(struct kindle_supervisor_ctx *ctx,
+                             struct kindle_statusbar_probe *prestarted_sb_probe,
+                             bool reuse_snapshot_wm) {
     if (ctx->display_ctl.display_owned) {
+        if (prestarted_sb_probe) {
+            kindle_display_statusbar_probe_abort(prestarted_sb_probe);
+        }
         return true;
     }
+
+    struct kindle_statusbar_probe local_sb_probe;
+    kindle_statusbar_probe_init(&local_sb_probe);
+    struct kindle_statusbar_probe *sb_probe =
+        (prestarted_sb_probe && prestarted_sb_probe->pid > 1)
+            ? prestarted_sb_probe
+            : &local_sb_probe;
+    if (!ctx->cfg->skip_display_takeover && ctx->cfg->manage_statusbar && sb_probe->pid <= 1) {
+        kindle_display_statusbar_probe_start(sb_probe);
+    }
+
     if (ctx->cfg->on_before_take_display &&
         !ctx->cfg->on_before_take_display(ctx, ctx->cfg->user_data)) {
+        kindle_display_statusbar_probe_abort(sb_probe);
         return false;
     }
     if (ctx->cfg->skip_display_takeover) {
+        kindle_display_statusbar_probe_abort(sb_probe);
         ctx->display_ctl.display_owned = true;
         ctx->display_ctl.statusbar_quiesced = true;
         if (ctx->cfg->on_after_take_display &&
@@ -273,30 +292,37 @@ static bool sup_take_display(struct kindle_supervisor_ctx *ctx) {
         return true;
     }
 
-    struct kindle_statusbar_probe sb_probe;
-    kindle_statusbar_probe_init(&sb_probe);
     unsigned sb_timeout = ctx->cfg->statusbar_timeout_ms
                               ? ctx->cfg->statusbar_timeout_ms
                               : SUP_DEFAULT_STATUSBAR_TIMEOUT_MS;
     if (ctx->cfg->manage_statusbar) {
-        kindle_display_statusbar_probe_start(&sb_probe);
-    }
-
-    if (ctx->cfg->manage_statusbar) {
-        bool sb_ok = kindle_display_statusbar_quiesce(&ctx->display_ctl, &sb_probe,
+        bool sb_ok = kindle_display_statusbar_quiesce(&ctx->display_ctl, sb_probe,
                                                       sb_timeout,
                                                       ctx->cfg->strict_display_ctl,
                                                       true);
         if (!sb_ok && ctx->cfg->strict_display_ctl) {
             return false;
         }
+    } else {
+        kindle_display_statusbar_probe_abort(sb_probe);
     }
 
     static const char *const k_default_wms[] = {"awesome", NULL};
     const char *const *wms = ctx->cfg->wm_comms ? ctx->cfg->wm_comms : k_default_wms;
+    bool can_reuse_wm = reuse_snapshot_wm &&
+                        ctx->last_snapshot.wm_state[0] != '\0' &&
+                        (!ctx->cfg->proc_root || strcmp(ctx->cfg->proc_root, "/proc") == 0);
     for (size_t i = 0; wms[i] != NULL; ++i) {
-        bool wm_ok = kindle_display_pause_wm_comm(&ctx->display_ctl, wms[i],
-                                                  ctx->cfg->strict_display_ctl);
+        bool wm_ok = false;
+        if (i == 0 && can_reuse_wm) {
+            wm_ok = kindle_display_pause_wm_pids(&ctx->display_ctl,
+                                                 ctx->last_snapshot.wm_pids,
+                                                 ctx->last_snapshot.wm_count,
+                                                 ctx->cfg->strict_display_ctl);
+        } else {
+            wm_ok = kindle_display_pause_wm_comm(&ctx->display_ctl, wms[i],
+                                                 ctx->cfg->strict_display_ctl);
+        }
         if (!wm_ok && ctx->cfg->strict_display_ctl) {
             kindle_display_resume_wm(&ctx->display_ctl);
             if (ctx->cfg->manage_statusbar) {
@@ -608,9 +634,15 @@ static void sup_handle_wake_exit(struct kindle_supervisor_ctx *ctx,
 
     if (ctx->pending_cold_restart || !ctx->app_running) {
         ctx->pending_cold_restart = false;
-        sup_run_snapshot(ctx, ctx->cfg->cover_sleep_enabled);
+        struct kindle_statusbar_probe sb_probe;
+        kindle_statusbar_probe_init(&sb_probe);
+        if (!ctx->display_ctl.display_owned && !ctx->cfg->skip_display_takeover &&
+            ctx->cfg->manage_statusbar) {
+            kindle_display_statusbar_probe_start(&sb_probe);
+        }
+        bool wm_fresh = sup_run_snapshot(ctx, ctx->cfg->cover_sleep_enabled);
         (void)sup_write_native_snapshot(ctx, &ctx->last_snapshot);
-        if (!sup_take_display(ctx)) {
+        if (!sup_take_display(ctx, &sb_probe, wm_fresh)) {
             g_sup_terminate = 1;
             return;
         }
@@ -636,12 +668,18 @@ static void sup_handle_wake_exit(struct kindle_supervisor_ctx *ctx,
                             ctx->app_framebuffer8_cap);
     if (fast_calibrated) {
         if (!ctx->display_ctl.display_owned) {
-            (void)sup_take_display(ctx);
+            (void)sup_take_display(ctx, NULL, false);
         }
         (void)sup_write_wake_snapshot(ctx, cycle, "FRAMEBUFFER", "CALIBRATED", 0U);
     } else {
-        sup_run_snapshot(ctx, ctx->cfg->cover_sleep_enabled);
-        (void)sup_take_display(ctx);
+        struct kindle_statusbar_probe sb_probe;
+        kindle_statusbar_probe_init(&sb_probe);
+        if (!ctx->display_ctl.display_owned && !ctx->cfg->skip_display_takeover &&
+            ctx->cfg->manage_statusbar) {
+            kindle_display_statusbar_probe_start(&sb_probe);
+        }
+        bool wm_fresh = sup_run_snapshot(ctx, ctx->cfg->cover_sleep_enabled);
+        (void)sup_take_display(ctx, &sb_probe, wm_fresh);
         const char *epdc = ctx->last_snapshot.epdc[0] ? ctx->last_snapshot.epdc : "NONE";
         char dir[16];
         uint32_t rot = 0;
@@ -711,10 +749,18 @@ static void sup_handle_wake_exit(struct kindle_supervisor_ctx *ctx,
     /* Resume failed or timed out: cold-restart app if allowed. */
     sup_kill_app(ctx, 500U);
     if (ctx->cfg->cold_restart_on_sleep_timeout && !g_sup_terminate) {
-        sup_run_snapshot(ctx, ctx->cfg->cover_sleep_enabled);
+        struct kindle_statusbar_probe sb_probe;
+        kindle_statusbar_probe_init(&sb_probe);
+        if (!ctx->display_ctl.display_owned && !ctx->cfg->skip_display_takeover &&
+            ctx->cfg->manage_statusbar) {
+            kindle_display_statusbar_probe_start(&sb_probe);
+        }
+        bool wm_fresh = sup_run_snapshot(ctx, ctx->cfg->cover_sleep_enabled);
         (void)sup_write_native_snapshot(ctx, &ctx->last_snapshot);
         if (!ctx->display_ctl.display_owned) {
-            (void)sup_take_display(ctx);
+            (void)sup_take_display(ctx, &sb_probe, wm_fresh);
+        } else {
+            kindle_display_statusbar_probe_abort(&sb_probe);
         }
         sup_signal_display_ready(ctx);
         if (sup_spawn_app(ctx, "resume", false)) {
@@ -875,11 +921,19 @@ int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
         prefetch_pid = kindle_sup_prefetch_spawn(cfg->prefetch_plan);
     }
 
+    /* Start read-only async statusbar probe early to overlap with D-Bus connect,
+     * startup snapshot, and optional pre-display app launch. */
+    struct kindle_statusbar_probe startup_sb_probe;
+    kindle_statusbar_probe_init(&startup_sb_probe);
+    if (!cfg->skip_display_takeover && cfg->manage_statusbar) {
+        kindle_display_statusbar_probe_start(&startup_sb_probe);
+    }
+
     /* Connect shared in-process D-Bus power observer + startup snapshot. */
     uint64_t obs_deadline = kindle_monotonic_ms() + 1500U;
     (void)kindle_power_observer_connect(&ctx.power_obs, cfg->dbus_socket,
                                         KINDLE_POWER_MASK_ALL, obs_deadline);
-    sup_run_snapshot(&ctx, cfg->cover_sleep_enabled);
+    bool startup_wm_fresh = sup_run_snapshot(&ctx, cfg->cover_sleep_enabled);
     (void)sup_write_native_snapshot(&ctx, &ctx.last_snapshot);
 
     /* Cold-start overlap or standard take-display-then-spawn order. */
@@ -895,13 +949,13 @@ int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
             exit_code = 7;
             goto cleanup;
         }
-        if (!sup_take_display(&ctx)) {
+        if (!sup_take_display(&ctx, &startup_sb_probe, startup_wm_fresh)) {
             exit_code = 8;
             goto cleanup;
         }
         sup_signal_display_ready(&ctx);
     } else {
-        if (!sup_take_display(&ctx)) {
+        if (!sup_take_display(&ctx, &startup_sb_probe, startup_wm_fresh)) {
             exit_code = 8;
             goto cleanup;
         }
@@ -924,12 +978,20 @@ int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
             snprintf(gen_rec, sizeof(gen_rec), "%llu %s",
                      (unsigned long long)ctx.generation, ctx.nonce);
             (void)kindle_private_dir_write_atomic(&ctx.pdir, KINDLE_SUP_REC_GENERATION, gen_rec);
-            sup_run_snapshot(&ctx, cfg->cover_sleep_enabled);
+            struct kindle_statusbar_probe restart_sb_probe;
+            kindle_statusbar_probe_init(&restart_sb_probe);
+            if (!ctx.display_ctl.display_owned && !cfg->skip_display_takeover &&
+                cfg->manage_statusbar) {
+                kindle_display_statusbar_probe_start(&restart_sb_probe);
+            }
+            bool wm_fresh = sup_run_snapshot(&ctx, cfg->cover_sleep_enabled);
             (void)sup_write_native_snapshot(&ctx, &ctx.last_snapshot);
-            if (!ctx.display_ctl.display_owned && !sup_take_display(&ctx)) {
+            if (!ctx.display_ctl.display_owned &&
+                !sup_take_display(&ctx, &restart_sb_probe, wm_fresh)) {
                 exit_code = 8;
                 break;
             }
+            kindle_display_statusbar_probe_abort(&restart_sb_probe);
             sup_signal_display_ready(&ctx);
             if (!sup_spawn_app(&ctx, ctx.restart_mode[0] ? ctx.restart_mode : "normal", false)) {
                 exit_code = 7;
@@ -978,10 +1040,11 @@ int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
             }
         }
 
-        /* Drain any queued power events before sleeping in poll(). */
+        /* Drain any queued power events or buffered D-Bus bytes before sleeping in poll(). */
         enum kindle_power_event ev = KINDLE_POWER_EVENT_NONE;
         if (kindle_power_observer_fd(&ctx.power_obs) >= 0 &&
-            kindle_power_observer_has_queued(&ctx.power_obs)) {
+            (kindle_power_observer_has_queued(&ctx.power_obs) ||
+             kindle_dbus_has_buffered_data(kindle_power_observer_dbus(&ctx.power_obs)))) {
             int pr = kindle_power_observer_poll(&ctx.power_obs, 0, &ev);
             if (pr == 1) {
                 if (ev == KINDLE_POWER_EVENT_GOING_TO_SCREEN_SAVER) {
@@ -993,6 +1056,9 @@ int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
                     usb_exit = true;
                     break;
                 }
+                continue;
+            } else if (pr < 0) {
+                kindle_power_observer_close(&ctx.power_obs);
                 continue;
             }
         }
@@ -1058,6 +1124,7 @@ int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
     }
 
 cleanup:
+    kindle_display_statusbar_probe_abort(&startup_sb_probe);
     if (ctx.app_running) {
         sup_kill_app(&ctx, SUP_APP_EXIT_GRACE_MS);
     }

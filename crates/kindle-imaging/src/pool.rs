@@ -29,10 +29,9 @@ impl PixelBufferPool {
         }
     }
 
-    /// Take a reusable buffer with `len` bytes (unspecified contents if reused,
-    /// zero-initialized if freshly allocated), preferring the tightest pooled
-    /// capacity within 12.5% slack to avoid retaining oversized buffers for
-    /// small requests.
+    /// Take a reusable buffer of `len` bytes filled with `fill`, preferring the
+    /// tightest pooled capacity within 12.5% slack to avoid retaining oversized
+    /// buffers for small requests.
     pub fn take_filled(&self, len: usize, fill: u8) -> Vec<u8> {
         if len >= self.min_reuse_bytes {
             let max_cap = len.saturating_add(len / 8);
@@ -54,6 +53,37 @@ impl PixelBufferPool {
         vec![fill; len]
     }
 
+    /// Take a reusable buffer of `len` bytes whose contents will be completely
+    /// overwritten by the caller.
+    ///
+    /// Pooled buffers retain their initialized length across [`Self::recycle`],
+    /// so every hit with `buf.len() >= len` avoids a full-frame `memset(0)` via
+    /// `Vec::truncate` with zero `unsafe` code. Any newly exposed suffix beyond
+    /// the previously initialized length (or a fresh allocation) is zero-filled.
+    pub fn take_overwrite(&self, len: usize) -> Vec<u8> {
+        if len >= self.min_reuse_bytes {
+            let max_cap = len.saturating_add(len / 8);
+            let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            let best = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, buf)| buf.capacity() >= len && buf.capacity() <= max_cap)
+                .min_by_key(|(_, buf)| (buf.len() < len, buf.capacity()))
+                .map(|(idx, _)| idx);
+            if let Some(idx) = best {
+                let mut buf = guard.swap_remove(idx);
+                drop(guard);
+                if buf.len() < len {
+                    buf.resize(len, 0);
+                } else {
+                    buf.truncate(len);
+                }
+                return buf;
+            }
+        }
+        vec![0u8; len]
+    }
+
     /// Take a zero-initialized buffer of `len` bytes, reusing a pooled buffer
     /// when a suitably sized allocation is available.
     pub fn take_zeroed(&self, len: usize) -> Vec<u8> {
@@ -62,7 +92,10 @@ impl PixelBufferPool {
 
     /// Return a buffer to the pool if its capacity falls within the pool's
     /// reuse bounds; oversized or excess buffers are evicted oldest-first.
-    pub fn recycle(&self, mut buf: Vec<u8>) {
+    ///
+    /// Retains the buffer's initialized `len` so subsequent [`Self::take_overwrite`]
+    /// calls skip redundant `memset(0)` on already-initialized memory.
+    pub fn recycle(&self, buf: Vec<u8>) {
         let cap = buf.capacity();
         if self.max_buffers == 0
             || cap < self.min_reuse_bytes
@@ -70,7 +103,6 @@ impl PixelBufferPool {
         {
             return;
         }
-        buf.clear();
         let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         while guard.len() >= self.max_buffers {
             guard.remove(0);
@@ -148,5 +180,35 @@ mod tests {
         pool.clear();
         assert_eq!(pool.pooled_count(), 0);
         assert_eq!(pool.pooled_bytes(), 0);
+    }
+
+    #[test]
+    fn take_overwrite_skips_memset_when_initialized_len_covers_request() {
+        let pool = PixelBufferPool::new(2, 2048, 64);
+
+        let buf = pool.take_filled(256, 0x7b);
+        let ptr = buf.as_ptr();
+        pool.recycle(buf);
+
+        // Request <= previous len reuses same allocation and leaves existing bytes untouched (no memset).
+        let dirty = pool.take_overwrite(240);
+        assert_eq!(dirty.as_ptr(), ptr);
+        assert_eq!(dirty.len(), 240);
+        assert!(dirty.iter().all(|&b| b == 0x7b));
+
+        // Recycling the shorter buffer and requesting up to its original capacity
+        // keeps the initialized prefix and zeroes only the grown tail.
+        pool.recycle(dirty);
+        let grown = pool.take_overwrite(256);
+        assert_eq!(grown.as_ptr(), ptr);
+        assert_eq!(grown.len(), 256);
+        assert!(grown[..240].iter().all(|&b| b == 0x7b));
+        assert!(grown[240..].iter().all(|&b| b == 0));
+
+        // `take_zeroed` still guarantees all zeros on a dirty recycled buffer.
+        pool.recycle(grown);
+        let zeroed = pool.take_zeroed(256);
+        assert_eq!(zeroed.as_ptr(), ptr);
+        assert!(zeroed.iter().all(|&b| b == 0));
     }
 }

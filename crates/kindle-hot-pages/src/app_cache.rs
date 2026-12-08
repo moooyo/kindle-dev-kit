@@ -126,14 +126,14 @@ fn copy_file_preserving_stamp(src: &Path, dst: &Path, stamp: FileStamp, mode: u3
 #[cfg(target_os = "linux")]
 fn set_rt_ioprio_best_effort() {
     const IOPRIO_WHO_PROCESS: libc::c_long = 1;
-    const IOPRIO_PRIO_BE4: libc::c_long = (2 << 13) | 4;
+    const IOPRIO_PRIO_RT0: libc::c_long = (1 << 13) | 0;
     // SAFETY: read-only scheduling hint for current thread; errors are ignored.
     unsafe {
         let _ = libc::syscall(
             libc::SYS_ioprio_set,
             IOPRIO_WHO_PROCESS,
             0 as libc::c_long,
-            IOPRIO_PRIO_BE4,
+            IOPRIO_PRIO_RT0,
         );
     }
 }
@@ -201,66 +201,94 @@ pub fn non_resident_ranges(path: &Path, ranges: &[(u64, u64)]) -> Vec<(u64, u64)
     let page_size = page_size as u64;
     let page_mask = !(page_size - 1);
 
-    let mut cold_runs: Vec<HotRun> = Vec::new();
+    let mut clamped: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    let mut min_map_start = u64::MAX;
+    let mut max_end = 0u64;
     for &(start, len) in ranges {
         if start >= file_len || len == 0 {
             continue;
         }
         let clamped_end = start.saturating_add(len).min(file_len);
+        if clamped_end <= start {
+            continue;
+        }
         let map_start = start & page_mask;
-        let map_len_u64 = clamped_end.saturating_sub(map_start);
-        let Ok(map_len) = usize::try_from(map_len_u64) else {
-            if let Ok(len32) = u32::try_from(clamped_end - start) {
-                cold_runs.push(HotRun {
+        if map_start < min_map_start {
+            min_map_start = map_start;
+        }
+        if clamped_end > max_end {
+            max_end = clamped_end;
+        }
+        clamped.push((start, clamped_end));
+    }
+    if clamped.is_empty() {
+        return Vec::new();
+    }
+
+    let push_clamped_fallback = |items: &[(u64, u64)]| -> Vec<(u64, u64)> {
+        let mut fallback: Vec<HotRun> = Vec::with_capacity(items.len());
+        for &(start, end) in items {
+            if let Ok(len32) = u32::try_from(end - start)
+                && len32 > 0
+            {
+                fallback.push(HotRun {
                     offset: start,
                     len: len32,
                 });
             }
-            continue;
-        };
-        if map_len == 0 {
-            continue;
         }
-        // SAFETY: `file` is a valid readable regular file and `map_start` is page-aligned.
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                map_len,
-                libc::PROT_READ,
-                libc::MAP_PRIVATE,
-                file.as_raw_fd(),
-                map_start as libc::off_t,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
-            if let Ok(len32) = u32::try_from(clamped_end - start) {
-                cold_runs.push(HotRun {
-                    offset: start,
-                    len: len32,
-                });
-            }
-            continue;
-        }
-        let num_pages = map_len.div_ceil(page_size as usize);
-        let mut resident = vec![0u8; num_pages];
-        // SAFETY: `ptr..ptr+map_len` is a valid mapping and `resident` has `ceil(map_len/page_size)` bytes.
-        let rc = unsafe { libc::mincore(ptr, map_len, resident.as_mut_ptr()) };
-        unsafe {
-            let _ = libc::munmap(ptr, map_len);
-        }
-        if rc != 0 {
-            if let Ok(len32) = u32::try_from(clamped_end - start) {
-                cold_runs.push(HotRun {
-                    offset: start,
-                    len: len32,
-                });
-            }
-            continue;
-        }
+        coalesce_runs(fallback, DEFAULT_READ_COALESCE_GAP, DEFAULT_MAX_HOT_BYTES)
+    };
+
+    let total_map_len_u64 = max_end.saturating_sub(min_map_start);
+    let (Ok(total_map_len), Ok(map_off)) = (
+        usize::try_from(total_map_len_u64),
+        libc::off_t::try_from(min_map_start),
+    ) else {
+        return push_clamped_fallback(&clamped);
+    };
+    if total_map_len == 0 {
+        return Vec::new();
+    }
+
+    // SAFETY: `file` is a valid readable regular file and `map_off` is page-aligned.
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            total_map_len,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            map_off,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return push_clamped_fallback(&clamped);
+    }
+
+    let total_pages = total_map_len.div_ceil(page_size as usize);
+    let mut resident = vec![0u8; total_pages];
+    // SAFETY: `ptr..ptr+total_map_len` is a valid mapping and `resident` has `ceil(total_map_len/page_size)` bytes.
+    let rc = unsafe { libc::mincore(ptr, total_map_len, resident.as_mut_ptr()) };
+    unsafe {
+        let _ = libc::munmap(ptr, total_map_len);
+    }
+    if rc != 0 {
+        return push_clamped_fallback(&clamped);
+    }
+
+    let mut cold_runs: Vec<HotRun> = Vec::new();
+    for &(start, clamped_end) in &clamped {
+        let run_map_start = start & page_mask;
+        let run_map_len = (clamped_end - run_map_start) as usize;
+        let base_page = ((run_map_start - min_map_start) / page_size) as usize;
+        let num_pages = run_map_len.div_ceil(page_size as usize);
+
         let mut run_start: Option<u64> = None;
         let mut run_len = 0u64;
-        for (page_idx, &flag) in resident.iter().enumerate() {
-            let page_off = map_start.saturating_add((page_idx as u64).saturating_mul(page_size));
+        for (page_idx, &flag) in resident[base_page..base_page + num_pages].iter().enumerate() {
+            let page_off =
+                run_map_start.saturating_add((page_idx as u64).saturating_mul(page_size));
             if (flag & 1) == 0 && page_off < clamped_end {
                 let page_bytes = clamped_end.saturating_sub(page_off).min(page_size);
                 if run_start.is_none() {
@@ -413,11 +441,11 @@ pub fn prepare_and_warm_cache(
 
     set_rt_ioprio_best_effort();
     let mut buf = vec![0u8; PREAD_CHUNK_BYTES];
-    for (path, cold) in side_cold {
-        pread_ranges(&path, &cold, &mut buf);
-    }
     if !exe_cold.is_empty() {
         pread_ranges(&cached_exe, &exe_cold, &mut buf);
+    }
+    for (path, cold) in side_cold {
+        pread_ranges(&path, &cold, &mut buf);
     }
     Ok(cached_exe)
 }
@@ -564,11 +592,19 @@ mod tests {
             "Expected freshly written pages to be resident, got {warm:?}"
         );
 
+        let multi = [
+            (96 * 1024, 16 * 1024),
+            (8 * 1024, 16 * 1024),
+            (0, 0),
+            (payload.len() as u64 + 4096, 4096),
+        ];
+        assert!(non_resident_ranges(&path, &multi).is_empty());
+
         let file = File::open(&path)?;
         unsafe {
             let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
         }
-        let after = non_resident_ranges(&path, &[(0, payload.len() as u64)]);
+        let after = non_resident_ranges(&path, &multi);
         for &(offset, len) in &after {
             assert!(offset.saturating_add(len) <= payload.len() as u64);
             assert!(len > 0);

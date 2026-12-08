@@ -3,7 +3,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ImagingError;
-use crate::parallel::stripe_workers;
+use crate::parallel::{run_stripes, stripe_workers};
+use crate::pool::PixelBufferPool;
 
 #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
 unsafe extern "C" {
@@ -103,6 +104,7 @@ pub fn luma_a8_row_to_gray(dst: &mut [u8], src: &[u8]) {
 fn convert_packed_with_cancel<const BPP: usize, E>(
     src: &[u8],
     pixel_count: usize,
+    pool: Option<&PixelBufferPool>,
     mut check_cancel: impl FnMut() -> Result<(), E>,
     convert_chunk: fn(&mut [u8], &[u8]),
 ) -> Result<Vec<u8>, Result<ImagingError, E>> {
@@ -113,7 +115,10 @@ fn convert_packed_with_cancel<const BPP: usize, E>(
         return Err(Ok(ImagingError::InvalidBuffer));
     }
     check_cancel().map_err(Err)?;
-    let mut out = vec![0u8; pixel_count];
+    let mut out = match pool {
+        Some(p) => p.take_overwrite(pixel_count),
+        None => vec![0u8; pixel_count],
+    };
     let src_active = &src[..needed];
     let chunks_total = pixel_count.div_ceil(CANCEL_CHUNK);
     let workers = stripe_workers(pixel_count, chunks_total);
@@ -122,10 +127,20 @@ fn convert_packed_with_cancel<const BPP: usize, E>(
             .chunks(CANCEL_CHUNK * BPP)
             .zip(out.chunks_mut(CANCEL_CHUNK))
         {
-            check_cancel().map_err(Err)?;
+            if let Err(err) = check_cancel() {
+                if let Some(p) = pool {
+                    p.recycle(out);
+                }
+                return Err(Err(err));
+            }
             convert_chunk(d, s);
         }
-        check_cancel().map_err(Err)?;
+        if let Err(err) = check_cancel() {
+            if let Some(p) = pool {
+                p.recycle(out);
+            }
+            return Err(Err(err));
+        }
         return Ok(out);
     }
 
@@ -134,7 +149,7 @@ fn convert_packed_with_cancel<const BPP: usize, E>(
     let cancelled = AtomicBool::new(false);
     let mut first_err: Option<E> = None;
 
-    std::thread::scope(|scope| {
+    {
         let mut rem_src = src_active;
         let mut rem_out = out.as_mut_slice();
         let take0 = stripe_pixels.min(rem_out.len());
@@ -143,14 +158,33 @@ fn convert_packed_with_cancel<const BPP: usize, E>(
         rem_src = rest_s;
         rem_out = rest_d;
 
+        let mut worker_stripes: Vec<(&[u8], &mut [u8])> = Vec::with_capacity(workers - 1);
         while !rem_out.is_empty() {
             let take = stripe_pixels.min(rem_out.len());
             let (si, next_s) = rem_src.split_at(take * BPP);
             let (di, next_d) = rem_out.split_at_mut(take);
             rem_src = next_s;
             rem_out = next_d;
-            let cancel_flag = &cancelled;
-            scope.spawn(move || {
+            worker_stripes.push((si, di));
+        }
+
+        let cancel_flag = &cancelled;
+        run_stripes(
+            &mut worker_stripes,
+            || {
+                for (s, d) in s0
+                    .chunks(CANCEL_CHUNK * BPP)
+                    .zip(d0.chunks_mut(CANCEL_CHUNK))
+                {
+                    if let Err(err) = check_cancel() {
+                        cancelled.store(true, Ordering::Relaxed);
+                        first_err = Some(err);
+                        break;
+                    }
+                    convert_chunk(d, s);
+                }
+            },
+            |_, (si, di)| {
                 for (s, d) in si
                     .chunks(CANCEL_CHUNK * BPP)
                     .zip(di.chunks_mut(CANCEL_CHUNK))
@@ -160,26 +194,22 @@ fn convert_packed_with_cancel<const BPP: usize, E>(
                     }
                     convert_chunk(d, s);
                 }
-            });
-        }
-
-        for (s, d) in s0
-            .chunks(CANCEL_CHUNK * BPP)
-            .zip(d0.chunks_mut(CANCEL_CHUNK))
-        {
-            if let Err(err) = check_cancel() {
-                cancelled.store(true, Ordering::Relaxed);
-                first_err = Some(err);
-                break;
-            }
-            convert_chunk(d, s);
-        }
-    });
+            },
+        );
+    }
 
     if let Some(err) = first_err {
+        if let Some(p) = pool {
+            p.recycle(out);
+        }
         return Err(Err(err));
     }
-    check_cancel().map_err(Err)?;
+    if let Err(err) = check_cancel() {
+        if let Some(p) = pool {
+            p.recycle(out);
+        }
+        return Err(Err(err));
+    }
     Ok(out)
 }
 
@@ -190,7 +220,18 @@ pub fn rgb8_to_gray_with_cancel<E>(
     pixel_count: usize,
     check_cancel: impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<u8>, Result<ImagingError, E>> {
-    convert_packed_with_cancel::<3, E>(src, pixel_count, check_cancel, rgb8_row_to_gray)
+    convert_packed_with_cancel::<3, E>(src, pixel_count, None, check_cancel, rgb8_row_to_gray)
+}
+
+/// Convert packed RGB8 bytes (`3 * pixel_count`) to Gray8, renting the output
+/// buffer from `pool` via [`PixelBufferPool::take_overwrite`].
+pub fn rgb8_to_gray_with_cancel_pooled<E>(
+    src: &[u8],
+    pixel_count: usize,
+    pool: Option<&PixelBufferPool>,
+    check_cancel: impl FnMut() -> Result<(), E>,
+) -> Result<Vec<u8>, Result<ImagingError, E>> {
+    convert_packed_with_cancel::<3, E>(src, pixel_count, pool, check_cancel, rgb8_row_to_gray)
 }
 
 /// Convert packed RGBA8 bytes (`4 * pixel_count`) to white-composited Gray8
@@ -200,7 +241,18 @@ pub fn rgba8_to_gray_with_cancel<E>(
     pixel_count: usize,
     check_cancel: impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<u8>, Result<ImagingError, E>> {
-    convert_packed_with_cancel::<4, E>(src, pixel_count, check_cancel, rgba8_row_to_gray)
+    convert_packed_with_cancel::<4, E>(src, pixel_count, None, check_cancel, rgba8_row_to_gray)
+}
+
+/// Convert packed RGBA8 bytes (`4 * pixel_count`) to white-composited Gray8,
+/// renting the output buffer from `pool` via [`PixelBufferPool::take_overwrite`].
+pub fn rgba8_to_gray_with_cancel_pooled<E>(
+    src: &[u8],
+    pixel_count: usize,
+    pool: Option<&PixelBufferPool>,
+    check_cancel: impl FnMut() -> Result<(), E>,
+) -> Result<Vec<u8>, Result<ImagingError, E>> {
+    convert_packed_with_cancel::<4, E>(src, pixel_count, pool, check_cancel, rgba8_row_to_gray)
 }
 
 /// Convert packed LumaA8 bytes (`2 * pixel_count`) to white-composited Gray8
@@ -210,7 +262,18 @@ pub fn luma_a8_to_gray_with_cancel<E>(
     pixel_count: usize,
     check_cancel: impl FnMut() -> Result<(), E>,
 ) -> Result<Vec<u8>, Result<ImagingError, E>> {
-    convert_packed_with_cancel::<2, E>(src, pixel_count, check_cancel, luma_a8_row_to_gray)
+    convert_packed_with_cancel::<2, E>(src, pixel_count, None, check_cancel, luma_a8_row_to_gray)
+}
+
+/// Convert packed LumaA8 bytes (`2 * pixel_count`) to white-composited Gray8,
+/// renting the output buffer from `pool` via [`PixelBufferPool::take_overwrite`].
+pub fn luma_a8_to_gray_with_cancel_pooled<E>(
+    src: &[u8],
+    pixel_count: usize,
+    pool: Option<&PixelBufferPool>,
+    check_cancel: impl FnMut() -> Result<(), E>,
+) -> Result<Vec<u8>, Result<ImagingError, E>> {
+    convert_packed_with_cancel::<2, E>(src, pixel_count, pool, check_cancel, luma_a8_row_to_gray)
 }
 
 /// Convert packed RGB8 pixels to Gray8 using the exact `image` 0.25 formula
@@ -259,11 +322,20 @@ pub fn gray8_to_rgb8_into(dst: &mut [u8], src: &[u8]) {
 
 /// Allocate and expand a Gray8 buffer into packed RGB8 (`3 * src.len()` bytes).
 pub fn gray8_to_rgb8(src: &[u8]) -> Vec<u8> {
+    gray8_to_rgb8_pooled(src, None)
+}
+
+/// Expand a Gray8 buffer into packed RGB8 (`3 * src.len()` bytes), optionally
+/// renting the output buffer from `pool` via [`PixelBufferPool::take_overwrite`].
+pub fn gray8_to_rgb8_pooled(src: &[u8], pool: Option<&PixelBufferPool>) -> Vec<u8> {
     let total = src
         .len()
         .checked_mul(3)
         .expect("gray8_to_rgb8 output length overflow");
-    let mut out = vec![0u8; total];
+    let mut out = match pool {
+        Some(p) => p.take_overwrite(total),
+        None => vec![0u8; total],
+    };
     gray8_to_rgb8_into(&mut out, src);
     out
 }
@@ -387,5 +459,25 @@ mod tests {
         assert_eq!(find_last_below(&row, 200), 39);
         assert_eq!(find_first_below(&row, 150), 39);
         assert_eq!(find_last_below(&row, 150), 39);
+
+        // Pooled overwrite reuse for rgb8_to_gray and gray8_to_rgb8.
+        let pool = PixelBufferPool::new(4, 1024 * 1024, 1);
+        let seed = pool.take_filled(n, 0xCC);
+        let ptr = seed.as_ptr();
+        pool.recycle(seed);
+        let pooled_gray =
+            rgb8_to_gray_with_cancel_pooled::<()>(&rgb_src, n, Some(&pool), || Ok(())).unwrap();
+        assert_eq!(pooled_gray.as_ptr(), ptr);
+        assert_eq!(
+            pooled_gray,
+            rgb8_to_gray_with_cancel::<()>(&rgb_src, n, || Ok(())).unwrap()
+        );
+
+        let seed_rgb = pool.take_filled(n * 3, 0xAA);
+        let rgb_ptr = seed_rgb.as_ptr();
+        pool.recycle(seed_rgb);
+        let pooled_rgb = gray8_to_rgb8_pooled(&gray, Some(&pool));
+        assert_eq!(pooled_rgb.as_ptr(), rgb_ptr);
+        assert_eq!(pooled_rgb, rgb);
     }
 }

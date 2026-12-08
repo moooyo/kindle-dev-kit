@@ -276,23 +276,38 @@ fn decode_utf8(
     max_output_bytes: usize,
     strict: bool,
 ) -> Result<String, ArchiveGuardError> {
-    if strict {
-        if bytes.len() > max_output_bytes {
-            return Err(ArchiveGuardError::OutputTooLarge {
-                limit: max_output_bytes,
-            });
+    // Lossy UTF-8 decoding never shrinks byte length (each invalid maximal
+    // subpart of 1..=3 bytes expands to the 3-byte U+FFFD replacement), so
+    // inputs exceeding `max_output_bytes` can be rejected before allocating.
+    if bytes.len() > max_output_bytes {
+        return Err(ArchiveGuardError::OutputTooLarge {
+            limit: max_output_bytes,
+        });
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Ok(text.to_owned()),
+        Err(_) if strict => Err(ArchiveGuardError::InvalidTextEncoding),
+        Err(_) => {
+            let mut out = String::with_capacity(bytes.len());
+            for chunk in bytes.utf8_chunks() {
+                let valid = chunk.valid();
+                let replacement_len = if chunk.invalid().is_empty() {
+                    0
+                } else {
+                    char::REPLACEMENT_CHARACTER.len_utf8()
+                };
+                if valid.len().saturating_add(replacement_len) > max_output_bytes - out.len() {
+                    return Err(ArchiveGuardError::OutputTooLarge {
+                        limit: max_output_bytes,
+                    });
+                }
+                out.push_str(valid);
+                if replacement_len != 0 {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                }
+            }
+            Ok(out)
         }
-        let text =
-            std::str::from_utf8(bytes).map_err(|_| ArchiveGuardError::InvalidTextEncoding)?;
-        Ok(text.to_owned())
-    } else {
-        let text = String::from_utf8_lossy(bytes);
-        if text.len() > max_output_bytes {
-            return Err(ArchiveGuardError::OutputTooLarge {
-                limit: max_output_bytes,
-            });
-        }
-        Ok(text.into_owned())
     }
 }
 
@@ -312,14 +327,14 @@ fn decode_utf16(
             u16::from_be_bytes([pair[0], pair[1]])
         }
     });
-    let mut out = String::new();
+    let mut out = String::with_capacity(bytes.len().min(max_output_bytes));
     for decoded in std::char::decode_utf16(units) {
         let ch = match decoded {
             Ok(c) => c,
             Err(_) if strict => return Err(ArchiveGuardError::InvalidTextEncoding),
             Err(_) => char::REPLACEMENT_CHARACTER,
         };
-        if out.len() + ch.len_utf8() > max_output_bytes {
+        if ch.len_utf8() > max_output_bytes - out.len() {
             return Err(ArchiveGuardError::OutputTooLarge {
                 limit: max_output_bytes,
             });
@@ -327,7 +342,7 @@ fn decode_utf16(
         out.push(ch);
     }
     if !strict && bytes.len() % 2 != 0 {
-        if out.len() + char::REPLACEMENT_CHARACTER.len_utf8() > max_output_bytes {
+        if char::REPLACEMENT_CHARACTER.len_utf8() > max_output_bytes - out.len() {
             return Err(ArchiveGuardError::OutputTooLarge {
                 limit: max_output_bytes,
             });
@@ -401,5 +416,16 @@ mod tests {
             Err(ArchiveGuardError::InvalidTextEncoding)
         );
         assert_eq!(decode_text_with_bom(&[0xFF, 0xFE, 0x41], 16, false).unwrap(), "\u{FFFD}");
+
+        // Lossy UTF-8 replaces invalid bytes and enforces max_output_bytes on both raw and expanded size.
+        assert_eq!(decode_text_with_bom(b"a\xFFb", 16, false).unwrap(), "a\u{FFFD}b");
+        assert_eq!(
+            decode_text_with_bom(b"a\xFFb", 4, false),
+            Err(ArchiveGuardError::OutputTooLarge { limit: 4 })
+        );
+        assert_eq!(
+            decode_text_with_bom(b"abcdef", 4, false),
+            Err(ArchiveGuardError::OutputTooLarge { limit: 4 })
+        );
     }
 }

@@ -220,12 +220,14 @@ enum {
 typedef uint8_t *(*kindle_alloc_gray_fn)(void *ctx, uint32_t width, uint32_t height);
 typedef int (*kindle_cancel_fn)(void *ctx);
 
-int kindle_turbo_jpeg_decode_gray(
+int kindle_turbo_jpeg_decode_gray_scaled(
     const uint8_t *src,
     size_t src_len,
     uint32_t max_w,
     uint32_t max_h,
     uint64_t max_pixels,
+    uint32_t target_w,
+    uint32_t target_h,
     int reader_luma,
     kindle_alloc_gray_fn alloc_cb,
     void *alloc_ctx,
@@ -291,6 +293,21 @@ int kindle_turbo_jpeg_decode_gray(
     const int direct_gray = (cinfo.jpeg_color_space == JCS_GRAYSCALE) ||
                             (reader_luma && cinfo.jpeg_color_space == JCS_YCbCr);
     cinfo.out_color_space = direct_gray ? JCS_GRAYSCALE : JCS_RGB;
+
+    /* Optional DCT-domain prescaling: pick the smallest scale_num/8 fraction
+     * (1/8 .. 8/8) whose exact libjpeg-turbo output dimensions still cover
+     * (target_w, target_h). Never upscale beyond 8/8. */
+    if (target_w > 0 && target_h > 0 && width > target_w && height > target_h) {
+        cinfo.scale_denom = 8;
+        for (unsigned int num = 1; num <= 8; ++num) {
+            cinfo.scale_num = num;
+            jpeg_calc_output_dimensions(&cinfo);
+            if ((uint32_t)cinfo.output_width >= target_w &&
+                (uint32_t)cinfo.output_height >= target_h) {
+                break;
+            }
+        }
+    }
 
     jpeg_start_decompress(&cinfo);
 
@@ -372,4 +389,32 @@ int kindle_turbo_jpeg_decode_gray(
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
     return KINDLE_TJ_OK;
+}
+
+int kindle_turbo_jpeg_decode_gray(
+    const uint8_t *src,
+    size_t src_len,
+    uint32_t max_w,
+    uint32_t max_h,
+    uint64_t max_pixels,
+    int reader_luma,
+    kindle_alloc_gray_fn alloc_cb,
+    void *alloc_ctx,
+    kindle_cancel_fn cancel_cb,
+    void *cancel_ctx
+) {
+    return kindle_turbo_jpeg_decode_gray_scaled(
+        src,
+        src_len,
+        max_w,
+        max_h,
+        max_pixels,
+        0,
+        0,
+        reader_luma,
+        alloc_cb,
+        alloc_ctx,
+        cancel_cb,
+        cancel_ctx
+    );
 }

@@ -12,6 +12,8 @@ use std::io::Cursor;
 
 use image_webp::WebPDecoder;
 
+use crate::pool::PixelBufferPool;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WebpDecodeError {
     DimensionLimit,
@@ -41,6 +43,19 @@ pub fn decode_webp_direct_luma(
     max_height: usize,
     max_bytes: usize,
 ) -> Result<Option<(u32, u32, Vec<u8>)>, WebpDecodeError> {
+    decode_webp_direct_luma_pooled(bytes, max_width, max_height, max_bytes, None)
+}
+
+/// Decode a WebP image directly into a tightly packed Gray8 buffer
+/// `(width, height, pixels)`, optionally renting the output buffer from `pool`
+/// via [`PixelBufferPool::take_overwrite`].
+pub fn decode_webp_direct_luma_pooled(
+    bytes: &[u8],
+    max_width: usize,
+    max_height: usize,
+    max_bytes: usize,
+    pool: Option<&PixelBufferPool>,
+) -> Result<Option<(u32, u32, Vec<u8>)>, WebpDecodeError> {
     if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return Ok(None);
     }
@@ -60,10 +75,16 @@ pub fn decode_webp_direct_luma(
     }
     decoder.set_memory_limit(max_bytes.saturating_mul(4).max(16 * 1024 * 1024));
 
-    let mut pixels = vec![0u8; pixel_count];
-    decoder
-        .read_luma_image(&mut pixels)
-        .map_err(|e| WebpDecodeError::Decode(e.to_string()))?;
+    let mut pixels = match pool {
+        Some(p) => p.take_overwrite(pixel_count),
+        None => vec![0u8; pixel_count],
+    };
+    if let Err(e) = decoder.read_luma_image(&mut pixels) {
+        if let Some(p) = pool {
+            p.recycle(pixels);
+        }
+        return Err(WebpDecodeError::Decode(e.to_string()));
+    }
 
     Ok(Some((width, height, pixels)))
 }
@@ -98,5 +119,16 @@ mod tests {
             let expected = ((54u32 * px[0] as u32 + 183u32 * px[1] as u32 + 19u32 * px[2] as u32 + 128) >> 8) as u8;
             assert_eq!(y, expected);
         }
+
+        let pool = PixelBufferPool::new(2, 1024, 1);
+        let seed = pool.take_filled(4, 0xCC);
+        let ptr = seed.as_ptr();
+        pool.recycle(seed);
+        let (pw, ph, pluma) = decode_webp_direct_luma_pooled(&encoded, 16, 16, 1024, Some(&pool))
+            .unwrap()
+            .unwrap();
+        assert_eq!((pw, ph), (2, 2));
+        assert_eq!(pluma.as_ptr(), ptr);
+        assert_eq!(pluma, luma);
     }
 }

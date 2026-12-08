@@ -121,7 +121,7 @@ int main(void) {
         }
     }
 
-    /* 3. Margin scanner & gray8->rgb8 */
+    /* 3. Margin scanner & gray8->rgb8 (short, 64-byte boundaries, and edge thresholds) */
     uint8_t line[37];
     memset(line, 250, sizeof(line));
     assert(kindle_neon_find_first_below(line, 37, 240) == 37);
@@ -130,6 +130,30 @@ int main(void) {
     line[31] = 120;
     assert(kindle_neon_find_first_below(line, 37, 240) == 5);
     assert(kindle_neon_find_last_below(line, 37, 240) == 31);
+    {
+        uint8_t wide[259];
+        memset(wide, 250, sizeof(wide));
+        assert(kindle_neon_find_first_below(wide, sizeof(wide), 240) == sizeof(wide));
+        assert(kindle_neon_find_last_below(wide, sizeof(wide), 240) == sizeof(wide));
+        assert(kindle_neon_find_first_below(wide, sizeof(wide), 0) == sizeof(wide));
+        assert(kindle_neon_find_last_below(wide, sizeof(wide), 0) == sizeof(wide));
+        assert(kindle_neon_find_first_below(wide, sizeof(wide), 255) == 0);
+        assert(kindle_neon_find_last_below(wide, sizeof(wide), 255) == sizeof(wide) - 1);
+        const size_t probes[] = {0, 15, 16, 63, 64, 65, 127, 128, 191, 192, 255, 258};
+        for (size_t p = 0; p < sizeof(probes) / sizeof(probes[0]); ++p) {
+            memset(wide, 250, sizeof(wide));
+            wide[probes[p]] = 180;
+            assert(kindle_neon_find_first_below(wide, sizeof(wide), 240) == probes[p]);
+            assert(kindle_neon_find_last_below(wide, sizeof(wide), 240) == probes[p]);
+        }
+        memset(wide, 250, sizeof(wide));
+        wide[63] = 200;
+        wide[192] = 100;
+        assert(kindle_neon_find_first_below(wide, sizeof(wide), 240) == 63);
+        assert(kindle_neon_find_last_below(wide, sizeof(wide), 240) == 192);
+        assert(kindle_neon_find_first_below(wide, sizeof(wide), 150) == 192);
+        assert(kindle_neon_find_last_below(wide, sizeof(wide), 150) == 192);
+    }
 
     uint8_t expanded[3 * 21];
     kindle_neon_gray8_to_rgb8(expanded, line, 21);
@@ -139,7 +163,7 @@ int main(void) {
         assert(expanded[3 * i + 2] == line[i]);
     }
 
-    /* 4. In-place 16-lane quantizer & Q8 Floyd-Steinberg parity */
+    /* 4. In-place & out-of-place 16-lane quantizer & Q8 Floyd-Steinberg parity */
     uint8_t qbuf[257];
     uint8_t thresh16[16];
     for (size_t i = 0; i < 16; ++i) thresh16[i] = (uint8_t)(1u + (i % 16u));
@@ -152,6 +176,31 @@ int main(void) {
         uint8_t lvl = (uint8_t)(q + (r >= thresh16[i & 15u] ? 1u : 0u));
         if (lvl > 15u) lvl = 15u;
         assert(qbuf[i] == (uint8_t)(lvl * 17u));
+    }
+    {
+        /* Exceed 255 * 16 = 4080 pixels to exercise outer accumulator flushing + odd tail. */
+        enum { QLEN = 4337 };
+        uint8_t qsrc[QLEN], qdst[QLEN];
+        for (size_t i = 0; i < QLEN; ++i) {
+            qsrc[i] = (uint8_t)((i * 37u + 13u) & 0xffu);
+        }
+        const uint8_t cutoffs[3] = {0u, 4u, 15u};
+        for (size_t ci = 0; ci < 3; ++ci) {
+            uint8_t cutoff = cutoffs[ci];
+            uint32_t dark = kindle_neon_quantize_row_with_thresholds(
+                qsrc, qdst, QLEN, thresh16, cutoff);
+            uint32_t expected_dark = 0;
+            for (size_t i = 0; i < QLEN; ++i) {
+                uint8_t v = qsrc[i];
+                uint8_t q = (uint8_t)(v / 17u);
+                uint8_t r = (uint8_t)(v % 17u);
+                uint8_t lvl = (uint8_t)(q + (r >= thresh16[i & 15u] ? 1u : 0u));
+                if (lvl > 15u) lvl = 15u;
+                assert(qdst[i] == (uint8_t)(lvl * 17u));
+                if (lvl <= cutoff) expected_dark += 1u;
+            }
+            assert(dark == expected_dark);
+        }
     }
 
     uint8_t fs[37 * 9];

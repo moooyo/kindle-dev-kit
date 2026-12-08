@@ -80,7 +80,7 @@ if [ ! -f "${STUB_DIR}/libdl.a" ]; then
 fi
 : > "${ORDER_FILE}"
 
-export RUSTFLAGS="-C target-feature=+neon -C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-L${STUB_DIR} -C link-arg=-T${RODATA_SCRIPT} -C link-arg=--symbol-ordering-file=${ORDER_FILE} -C link-arg=--no-warn-symbol-ordering -C link-arg=--Map=${MAP_FILE} ${KINDLE_EXTRA_RUSTFLAGS:-}"
+export RUSTFLAGS="-C target-feature=+neon -C linker=rust-lld -C linker-flavor=ld.lld -C link-arg=-L${STUB_DIR} -C link-arg=-T${RODATA_SCRIPT} -C link-arg=--icf=safe -C link-arg=--symbol-ordering-file=${ORDER_FILE} -C link-arg=--no-warn-symbol-ordering -C link-arg=--Map=${MAP_FILE} ${KINDLE_EXTRA_RUSTFLAGS:-}"
 
 run_cargo_zigbuild
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -93,6 +94,12 @@ class LinkerToolsTests(unittest.TestCase):
                     "sqlite3_open_v2",
                 ],
             )
+
+    def test_build_ordered_sh_enables_icf_safe_and_passes_syntax_check(self) -> None:
+        script_path = Path(__file__).resolve().parents[1] / "build-ordered.sh"
+        subprocess.run(["sh", "-n", str(script_path)], check=True)
+        content = script_path.read_text(encoding="utf-8")
+        self.assertIn("-C link-arg=--icf=safe", content)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ pub(crate) struct LivePortrait {
     paused: bool,
     source_failed: bool,
     unsafe_layout: bool,
+    pending_observation: bool,
     desired_holding: Option<NativePortraitOrientation>,
     presentation: Option<PortraitPresentation>,
 }
@@ -31,6 +32,7 @@ impl LivePortrait {
             paused: false,
             source_failed: false,
             unsafe_layout: false,
+            pending_observation: binding.is_some(),
             desired_holding: binding.map(|value| value.calibration.holding),
             presentation: binding.map(|value| PortraitPresentation {
                 holding: value.calibration.holding,
@@ -58,6 +60,7 @@ impl LivePortrait {
         self.observer_attempted = false;
         self.source_failed = false;
         self.unsafe_layout = false;
+        self.pending_observation = binding.is_some();
         true
     }
 
@@ -71,6 +74,7 @@ impl LivePortrait {
         self.source_failed = false;
         // A fresh checked observation must precede the first resumed frame.
         self.unsafe_layout = !paused && self.binding.is_some();
+        self.pending_observation = self.unsafe_layout;
         true
     }
 
@@ -114,6 +118,7 @@ impl LivePortrait {
             self.desired_holding = Some(holding);
         }
         self.observer = Some(observer);
+        self.pending_observation = true;
         Ok(true)
     }
 
@@ -143,12 +148,31 @@ impl LivePortrait {
         if let Some(holding) = observer.current_pose() {
             self.desired_holding = Some(holding);
         }
+        self.pending_observation = true;
         Ok(())
     }
 
     pub(crate) fn fail_source(&mut self) {
         self.source_failed = true;
+        self.pending_observation = false;
         self.retire_observer();
+    }
+
+    /// Returns `true` when the active calibrated portrait state requires a
+    /// fresh `/dev/fb0` GETVAR/GETFIX check (startup, resume, calibration
+    /// change, sensor event batch, or pending holding reconciliation).
+    /// Ordinary wakeups (touch, timers, wakeup pipe) skip redundant ioctls
+    /// once presentation is settled.
+    pub(crate) fn needs_framebuffer_observation(&self) -> bool {
+        if self.binding.is_none() || self.paused || self.source_failed {
+            return false;
+        }
+        self.pending_observation
+            || self.unsafe_layout
+            || self.presentation.is_none()
+            || self
+                .desired_holding
+                .is_some_and(|holding| self.presentation.is_none_or(|p| p.holding != holding))
     }
 
     /// Reuse the mapping only after fresh layout-checked read-only GET ioctls.
@@ -186,6 +210,7 @@ impl LivePortrait {
                 let changed = self.presentation != Some(presentation) || self.unsafe_layout;
                 self.presentation = Some(presentation);
                 self.unsafe_layout = false;
+                self.pending_observation = false;
                 Ok(changed)
             }
             Err(error) => {
@@ -322,5 +347,127 @@ mod tests {
                 )))
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn settled_ordinary_wakeups_skip_redundant_framebuffer_observation() {
+        use std::cell::Cell;
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        use std::rc::Rc;
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct RawEvent {
+            seconds: libc::c_ulong,
+            microseconds: libc::c_ulong,
+            kind: u16,
+            code: u16,
+            value: i32,
+        }
+
+        let mut fds = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        let (reader, mut writer) = unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) };
+        let raw_pose = Rc::new(Cell::new(15i32));
+        let raw_pose_query = raw_pose.clone();
+
+        let mut portrait = runtime();
+        portrait.observer_attempted = true;
+        portrait.observer_generation = 1;
+        portrait.observer = Some(NativePortraitObserver::from_test_file(
+            reader,
+            Some(NativePortraitOrientation::Up),
+            move |_| Ok(raw_pose_query.get()),
+        ));
+
+        // Initial calibrated state needs one framebuffer observation before settling.
+        assert!(portrait.needs_framebuffer_observation());
+        let mut observe_calls = 0usize;
+        let run_if_needed = |portrait: &mut LivePortrait, rotation: u32, calls: &mut usize| {
+            if !portrait.needs_framebuffer_observation() {
+                return Ok(false);
+            }
+            portrait.observe_framebuffer_with(|_| {
+                *calls += 1;
+                Ok(NativeFramebufferObservation::for_test_rotation(rotation))
+            })
+        };
+        assert!(!run_if_needed(&mut portrait, 1, &mut observe_calls).unwrap());
+        assert_eq!(observe_calls, 1);
+        assert!(!portrait.needs_framebuffer_observation());
+
+        // Ordinary touch/timer/wakeup cycles while settled must not issue /dev/fb0 ioctls.
+        for _ in 0..10 {
+            assert!(!run_if_needed(&mut portrait, 1, &mut observe_calls).unwrap());
+        }
+        assert_eq!(observe_calls, 1);
+
+        // Even a duplicate pose event batch from the sensor triggers a fresh scanout check.
+        let write_ev = |w: &mut File, events: &[RawEvent]| {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(events.as_ptr().cast::<u8>(), std::mem::size_of_val(events))
+            };
+            w.write_all(bytes).unwrap();
+        };
+        write_ev(
+            &mut writer,
+            &[
+                RawEvent { kind: 3, code: 0x18, value: 15, ..Default::default() },
+                RawEvent { kind: 0, code: 0, value: 0, ..Default::default() },
+            ],
+        );
+        let generation = portrait.poll_snapshot().1;
+        portrait.poll(generation).unwrap();
+        assert!(portrait.needs_framebuffer_observation());
+        assert!(!run_if_needed(&mut portrait, 1, &mut observe_calls).unwrap());
+        assert_eq!(observe_calls, 2);
+        assert!(!portrait.needs_framebuffer_observation());
+
+        // A changed pose event observes and applies the new holding orientation.
+        raw_pose.set(16);
+        write_ev(
+            &mut writer,
+            &[
+                RawEvent { kind: 3, code: 0x18, value: 16, ..Default::default() },
+                RawEvent { kind: 0, code: 0, value: 0, ..Default::default() },
+            ],
+        );
+        portrait.poll(generation).unwrap();
+        assert!(portrait.needs_framebuffer_observation());
+        assert!(run_if_needed(&mut portrait, 1, &mut observe_calls).unwrap());
+        assert_eq!(observe_calls, 3);
+        assert_eq!(portrait.render_offset(0), 180);
+        assert!(!portrait.needs_framebuffer_observation());
+
+        // Pause -> resume marks unsafe_layout / pending_observation and re-observes.
+        portrait.set_paused(true);
+        assert!(!portrait.needs_framebuffer_observation());
+        portrait.set_paused(false);
+        assert!(portrait.is_blocked());
+        assert!(portrait.needs_framebuffer_observation());
+        assert!(run_if_needed(&mut portrait, 3, &mut observe_calls).unwrap());
+        assert_eq!(observe_calls, 4);
+        assert!(!portrait.is_blocked());
+        assert!(!portrait.needs_framebuffer_observation());
+        assert_eq!(portrait.render_offset(0), 0);
+
+        // New binding revision requires fresh observation before settling again.
+        let new_binding = Some(NativePortraitBinding {
+            calibration: NativePortraitCalibration {
+                holding: NativePortraitOrientation::Up,
+                scanout: NativePortraitOrientation::Up,
+                raw_rotation: 1,
+            },
+            framebuffer: NativeFramebufferObservation::for_test_rotation(1),
+        });
+        assert!(portrait.synchronize_binding(new_binding, 2));
+        assert!(portrait.needs_framebuffer_observation());
+        assert!(!run_if_needed(&mut portrait, 1, &mut observe_calls).unwrap());
+        assert_eq!(observe_calls, 5);
+        assert!(!portrait.needs_framebuffer_observation());
     }
 }

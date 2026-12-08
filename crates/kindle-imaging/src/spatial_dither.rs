@@ -6,11 +6,18 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ImagingError;
-use crate::parallel::stripe_workers;
+use crate::parallel::{run_stripes, stripe_workers};
 
 #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
 unsafe extern "C" {
     fn kindle_neon_quantize_row_in_place(row: *mut u8, len: usize, thresh16: *const u8);
+    fn kindle_neon_quantize_row_with_thresholds(
+        src: *const u8,
+        dst: *mut u8,
+        len: usize,
+        thresh16: *const u8,
+        dark_cutoff: u8,
+    ) -> u32;
     fn kindle_neon_floyd_steinberg_q8_span(
         row_seg: *mut u8,
         cur_seg: *const i16,
@@ -33,7 +40,7 @@ unsafe extern "C" {
     );
 }
 
-const WORK_BLOCK: usize = 256;
+const WORK_BLOCK: usize = 4096;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SpatialDither {
@@ -130,12 +137,60 @@ pub const BAYER8_THRESHOLDS: [u8; 64] = make_bayer8_thresholds();
 #[inline]
 pub fn quantize_row_with_thresholds(src: &[u8], dst: &mut [u8], thresh16: &[u8; 16]) -> u64 {
     debug_assert_eq!(src.len(), dst.len());
-    let mut dark = 0u64;
-    let mut src_blocks = src.chunks_exact(256);
-    let mut dst_blocks = dst.chunks_exact_mut(256);
-    for (sb, db) in (&mut src_blocks).zip(&mut dst_blocks) {
-        let mut dark_lanes = [0u8; 16];
-        for (sc, dc) in sb.chunks_exact(16).zip(db.chunks_exact_mut(16)) {
+    #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
+    {
+        const MAX_C_CHUNK: usize = 1 << 20; // Multiple of 16; keeps u32 dark count overflow-free.
+        let len = src.len().min(dst.len());
+        let mut dark = 0u64;
+        let mut offset = 0usize;
+        while offset < len {
+            let chunk = (len - offset).min(MAX_C_CHUNK);
+            // SAFETY: `src` and `dst` are non-overlapping slices with at least `offset + chunk`
+            // bytes, and `thresh16` has 16 bytes.
+            let count = unsafe {
+                kindle_neon_quantize_row_with_thresholds(
+                    src.as_ptr().add(offset),
+                    dst.as_mut_ptr().add(offset),
+                    chunk,
+                    thresh16.as_ptr(),
+                    4,
+                )
+            };
+            dark += u64::from(count);
+            offset += chunk;
+        }
+        return dark;
+    }
+    #[cfg(not(any(feature = "c-neon", feature = "c-neon-extern")))]
+    {
+        let mut dark = 0u64;
+        let mut src_blocks = src.chunks_exact(256);
+        let mut dst_blocks = dst.chunks_exact_mut(256);
+        for (sb, db) in (&mut src_blocks).zip(&mut dst_blocks) {
+            let mut dark_lanes = [0u8; 16];
+            for (sc, dc) in sb.chunks_exact(16).zip(db.chunks_exact_mut(16)) {
+                for i in 0..16 {
+                    let v = sc[i];
+                    let hi = v >> 4;
+                    let hi17 = (hi << 4) | hi;
+                    let under = u8::from(v < hi17);
+                    let q = hi - under;
+                    let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
+                    let lvl = q + u8::from(r >= thresh16[i]);
+                    dc[i] = (lvl << 4) | lvl;
+                    dark_lanes[i] += u8::from(lvl <= 4);
+                }
+            }
+            let mut block_sum = 0u32;
+            for &count in &dark_lanes {
+                block_sum += u32::from(count);
+            }
+            dark += u64::from(block_sum);
+        }
+        let mut src_chunks = src_blocks.remainder().chunks_exact(16);
+        let mut dst_chunks = dst_blocks.into_remainder().chunks_exact_mut(16);
+        let mut tail_lanes = [0u8; 16];
+        for (sc, dc) in (&mut src_chunks).zip(&mut dst_chunks) {
             for i in 0..16 {
                 let v = sc[i];
                 let hi = v >> 4;
@@ -145,52 +200,31 @@ pub fn quantize_row_with_thresholds(src: &[u8], dst: &mut [u8], thresh16: &[u8; 
                 let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
                 let lvl = q + u8::from(r >= thresh16[i]);
                 dc[i] = (lvl << 4) | lvl;
-                dark_lanes[i] += u8::from(lvl <= 4);
+                tail_lanes[i] += u8::from(lvl <= 4);
             }
         }
-        let mut block_sum = 0u32;
-        for &count in &dark_lanes {
-            block_sum += u32::from(count);
+        let mut tail_sum = 0u32;
+        for &count in &tail_lanes {
+            tail_sum += u32::from(count);
         }
-        dark += u64::from(block_sum);
-    }
-    let mut src_chunks = src_blocks.remainder().chunks_exact(16);
-    let mut dst_chunks = dst_blocks.into_remainder().chunks_exact_mut(16);
-    let mut tail_lanes = [0u8; 16];
-    for (sc, dc) in (&mut src_chunks).zip(&mut dst_chunks) {
-        for i in 0..16 {
-            let v = sc[i];
+        dark += u64::from(tail_sum);
+        for (i, (&v, d)) in src_chunks
+            .remainder()
+            .iter()
+            .zip(dst_chunks.into_remainder())
+            .enumerate()
+        {
             let hi = v >> 4;
             let hi17 = (hi << 4) | hi;
             let under = u8::from(v < hi17);
             let q = hi - under;
             let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
             let lvl = q + u8::from(r >= thresh16[i]);
-            dc[i] = (lvl << 4) | lvl;
-            tail_lanes[i] += u8::from(lvl <= 4);
+            *d = (lvl << 4) | lvl;
+            dark += u64::from(lvl <= 4);
         }
+        dark
     }
-    let mut tail_sum = 0u32;
-    for &count in &tail_lanes {
-        tail_sum += u32::from(count);
-    }
-    dark += u64::from(tail_sum);
-    for (i, (&v, d)) in src_chunks
-        .remainder()
-        .iter()
-        .zip(dst_chunks.into_remainder())
-        .enumerate()
-    {
-        let hi = v >> 4;
-        let hi17 = (hi << 4) | hi;
-        let under = u8::from(v < hi17);
-        let q = hi - under;
-        let r = v.wrapping_sub(hi17).wrapping_add(under * 17);
-        let lvl = q + u8::from(r >= thresh16[i]);
-        *d = (lvl << 4) | lvl;
-        dark += u64::from(lvl <= 4);
-    }
-    dark
 }
 
 /// In-place 16-lane division-free row quantizer matching [`BAYER8_TABLES`] and
@@ -327,32 +361,37 @@ pub fn apply_spatial_dither_with_cancel<E>(
                     (length.div_ceil(workers)).div_ceil(WORK_BLOCK) * WORK_BLOCK;
                 let cancelled = AtomicBool::new(false);
                 let mut first_err: Option<E> = None;
-                std::thread::scope(|scope| {
-                    let take0 = stripe_bytes.min(active.len());
-                    let (s0, mut rest) = active.split_at_mut(take0);
-                    while !rest.is_empty() {
-                        let take = stripe_bytes.min(rest.len());
-                        let (si, next_rest) = rest.split_at_mut(take);
-                        rest = next_rest;
-                        let cancel_flag = &cancelled;
-                        scope.spawn(move || {
-                            for chunk in si.chunks_mut(WORK_BLOCK) {
-                                if cancel_flag.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                quantize_row_in_place_with_thresholds(chunk, &OFF_THRESH16);
+                let take0 = stripe_bytes.min(active.len());
+                let (s0, mut rest) = active.split_at_mut(take0);
+                let mut worker_stripes: Vec<&mut [u8]> = Vec::with_capacity(workers - 1);
+                while !rest.is_empty() {
+                    let take = stripe_bytes.min(rest.len());
+                    let (si, next_rest) = rest.split_at_mut(take);
+                    rest = next_rest;
+                    worker_stripes.push(si);
+                }
+                let cancel_flag = &cancelled;
+                run_stripes(
+                    &mut worker_stripes,
+                    || {
+                        for chunk in s0.chunks_mut(WORK_BLOCK) {
+                            if let Err(err) = check_cancel() {
+                                cancelled.store(true, Ordering::Relaxed);
+                                first_err = Some(err);
+                                break;
                             }
-                        });
-                    }
-                    for chunk in s0.chunks_mut(WORK_BLOCK) {
-                        if let Err(err) = check_cancel() {
-                            cancelled.store(true, Ordering::Relaxed);
-                            first_err = Some(err);
-                            break;
+                            quantize_row_in_place_with_thresholds(chunk, &OFF_THRESH16);
                         }
-                        quantize_row_in_place_with_thresholds(chunk, &OFF_THRESH16);
-                    }
-                });
+                    },
+                    |_, si| {
+                        for chunk in si.chunks_mut(WORK_BLOCK) {
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            quantize_row_in_place_with_thresholds(chunk, &OFF_THRESH16);
+                        }
+                    },
+                );
                 if let Some(err) = first_err {
                     return Err(Err(err));
                 }
@@ -372,7 +411,7 @@ pub fn apply_spatial_dither_with_cancel<E>(
             if workers <= 1 {
                 for (y, row) in active.chunks_exact_mut(width).enumerate() {
                     let thresh = &row_thresh[y & 7];
-                    // `WORK_BLOCK` (256) is a multiple of 16 and 8, preserving exact Bayer phase.
+                    // `WORK_BLOCK` (4096) is a multiple of 16 and 8, preserving exact Bayer phase.
                     for chunk in row.chunks_mut(WORK_BLOCK) {
                         check_cancel().map_err(Err)?;
                         quantize_row_in_place_with_thresholds(chunk, thresh);
@@ -384,42 +423,47 @@ pub fn apply_spatial_dither_with_cancel<E>(
                 let stripe_bytes = stripe_rows * width;
                 let cancelled = AtomicBool::new(false);
                 let mut first_err: Option<E> = None;
-                std::thread::scope(|scope| {
-                    let take0 = stripe_bytes.min(active.len());
-                    let (s0, mut rest) = active.split_at_mut(take0);
-                    while !rest.is_empty() {
-                        let take = stripe_bytes.min(rest.len());
-                        let (si, next_rest) = rest.split_at_mut(take);
-                        rest = next_rest;
-                        let cancel_flag = &cancelled;
-                        let tables = row_thresh;
-                        scope.spawn(move || {
-                            for (y, row) in si.chunks_exact_mut(width).enumerate() {
-                                let thresh = &tables[y & 7];
-                                for chunk in row.chunks_mut(WORK_BLOCK) {
-                                    if cancel_flag.load(Ordering::Relaxed) {
-                                        return;
-                                    }
-                                    quantize_row_in_place_with_thresholds(chunk, thresh);
+                let take0 = stripe_bytes.min(active.len());
+                let (s0, mut rest) = active.split_at_mut(take0);
+                let mut worker_stripes: Vec<&mut [u8]> = Vec::with_capacity(workers - 1);
+                while !rest.is_empty() {
+                    let take = stripe_bytes.min(rest.len());
+                    let (si, next_rest) = rest.split_at_mut(take);
+                    rest = next_rest;
+                    worker_stripes.push(si);
+                }
+                let cancel_flag = &cancelled;
+                let tables = &row_thresh;
+                run_stripes(
+                    &mut worker_stripes,
+                    || {
+                        for (y, row) in s0.chunks_exact_mut(width).enumerate() {
+                            let thresh = &row_thresh[y & 7];
+                            for chunk in row.chunks_mut(WORK_BLOCK) {
+                                if let Err(err) = check_cancel() {
+                                    cancelled.store(true, Ordering::Relaxed);
+                                    first_err = Some(err);
+                                    break;
                                 }
+                                quantize_row_in_place_with_thresholds(chunk, thresh);
                             }
-                        });
-                    }
-                    for (y, row) in s0.chunks_exact_mut(width).enumerate() {
-                        let thresh = &row_thresh[y & 7];
-                        for chunk in row.chunks_mut(WORK_BLOCK) {
-                            if let Err(err) = check_cancel() {
-                                cancelled.store(true, Ordering::Relaxed);
-                                first_err = Some(err);
+                            if first_err.is_some() {
                                 break;
                             }
-                            quantize_row_in_place_with_thresholds(chunk, thresh);
                         }
-                        if first_err.is_some() {
-                            break;
+                    },
+                    |_, si| {
+                        for (y, row) in si.chunks_exact_mut(width).enumerate() {
+                            let thresh = &tables[y & 7];
+                            for chunk in row.chunks_mut(WORK_BLOCK) {
+                                if cancel_flag.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                quantize_row_in_place_with_thresholds(chunk, thresh);
+                            }
                         }
-                    }
-                });
+                    },
+                );
                 if let Some(err) = first_err {
                     return Err(Err(err));
                 }
@@ -794,7 +838,7 @@ mod tests {
             }
         }
 
-        for &(w, h) in &[(1, 1), (7, 5), (256, 4), (317, 29), (533, 17)] {
+        for &(w, h) in &[(1, 1), (7, 5), (256, 4), (317, 29), (533, 17), (4113, 3)] {
             let src: Vec<u8> = (0..w * h)
                 .map(|i| ((i * 73 + (i >> 3) * 19 + 5) & 0xff) as u8)
                 .collect();
@@ -818,21 +862,26 @@ mod tests {
             }
         }
 
-        // Wide-row cooperative cancellation must stop before pixel 2048 on check #4.
+        // Wide-row cooperative cancellation must stop before pixel `WORK_BLOCK * 2` on check #4.
         for algo in [
             SpatialDither::Off,
             SpatialDither::Bayer8,
             SpatialDither::FloydSteinberg,
         ] {
-            let mut pixels = vec![128u8; 4096 * 2];
+            let width = WORK_BLOCK * 4;
+            let mut pixels = vec![128u8; width * 2];
             let mut checks = 0usize;
-            let res = apply_spatial_dither_with_cancel(&mut pixels, 4096, 2, algo, || {
+            let res = apply_spatial_dither_with_cancel(&mut pixels, width, 2, algo, || {
                 checks += 1;
                 if checks >= 4 { Err("cancelled") } else { Ok(()) }
             });
             assert_eq!(res, Err(Err("cancelled")));
             assert_eq!(checks, 4);
-            assert_eq!(pixels[2048], 128, "wide-row cancel missed for {algo:?}");
+            assert_eq!(
+                pixels[WORK_BLOCK * 2],
+                128,
+                "wide-row cancel missed for {algo:?}"
+            );
         }
     }
 

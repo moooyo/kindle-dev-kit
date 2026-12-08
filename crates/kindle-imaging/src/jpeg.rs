@@ -13,6 +13,8 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
+use crate::pool::PixelBufferPool;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum JpegDecodeError {
     DimensionLimit,
@@ -43,6 +45,20 @@ pub fn decode_jpeg_direct_luma(
     max_width: usize,
     max_height: usize,
     max_bytes: usize,
+) -> Result<Option<(u32, u32, Vec<u8>)>, JpegDecodeError> {
+    decode_jpeg_direct_luma_pooled(bytes, max_width, max_height, max_bytes, None)
+}
+
+/// Decode a YCbCr or single-channel Luma JPEG directly into a tightly packed
+/// Gray8 buffer `(width, height, pixels)`, optionally renting the output buffer
+/// from `pool` via [`PixelBufferPool::take_overwrite`] to avoid redundant
+/// zero-fills.
+pub fn decode_jpeg_direct_luma_pooled(
+    bytes: &[u8],
+    max_width: usize,
+    max_height: usize,
+    max_bytes: usize,
+    pool: Option<&PixelBufferPool>,
 ) -> Result<Option<(u32, u32, Vec<u8>)>, JpegDecodeError> {
     if !bytes.starts_with(&[0xff, 0xd8]) {
         return Ok(None);
@@ -81,11 +97,20 @@ pub fn decode_jpeg_direct_luma(
         return Err(JpegDecodeError::AllocationLimit);
     }
 
-    let mut pixels = vec![0u8; expected_len];
-    decoder
-        .decode_into(&mut pixels)
-        .map_err(|e| JpegDecodeError::Decode(e.to_string()))?;
+    let mut pixels = match pool {
+        Some(p) => p.take_overwrite(expected_len),
+        None => vec![0u8; expected_len],
+    };
+    if let Err(e) = decoder.decode_into(&mut pixels) {
+        if let Some(p) = pool {
+            p.recycle(pixels);
+        }
+        return Err(JpegDecodeError::Decode(e.to_string()));
+    }
     if decoder.output_colorspace() != Some(ColorSpace::Luma) {
+        if let Some(p) = pool {
+            p.recycle(pixels);
+        }
         return Ok(None);
     }
     Ok(Some((width as u32, height as u32, pixels)))
@@ -203,5 +228,17 @@ mod tests {
             decode_jpeg_direct_luma(SAMPLE_GRAY_2X2_JPEG, 1, 64, 1024),
             Err(JpegDecodeError::DimensionLimit | JpegDecodeError::Decode(_))
         ));
+
+        let pool = PixelBufferPool::new(2, 1024, 1);
+        let seed = pool.take_filled(4, 0xCC);
+        let ptr = seed.as_ptr();
+        pool.recycle(seed);
+        let (pw, ph, ppix) =
+            decode_jpeg_direct_luma_pooled(SAMPLE_GRAY_2X2_JPEG, 64, 64, 1024, Some(&pool))
+                .unwrap()
+                .unwrap();
+        assert_eq!((pw, ph), (2, 2));
+        assert_eq!(ppix.as_ptr(), ptr);
+        assert_eq!(ppix, gpix);
     }
 }

@@ -150,6 +150,7 @@ bool kindle_power_observer_has_queued_mask(const struct kindle_power_observer *o
 
 bool kindle_power_observer_has_queued(const struct kindle_power_observer *obs) {
     if (!obs || !obs->connected) return false;
+    if (obs->dbus.read_pos < obs->dbus.read_len) return true;
     return kindle_power_observer_has_queued_mask(obs, obs->event_mask);
 }
 
@@ -175,9 +176,13 @@ int kindle_power_observer_poll(struct kindle_power_observer *obs,
         } else if (timeout_ms > 0) {
             uint64_t now = kindle_dbus_monotonic_ms();
             if (now == UINT64_MAX) return -1;
-            if (now >= deadline) return 0;
-            uint64_t diff = deadline - now;
-            step_timeout = diff > (uint64_t)INT_MAX ? INT_MAX : (int)diff;
+            if (now >= deadline) {
+                if (!kindle_dbus_has_buffered_data(&obs->dbus)) return 0;
+                step_timeout = 0;
+            } else {
+                uint64_t diff = deadline - now;
+                step_timeout = diff > (uint64_t)INT_MAX ? INT_MAX : (int)diff;
+            }
         }
 
         struct kindle_dbus_signal sig;

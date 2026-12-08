@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ImagingError;
-use crate::parallel::stripe_workers;
+use crate::parallel::{run_stripes, stripe_workers};
 
 #[cfg(any(feature = "c-neon", feature = "c-neon-extern"))]
 unsafe extern "C" {
@@ -185,9 +185,10 @@ pub fn resize_gray_with_cancel<E>(
     let cancelled = AtomicBool::new(false);
     let mut first_err: Option<E> = None;
 
-    std::thread::scope(|scope| {
+    {
         let rows0 = stripe_rows.min(dst_height as usize);
         let (out0, mut rest_out) = output.split_at_mut(rows0 * dw);
+        let mut worker_stripes: Vec<(usize, &mut [u8])> = Vec::with_capacity(workers - 1);
         let mut cur_y = rows0;
 
         while cur_y < dst_height as usize {
@@ -196,10 +197,53 @@ pub fn resize_gray_with_cancel<E>(
             let (out_i, next_rest) = rest_out.split_at_mut(rows_i * dw);
             rest_out = next_rest;
             cur_y += rows_i;
-            let horizontal_ref = &horizontal;
-            let horizontal_weights_ref = &horizontal_weights;
-            let cancel_flag = &cancelled;
-            scope.spawn(move || {
+            worker_stripes.push((y_start, out_i));
+        }
+
+        let horizontal_ref = &horizontal;
+        let horizontal_weights_ref = &horizontal_weights;
+        let cancel_flag = &cancelled;
+        run_stripes(
+            &mut worker_stripes,
+            || {
+                let mut scratch = vec![0.0_f32; sw];
+                let mut vertical_weights = Vec::new();
+                for (y, output_row) in out0.chunks_exact_mut(dw).enumerate() {
+                    if let Err(err) = check_cancel() {
+                        cancelled.store(true, Ordering::Relaxed);
+                        first_err = Some(err);
+                        break;
+                    }
+                    vertical_weights.clear();
+                    let (first, v_range) = match append_weights(
+                        src_height,
+                        dst_height,
+                        y as u32,
+                        filter,
+                        &mut vertical_weights,
+                        &mut check_cancel,
+                    ) {
+                        Ok(v) => v,
+                        Err(Err(err)) => {
+                            cancelled.store(true, Ordering::Relaxed);
+                            first_err = Some(err);
+                            break;
+                        }
+                        Err(Ok(_)) => break,
+                    };
+                    let v_weights = &vertical_weights[v_range];
+                    let source_rows = &src[first * sw..(first + v_weights.len()) * sw];
+                    accumulate_vertical_f32(&mut scratch, source_rows, sw, v_weights);
+                    for (sample, out) in horizontal.iter().zip(output_row.iter_mut()) {
+                        *out = horizontal_pixel(
+                            &scratch,
+                            sample.first,
+                            &horizontal_weights[sample.weights.clone()],
+                        );
+                    }
+                }
+            },
+            |_, (y_start, out_i)| {
                 let mut scratch = vec![0.0_f32; sw];
                 let mut vertical_weights = Vec::new();
                 for (dy, output_row) in out_i.chunks_exact_mut(dw).enumerate() {
@@ -210,7 +254,7 @@ pub fn resize_gray_with_cancel<E>(
                     let Ok((first, v_range)) = append_weights(
                         src_height,
                         dst_height,
-                        (y_start + dy) as u32,
+                        (*y_start + dy) as u32,
                         filter,
                         &mut vertical_weights,
                         &mut || {
@@ -234,46 +278,9 @@ pub fn resize_gray_with_cancel<E>(
                         );
                     }
                 }
-            });
-        }
-
-        let mut scratch = vec![0.0_f32; sw];
-        let mut vertical_weights = Vec::new();
-        for (y, output_row) in out0.chunks_exact_mut(dw).enumerate() {
-            if let Err(err) = check_cancel() {
-                cancelled.store(true, Ordering::Relaxed);
-                first_err = Some(err);
-                break;
-            }
-            vertical_weights.clear();
-            let (first, v_range) = match append_weights(
-                src_height,
-                dst_height,
-                y as u32,
-                filter,
-                &mut vertical_weights,
-                &mut check_cancel,
-            ) {
-                Ok(v) => v,
-                Err(Err(err)) => {
-                    cancelled.store(true, Ordering::Relaxed);
-                    first_err = Some(err);
-                    break;
-                }
-                Err(Ok(_)) => break,
-            };
-            let v_weights = &vertical_weights[v_range];
-            let source_rows = &src[first * sw..(first + v_weights.len()) * sw];
-            accumulate_vertical_f32(&mut scratch, source_rows, sw, v_weights);
-            for (sample, out) in horizontal.iter().zip(output_row.iter_mut()) {
-                *out = horizontal_pixel(
-                    &scratch,
-                    sample.first,
-                    &horizontal_weights[sample.weights.clone()],
-                );
-            }
-        }
-    });
+            },
+        );
+    }
 
     if let Some(err) = first_err {
         return Err(Err(err));

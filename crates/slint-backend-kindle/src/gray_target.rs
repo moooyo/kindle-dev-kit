@@ -52,6 +52,7 @@ impl Drop for ColorObservation {
 pub(crate) struct Gray8Pixel(u8);
 
 impl Gray8Pixel {
+    #[cfg(test)]
     pub(crate) fn value(self) -> u8 {
         self.0
     }

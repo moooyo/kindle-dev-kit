@@ -42,6 +42,7 @@ CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
             "kindle-hot-pages",
             "kindle-hw",
             "kindle-imaging",
+            "kindle-local-import",
             "kindle-text-layout",
         },
         {"image-webp", "png", "slint-backend-kindle"},

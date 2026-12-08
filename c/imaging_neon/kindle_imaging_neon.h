@@ -87,6 +87,16 @@ void kindle_neon_gray8_to_rgb8(uint8_t *out, const uint8_t *src, size_t count);
  */
 void kindle_neon_quantize_row_in_place(uint8_t *row, size_t len, const uint8_t thresh16[16]);
 
+/* Out-of-place 16-level E-ink row quantization from `src` into `dst` using a
+ * 16-lane threshold vector (matching
+ * `kindle_imaging::spatial_dither::quantize_row_with_thresholds` bit-for-bit).
+ * Returns the count of dark pixels whose quantized 4-bit level satisfies
+ * `lvl <= dark_cutoff` (e.g. `dark_cutoff = 4` for tone `<= 68`).
+ */
+uint32_t kindle_neon_quantize_row_with_thresholds(const uint8_t *src, uint8_t *dst,
+                                                  size_t len, const uint8_t thresh16[16],
+                                                  uint8_t dark_cutoff);
+
 /* In-place serpentine Q8 16-level Floyd-Steinberg error diffusion matching
  * `kindle_imaging::spatial_dither::SpatialDither::FloydSteinberg` bit-for-bit.
  * `row_buf_a` and `row_buf_b` must each hold at least `width + 2` `int16_t`

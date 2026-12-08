@@ -25,6 +25,7 @@ extern "C" {
 #define KINDLE_DBUS_MAX_VALUE_BYTES 1024U
 #define KINDLE_DBUS_MAX_IDENT_BYTES 128U
 #define KINDLE_DBUS_SIGNAL_QUEUE_CAP 32U
+#define KINDLE_DBUS_READ_BUF_BYTES 4096U
 
 struct kindle_dbus_signal {
     char interface[KINDLE_DBUS_MAX_IDENT_BYTES];
@@ -42,6 +43,9 @@ struct kindle_dbus_client {
     struct kindle_dbus_signal sig_queue[KINDLE_DBUS_SIGNAL_QUEUE_CAP];
     size_t sig_head;
     size_t sig_count;
+    unsigned char read_buf[KINDLE_DBUS_READ_BUF_BYTES];
+    size_t read_pos;
+    size_t read_len;
 };
 
 struct kindle_lipc_query {
@@ -111,6 +115,11 @@ bool kindle_dbus_add_match_batch(struct kindle_dbus_client *client,
                                  const char *const *rules,
                                  size_t count,
                                  uint64_t deadline_ms);
+
+/* Return true when unread socket bytes or queued signals are already buffered
+ * in `client`. Callers that poll `client->fd` directly must drain buffered data
+ * before sleeping in `poll()`. */
+bool kindle_dbus_has_buffered_data(const struct kindle_dbus_client *client);
 
 /* Poll for the next signal (draining queued signals first).
  * Returns:  1 if a signal was written to `out`,

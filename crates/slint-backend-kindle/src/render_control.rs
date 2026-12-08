@@ -295,6 +295,7 @@ impl GrayMode {
         self.grayscale(255)
     }
 
+    #[cfg(test)]
     pub(crate) fn pixel(self, pixel: Rgb8Pixel) -> u8 {
         let value = ((77 * u32::from(pixel.r) + 150 * u32::from(pixel.g) + 29 * u32::from(pixel.b))
             >> 8) as u8;
@@ -312,7 +313,7 @@ impl GrayMode {
     }
 
     #[inline]
-    fn transform_gray_span(self, dst: &mut [u8], src: &[u8]) {
+    pub(crate) fn transform_gray_span(self, dst: &mut [u8], src: &[u8]) {
         match (self.dark_mode, self.black_and_white) {
             (false, false) => dst.copy_from_slice(src),
             (true, false) => {
@@ -334,7 +335,118 @@ impl GrayMode {
     }
 
     #[inline]
-    fn transform_gray_span_rev(self, dst: &mut [u8], src: &[u8]) {
+    pub(crate) fn transform_gray_span_in_place(self, dst: &mut [u8]) {
+        match (self.dark_mode, self.black_and_white) {
+            (false, false) => {}
+            (true, false) => {
+                for d in dst {
+                    *d = !*d;
+                }
+            }
+            (false, true) => {
+                for d in dst {
+                    *d = ((*d as i8) >> 7) as u8;
+                }
+            }
+            (true, true) => {
+                for d in dst {
+                    *d = !(((*d as i8) >> 7) as u8);
+                }
+            }
+        }
+    }
+
+    /// Vectorizable 16-lane Rec.601 RGB8-to-Gray8 conversion matching
+    /// `GrayMode::pixel` bit-for-bit (`(77*R + 150*G + 29*B) >> 8`), with
+    /// branchless hoisted `(dark_mode, black_and_white)` dispatch.
+    ///
+    /// Note: `77*255 + 150*255 + 29*255 = 65280 <= u16::MAX`, so 16-bit lane
+    /// arithmetic is exact and enables 8-wide/16-wide SIMD auto-vectorization.
+    #[inline]
+    pub(crate) fn transform_rgb_span(self, dst: &mut [u8], src: &[Rgb8Pixel]) {
+        debug_assert_eq!(dst.len(), src.len());
+        let mut dst_chunks = dst.chunks_exact_mut(16);
+        let mut src_chunks = src.chunks_exact(16);
+        match (self.dark_mode, self.black_and_white) {
+            (false, false) => {
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        let p = sc[i];
+                        dc[i] = ((77u16 * u16::from(p.r)
+                            + 150u16 * u16::from(p.g)
+                            + 29u16 * u16::from(p.b))
+                            >> 8) as u8;
+                    }
+                }
+                for (d, p) in dst_chunks.into_remainder().iter_mut().zip(src_chunks.remainder()) {
+                    *d = ((77u16 * u16::from(p.r)
+                        + 150u16 * u16::from(p.g)
+                        + 29u16 * u16::from(p.b))
+                        >> 8) as u8;
+                }
+            }
+            (true, false) => {
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        let p = sc[i];
+                        let luma = ((77u16 * u16::from(p.r)
+                            + 150u16 * u16::from(p.g)
+                            + 29u16 * u16::from(p.b))
+                            >> 8) as u8;
+                        dc[i] = !luma;
+                    }
+                }
+                for (d, p) in dst_chunks.into_remainder().iter_mut().zip(src_chunks.remainder()) {
+                    let luma = ((77u16 * u16::from(p.r)
+                        + 150u16 * u16::from(p.g)
+                        + 29u16 * u16::from(p.b))
+                        >> 8) as u8;
+                    *d = !luma;
+                }
+            }
+            (false, true) => {
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        let p = sc[i];
+                        let luma = ((77u16 * u16::from(p.r)
+                            + 150u16 * u16::from(p.g)
+                            + 29u16 * u16::from(p.b))
+                            >> 8) as u8;
+                        dc[i] = ((luma as i8) >> 7) as u8;
+                    }
+                }
+                for (d, p) in dst_chunks.into_remainder().iter_mut().zip(src_chunks.remainder()) {
+                    let luma = ((77u16 * u16::from(p.r)
+                        + 150u16 * u16::from(p.g)
+                        + 29u16 * u16::from(p.b))
+                        >> 8) as u8;
+                    *d = ((luma as i8) >> 7) as u8;
+                }
+            }
+            (true, true) => {
+                for (dc, sc) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    for i in 0..16 {
+                        let p = sc[i];
+                        let luma = ((77u16 * u16::from(p.r)
+                            + 150u16 * u16::from(p.g)
+                            + 29u16 * u16::from(p.b))
+                            >> 8) as u8;
+                        dc[i] = !(((luma as i8) >> 7) as u8);
+                    }
+                }
+                for (d, p) in dst_chunks.into_remainder().iter_mut().zip(src_chunks.remainder()) {
+                    let luma = ((77u16 * u16::from(p.r)
+                        + 150u16 * u16::from(p.g)
+                        + 29u16 * u16::from(p.b))
+                        >> 8) as u8;
+                    *d = !(((luma as i8) >> 7) as u8);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn transform_gray_span_rev(self, dst: &mut [u8], src: &[u8]) {
         debug_assert_eq!(dst.len(), src.len());
         let mut dst_chunks = dst.chunks_exact_mut(16);
         let mut src_chunks = src.rchunks_exact(16);
@@ -587,11 +699,7 @@ impl GrayRenderer {
                     }
                     ScenePixels::Rgb(rgb) => {
                         let output = &mut self.line[..span];
-                        for (destination, source) in
-                            output.iter_mut().zip(&rgb[start..start + span])
-                        {
-                            *destination = mode.pixel(*source);
-                        }
+                        mode.transform_rgb_span(output, &rgb[start..start + span]);
                         write_line(row, x..x + span, output);
                     }
                 }
@@ -662,37 +770,41 @@ impl GrayRenderer {
             self.line.resize(pw, paper_out);
             let paper_top_end = if !rotate_180 { y0 } else { ph - y0 - sh };
             let paper_bottom_start = if !rotate_180 { y0 + sh } else { ph - y0 };
-            if paper_top_end > 0 || paper_bottom_start < ph {
+            if paper_top_end > 0 {
                 self.line[..pw].fill(paper_out);
                 for row in 0..paper_top_end {
-                    write_line(row, 0..pw, &self.line[..pw]);
-                }
-                for row in paper_bottom_start..ph {
                     write_line(row, 0..pw, &self.line[..pw]);
                 }
             }
             let left_pad = if !rotate_180 { x0 } else { right_margin };
             let right_start = left_pad + sw;
-            for row in 0..sh {
-                let dst_y = if !rotate_180 {
-                    y0 + row
+            if left_pad > 0 {
+                self.line[..left_pad].fill(paper_out);
+            }
+            if right_start < pw {
+                self.line[right_start..pw].fill(paper_out);
+            }
+            for row_offset in 0..sh {
+                let dst_y = paper_top_end + row_offset;
+                let src_row_idx = if !rotate_180 {
+                    row_offset
                 } else {
-                    ph - 1 - (y0 + row)
+                    sh - 1 - row_offset
                 };
-                if left_pad > 0 {
-                    self.line[..left_pad].fill(paper_out);
-                }
-                let src_row = &src[row * sw..(row + 1) * sw];
+                let src_row = &src[src_row_idx * sw..(src_row_idx + 1) * sw];
                 let dst_span = &mut self.line[left_pad..right_start];
                 if !rotate_180 {
                     mode.transform_gray_span(dst_span, src_row);
                 } else {
                     mode.transform_gray_span_rev(dst_span, src_row);
                 }
-                if right_start < pw {
-                    self.line[right_start..pw].fill(paper_out);
-                }
                 write_line(dst_y, 0..pw, &self.line[..pw]);
+            }
+            if paper_bottom_start < ph {
+                self.line[..pw].fill(paper_out);
+                for row in paper_bottom_start..ph {
+                    write_line(row, 0..pw, &self.line[..pw]);
+                }
             }
         }
 
@@ -758,14 +870,6 @@ impl GrayRenderer {
 
         let top_end = if !rotate_180 { y0 } else { ph - y0 - sh };
         let bottom_start = if !rotate_180 { y0 + sh } else { ph - y0 };
-        for row in 0..top_end {
-            let off = row * stride;
-            fb[off..off + pw].fill(paper_native);
-        }
-        for row in bottom_start..ph {
-            let off = row * stride;
-            fb[off..off + pw].fill(paper_native);
-        }
         let left_pad = if !rotate_180 { x0 } else { right_margin };
         let right_start = left_pad + sw;
         let has_margins = top_end > 0 || bottom_start < ph || left_pad > 0 || right_start < pw;
@@ -776,14 +880,21 @@ impl GrayRenderer {
         } else {
             None
         };
-        for row in 0..sh {
-            let dst_y = if !rotate_180 {
-                y0 + row
+        // Emit rows in strictly ascending destination order (`0..ph`) so ARM
+        // write-combining buffers coalesce contiguous forward writes to /dev/fb0.
+        for row in 0..top_end {
+            let off = row * stride;
+            fb[off..off + pw].fill(paper_native);
+        }
+        for row_offset in 0..sh {
+            let dst_y = top_end + row_offset;
+            let src_row_idx = if !rotate_180 {
+                row_offset
             } else {
-                ph - 1 - (y0 + row)
+                sh - 1 - row_offset
             };
             let dst_row = &mut fb[dst_y * stride..dst_y * stride + pw];
-            let src_row = &src[row * sw..(row + 1) * sw];
+            let src_row = &src[src_row_idx * sw..(src_row_idx + 1) * sw];
             if left_pad > 0 {
                 dst_row[..left_pad].fill(paper_native);
             }
@@ -805,6 +916,10 @@ impl GrayRenderer {
             if right_start < pw {
                 dst_row[right_start..pw].fill(paper_native);
             }
+        }
+        for row in bottom_start..ph {
+            let off = row * stride;
+            fb[off..off + pw].fill(paper_native);
         }
 
         self.applied_mode = mode;
@@ -865,6 +980,9 @@ impl GrayRenderer {
                 dark_mode: mode.dark_mode ^ fb_inverted_gray8,
                 black_and_white: mode.black_and_white,
             };
+            if matches!(scene, ScenePixels::Rgb(_)) && self.line.len() < span {
+                self.line.resize(span, 0);
+            }
             for row in y..y + region.height as usize {
                 let start = row * width + x;
                 let dst_off = row * stride + x;
@@ -881,9 +999,9 @@ impl GrayRenderer {
                         }
                     }
                     ScenePixels::Rgb(rgb) => {
-                        for (destination, source) in dst.iter_mut().zip(&rgb[start..start + span]) {
-                            *destination = effective.pixel(*source);
-                        }
+                        let output = &mut self.line[..span];
+                        effective.transform_rgb_span(output, &rgb[start..start + span]);
+                        dst.copy_from_slice(output);
                     }
                 }
             }
@@ -1499,6 +1617,76 @@ mod tests {
                             scene_panel.assert_padding_untouched();
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn transform_rgb_span_and_native_rgb_scene_match_scalar_pixel_exactly() {
+        let width = 37usize;
+        let height = 5usize;
+        let rgb: Vec<Rgb8Pixel> = (0..width * height)
+            .map(|i| Rgb8Pixel {
+                r: ((i * 73 + 11) % 256) as u8,
+                g: ((i * 151 + 29) % 256) as u8,
+                b: ((i * 197 + 53) % 256) as u8,
+            })
+            .collect();
+        let dirty = Some(PhysicalRect {
+            x: 3,
+            y: 1,
+            width: 31,
+            height: 3,
+        });
+        for dark_mode in [false, true] {
+            for black_and_white in [false, true] {
+                for fb_inverted in [false, true] {
+                    let mode = GrayMode {
+                        dark_mode,
+                        black_and_white,
+                    };
+                    let effective = GrayMode {
+                        dark_mode: dark_mode ^ fb_inverted,
+                        black_and_white,
+                    };
+                    let mut fast = vec![0u8; rgb.len()];
+                    effective.transform_rgb_span(&mut fast, &rgb);
+                    let scalar: Vec<u8> = rgb.iter().map(|&px| effective.pixel(px)).collect();
+                    assert_eq!(fast, scalar);
+
+                    let mut ref_panel = Panel::new(width, height);
+                    let mut ref_renderer = GrayRenderer::new(width, mode);
+                    ref_renderer.write_scene_frame(
+                        ScenePixels::Rgb(&rgb),
+                        (width as u32, height as u32),
+                        dirty,
+                        mode,
+                        |row, columns, pixels| {
+                            let start = row * ref_panel.stride + columns.start;
+                            for (d, &v) in ref_panel.bytes[start..start + pixels.len()]
+                                .iter_mut()
+                                .zip(pixels)
+                            {
+                                *d = if fb_inverted { !v } else { v };
+                            }
+                        },
+                    );
+
+                    let mut native_panel = Panel::new(width, height);
+                    let mut native_renderer = GrayRenderer::new(width, mode);
+                    native_renderer.write_scene_frame_native(
+                        ScenePixels::Rgb(&rgb),
+                        (width as u32, height as u32),
+                        dirty,
+                        mode,
+                        &mut native_panel.bytes,
+                        native_panel.stride,
+                        fb_inverted,
+                        true,
+                    );
+                    assert_eq!(native_panel.bytes, ref_panel.bytes);
+                    native_panel.assert_padding_untouched();
                 }
             }
         }

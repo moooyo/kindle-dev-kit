@@ -72,6 +72,10 @@ pub const fn is_no_line_end(ch: char) -> bool {
 #[inline]
 pub const fn is_combining_mark(ch: char) -> bool {
     let cp = ch as u32;
+    // Fast short-circuit for ASCII/Latin (< 0x0300) and CJK Unified Ideographs.
+    if cp < 0x0300 || (cp >= 0x4E00 && cp <= 0x9FFF) {
+        return false;
+    }
     matches!(
         cp,
         0x0300..=0x036F
@@ -88,6 +92,13 @@ pub const fn is_combining_mark(ch: char) -> bool {
 #[inline]
 pub const fn is_cjk_breakable(ch: char) -> bool {
     let cp = ch as u32;
+    // Check CJK Unified Ideographs first (hottest range in Chinese ebooks).
+    if cp >= 0x4E00 && cp <= 0x9FFF {
+        return true;
+    }
+    if cp < 0x2E80 {
+        return false;
+    }
     matches!(
         cp,
         0x2E80..=0x2EFF
@@ -95,7 +106,6 @@ pub const fn is_cjk_breakable(ch: char) -> bool {
             | 0x3040..=0x309F
             | 0x30A0..=0x30FF
             | 0x3400..=0x4DBF
-            | 0x4E00..=0x9FFF
             | 0xAC00..=0xD7AF
             | 0xF900..=0xFAFF
             | 0xFE30..=0xFE4F

@@ -363,42 +363,83 @@ size_t kindle_hp_filter_non_resident(const char *path,
     uint64_t page_size = (uint64_t)ps;
     uint64_t page_mask = ~(page_size - 1U);
 
+    uint64_t min_map_start = UINT64_MAX;
+    uint64_t max_end = 0;
+    bool has_valid = false;
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t start = runs[i].offset;
+        uint64_t len = (uint64_t)runs[i].len;
+        if (start >= file_len || len == 0) continue;
+        uint64_t end = start + len;
+        if (end < start || end > file_len) end = file_len;
+        if (end <= start) continue;
+        uint64_t map_start = start & page_mask;
+        if (!has_valid || map_start < min_map_start) min_map_start = map_start;
+        if (!has_valid || end > max_end) max_end = end;
+        has_valid = true;
+    }
+    if (!has_valid) {
+        close(fd);
+        return 0;
+    }
+
+    uint64_t total_map_len = max_end - min_map_start;
+    uint64_t total_pages_u64 = total_map_len > 0 ? ((total_map_len - 1U) / page_size + 1U) : 0;
+    bool map_ok = (total_map_len > 0) &&
+                  ((uint64_t)(size_t)total_map_len == total_map_len) &&
+                  ((uint64_t)(size_t)total_pages_u64 == total_pages_u64) &&
+                  ((off_t)min_map_start >= 0) &&
+                  ((uint64_t)(off_t)min_map_start == min_map_start);
+
+    unsigned char *vec = NULL;
+    if (map_ok) {
+        void *addr = mmap(NULL, (size_t)total_map_len, PROT_READ, MAP_SHARED, fd,
+                          (off_t)min_map_start);
+        if (addr != MAP_FAILED) {
+            vec = (unsigned char *)calloc((size_t)total_pages_u64, 1);
+            int rc = -1;
+            if (vec) {
+                rc = mincore(addr, (size_t)total_map_len, vec);
+            }
+            munmap(addr, (size_t)total_map_len);
+            if (rc != 0) {
+                free(vec);
+                vec = NULL;
+            }
+        }
+    }
+    close(fd);
+
     size_t out_n = 0;
+    if (!vec) {
+        for (size_t i = 0; i < count && out_n < max_out; ++i) {
+            uint64_t start = runs[i].offset;
+            uint64_t len = (uint64_t)runs[i].len;
+            if (start >= file_len || len == 0) continue;
+            out_runs[out_n++] = runs[i];
+        }
+        return out_n;
+    }
+
     for (size_t i = 0; i < count && out_n < max_out; ++i) {
         uint64_t start = runs[i].offset;
         uint64_t len = (uint64_t)runs[i].len;
         if (start >= file_len || len == 0) continue;
         uint64_t end = start + len;
         if (end < start || end > file_len) end = file_len;
+        if (end <= start) continue;
 
-        uint64_t map_start = start & page_mask;
-        uint64_t map_len = end - map_start;
-        size_t num_pages = (size_t)((map_len + page_size - 1U) / page_size);
-        void *addr = mmap(NULL, (size_t)map_len, PROT_READ, MAP_SHARED, fd, (off_t)map_start);
-        if (addr == MAP_FAILED) {
-            out_runs[out_n++] = runs[i];
-            continue;
-        }
-        unsigned char *vec = (unsigned char *)calloc(num_pages, 1);
-        if (!vec) {
-            munmap(addr, (size_t)map_len);
-            out_runs[out_n++] = runs[i];
-            continue;
-        }
-        int rc = mincore(addr, (size_t)map_len, vec);
-        munmap(addr, (size_t)map_len);
-        if (rc != 0) {
-            free(vec);
-            out_runs[out_n++] = runs[i];
-            continue;
-        }
+        uint64_t run_map_start = start & page_mask;
+        uint64_t run_map_len = end - run_map_start;
+        size_t base_page = (size_t)((run_map_start - min_map_start) / page_size);
+        size_t num_pages = (size_t)((run_map_len - 1U) / page_size + 1U);
 
         bool in_run = false;
         uint64_t run_start = 0;
         uint64_t run_len = 0;
         for (size_t p = 0; p < num_pages; ++p) {
-            uint64_t page_off = map_start + (uint64_t)p * page_size;
-            if ((vec[p] & 1U) == 0 && page_off < end) {
+            uint64_t page_off = run_map_start + (uint64_t)p * page_size;
+            if ((vec[base_page + p] & 1U) == 0 && page_off < end) {
                 uint64_t avail = end - page_off;
                 uint64_t chunk = avail < page_size ? avail : page_size;
                 if (!in_run) {
@@ -423,9 +464,8 @@ size_t kindle_hp_filter_non_resident(const char *path,
             out_runs[out_n].len = (uint32_t)run_len;
             out_n++;
         }
-        free(vec);
     }
-    close(fd);
+    free(vec);
     return out_n;
 #endif
 }

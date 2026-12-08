@@ -18,6 +18,7 @@ kindle-fonts = { path = "../kindle-fonts" }
 kindle-hot-pages = { path = "../kindle-hot-pages" }
 kindle-hw = { path = "../kindle-hw" }
 kindle-imaging = { path = "../kindle-imaging" }
+kindle-local-import = { path = "../kindle-local-import" }
 kindle-text-layout = { path = "../kindle-text-layout" }
 png = { version = "0.18", optional = true }
 slint-backend-kindle = { path = "../slint-backend-kindle", optional = true }

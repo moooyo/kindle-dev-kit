@@ -28,7 +28,10 @@ use kindle_imaging::spatial_dither::{
 use kindle_imaging::triangle_q15::{
     SourceRect, resize_gray_triangle_q15, using_c_neon_kernels,
 };
-use kindle_text_layout::{EstimateMeasurer, LayoutConfig, Paginator, paginate};
+use kindle_local_import::split_txt_chapters;
+use kindle_text_layout::{
+    CachedGlyphMeasurer, EstimateMeasurer, GlyphMeasurer, LayoutConfig, Paginator, paginate,
+};
 
 const SCHEMA_VERSION: u32 = 1;
 
@@ -211,6 +214,78 @@ impl<'a> Runner<'a> {
             iters,
         });
     }
+}
+
+/// Simulates a TrueType/OpenType cmap binary search + hmtx advance lookup
+/// (comparable to `skrifa`/`ttf-parser` per-character glyph metric queries).
+struct SimulatedFontMeasurer {
+    cmap: Vec<(u32, u16)>,
+    hmtx: Vec<u16>,
+    units_per_em: f32,
+}
+
+impl SimulatedFontMeasurer {
+    fn new() -> Self {
+        let mut cmap = Vec::with_capacity(4096);
+        let mut hmtx = Vec::with_capacity(4096);
+        let mut push_entry = |cp: u32, adv_units: u16| {
+            let gid = hmtx.len() as u16;
+            cmap.push((cp, gid));
+            hmtx.push(adv_units);
+        };
+        for cp in 0x20u32..=0x7E {
+            let adv = match char::from_u32(cp).unwrap() {
+                ' ' => 280,
+                'i' | 'l' | 'I' | '.' | ',' | '!' | ':' | ';' | '\'' | '|' => 300,
+                'm' | 'w' | 'M' | 'W' => 780,
+                'A'..='Z' => 620,
+                '0'..='9' => 540,
+                _ => 500,
+            };
+            push_entry(cp, adv);
+        }
+        // Populate a realistic sorted table covering common punctuation & CJK.
+        for cp in [0x2014u32, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026, 0x3000, 0x3001, 0x3002, 0xFF01, 0xFF08, 0xFF09, 0xFF0C, 0xFF1A, 0xFF1B, 0xFF1F] {
+            push_entry(cp, 1000);
+        }
+        for i in 0..3800u32 {
+            let cp = 0x4E00 + i * 5;
+            push_entry(cp, 1000);
+        }
+        cmap.sort_unstable_by_key(|&(cp, _)| cp);
+        Self {
+            cmap,
+            hmtx,
+            units_per_em: 1000.0,
+        }
+    }
+}
+
+impl GlyphMeasurer for SimulatedFontMeasurer {
+    #[inline]
+    fn advance(&self, ch: char, font_size: f32) -> f32 {
+        let cp = ch as u32;
+        match self.cmap.binary_search_by_key(&cp, |&(code, _)| code) {
+            Ok(idx) => {
+                let gid = self.cmap[idx].1 as usize;
+                (self.hmtx[gid] as f32 / self.units_per_em) * font_size
+            }
+            Err(_) => EstimateMeasurer.advance(ch, font_size),
+        }
+    }
+}
+
+fn build_synthetic_chinese_novel(num_chapters: usize, paras_per_chapter: usize, para: &str) -> String {
+    let estimated_bytes = num_chapters * (24 + paras_per_chapter * para.len());
+    let mut novel = String::with_capacity(estimated_bytes);
+    novel.push_str("这是一段用于测试本地 TXT 导入与章节切分性能的序言简介。\n");
+    for ch in 1..=num_chapters {
+        let _ = writeln!(novel, "第{ch}章 秋风书房夜读");
+        for _ in 0..paras_per_chapter {
+            novel.push_str(para);
+        }
+    }
+    novel
 }
 
 fn run_suite(opts: &CliOptions) -> Vec<BenchResult> {
@@ -565,6 +640,43 @@ fn run_suite(opts: &CliOptions) -> Vec<BenchResult> {
         2,
         10,
         || paginate(&book_500kb, &cfg_ksc, &EstimateMeasurer),
+    );
+
+    let sim_font = SimulatedFontMeasurer::new();
+    let cached_font = CachedGlyphMeasurer::new(&sim_font);
+    debug_assert_eq!(
+        paginate(&chapter_20kb, &cfg_ksc, &sim_font),
+        paginate(&chapter_20kb, &cfg_ksc, &cached_font)
+    );
+    runner.run(
+        Category::PageTurn,
+        "text_layout::paginate_20kb_uncached_font_ksc",
+        3,
+        20,
+        || paginate(&chapter_20kb, &cfg_ksc, &sim_font),
+    );
+    runner.run(
+        Category::PageTurn,
+        "text_layout::paginate_20kb_cached_font_ksc",
+        3,
+        20,
+        || {
+            let cached = CachedGlyphMeasurer::new(&sim_font);
+            paginate(&chapter_20kb, &cfg_ksc, &cached)
+        },
+    );
+
+    // Local TXT chapter splitting (~2.5 MB synthetic Chinese novel in full mode)
+    let novel_chapters = if opts.quick { 8 } else { 300 };
+    let novel_paras_per_ch = if opts.quick { 4 } else { 25 };
+    let synthetic_novel =
+        build_synthetic_chinese_novel(novel_chapters, novel_paras_per_ch, para);
+    runner.run(
+        Category::Startup,
+        "local_import::split_txt_chapters_2_5mb",
+        2,
+        10,
+        || split_txt_chapters(&synthetic_novel),
     );
 
     // 6. Startup primitives: font coverage & KHOT0001 decode

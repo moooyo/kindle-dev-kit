@@ -100,7 +100,7 @@ pub fn decode_png_direct_luma_with_cancel(
         .ok_or_else(|| PngDecodeError::LimitExceeded("row byte length overflow".to_owned()))?;
 
     let mut pixels = match pool {
-        Some(p) => p.take_zeroed(total_pixels),
+        Some(p) => p.take_overwrite(total_pixels),
         None => {
             let mut v = Vec::new();
             v.try_reserve_exact(total_pixels)

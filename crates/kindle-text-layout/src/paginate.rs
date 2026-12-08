@@ -349,8 +349,27 @@ fn wrap_paragraph_into(
         let byte_end = clusters[vis_end - 1].byte_end;
         let line_width = if vis_end == initial_end {
             width
+        } else if vis_end > initial_end {
+            let mut w = width;
+            for c in &clusters[initial_end..vis_end] {
+                w += c.width;
+            }
+            w
         } else {
-            clusters[pos..vis_end].iter().map(|c| c.width).sum()
+            let dropped = initial_end - vis_end;
+            if dropped <= 4 && dropped < vis_end - pos {
+                let mut w = width;
+                for c in &clusters[vis_end..initial_end] {
+                    w -= c.width;
+                }
+                if w.is_finite() && w >= 0.0 {
+                    w
+                } else {
+                    clusters[pos..vis_end].iter().map(|c| c.width).sum()
+                }
+            } else {
+                clusters[pos..vis_end].iter().map(|c| c.width).sum()
+            }
         };
         let para_byte_start = para_lead_bytes + (byte_start - para_doc_offset);
         let para_byte_end = para_lead_bytes + (byte_end - para_doc_offset);
@@ -562,6 +581,7 @@ pub fn paginate_paragraphs(
     let mut current_lines: Vec<LaidOutLine> = Vec::with_capacity(cap);
     let mut y = 0.0_f32;
     let mut clusters = Vec::new();
+    let mut para_lines = Vec::new();
 
     let mut doc_offset = 0usize;
     let mut non_empty_idx = 0usize;
@@ -574,7 +594,7 @@ pub fn paginate_paragraphs(
         let lead_bytes = raw_no_cr.len() - trimmed_lead.len();
         let trimmed = trimmed_lead.trim_end_matches([' ', '\t', '\u{3000}']);
         if !trimmed.is_empty() {
-            let mut para_lines = Vec::new();
+            para_lines.clear();
             wrap_paragraph_into(
                 trimmed,
                 doc_offset + lead_bytes,
@@ -586,7 +606,7 @@ pub fn paginate_paragraphs(
                 |line| para_lines.push(line),
             );
             let total_in_para = para_lines.len();
-            for (li, mut line) in para_lines.into_iter().enumerate() {
+            for (li, mut line) in para_lines.iter().copied().enumerate() {
                 let max_h = config.page_height(pages.len());
                 let overflows = !current_lines.is_empty() && y + line_h > max_h + 0.01;
                 let orphan_next = config.prevent_orphans

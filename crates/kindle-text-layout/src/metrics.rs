@@ -1,5 +1,8 @@
-//! Pluggable glyph-advance measurement interface and fast zero-dependency
-//! fallback estimator.
+//! Pluggable glyph-advance measurement interface, fast zero-dependency
+//! fallback estimator, and single-threaded O(1) glyph-advance cache.
+
+use std::cell::RefCell;
+use std::fmt;
 
 use crate::kinsoku::{is_cjk_breakable, is_combining_mark};
 
@@ -8,6 +11,13 @@ use crate::kinsoku::{is_cjk_breakable, is_combining_mark};
 /// trait (or wrap a closure with [`FnMeasurer`]) to drive exact font layout.
 pub trait GlyphMeasurer {
     fn advance(&self, ch: char, font_size: f32) -> f32;
+}
+
+impl<M: GlyphMeasurer + ?Sized> GlyphMeasurer for &M {
+    #[inline]
+    fn advance(&self, ch: char, font_size: f32) -> f32 {
+        (**self).advance(ch, font_size)
+    }
 }
 
 /// Closure adapter for [`GlyphMeasurer`].
@@ -28,20 +38,306 @@ pub struct EstimateMeasurer;
 impl GlyphMeasurer for EstimateMeasurer {
     #[inline]
     fn advance(&self, ch: char, font_size: f32) -> f32 {
-        if is_combining_mark(ch) || ch == '\r' || ch == '\n' {
+        let cp = ch as u32;
+        if (0x4E00..=0x9FFF).contains(&cp) {
+            return font_size;
+        }
+        if cp < 0x80 {
+            return match ch {
+                '\r' | '\n' => 0.0,
+                ' ' | '\t' => font_size * 0.28,
+                'i' | 'l' | 'I' | '.' | ',' | '!' | ':' | ';' | '\'' | '|' => font_size * 0.30,
+                'm' | 'w' | 'M' | 'W' => font_size * 0.78,
+                'A'..='Z' => font_size * 0.62,
+                '0'..='9' => font_size * 0.54,
+                _ => font_size * 0.50,
+            };
+        }
+        if is_combining_mark(ch) {
             return 0.0;
         }
         if is_cjk_breakable(ch) || ch == '\u{2014}' || ch == '\u{2026}' {
             return font_size;
         }
-        match ch {
-            ' ' | '\t' => font_size * 0.28,
-            'i' | 'l' | 'I' | '.' | ',' | '!' | ':' | ';' | '\'' | '|' => font_size * 0.30,
-            'm' | 'w' | 'M' | 'W' => font_size * 0.78,
-            'A'..='Z' => font_size * 0.62,
-            '0'..='9' => font_size * 0.54,
-            _ if ch.is_ascii() => font_size * 0.50,
-            _ => font_size * 0.85,
+        font_size * 0.85
+    }
+}
+
+const UNICODE_SET_COUNT: usize = 2048;
+const UNICODE_SET_MASK: usize = UNICODE_SET_COUNT - 1;
+const EMPTY_CHAR_SENTINEL: u32 = u32::MAX;
+
+#[derive(Clone, Copy)]
+struct CacheEntry {
+    ch: u32,
+    size_bits: u32,
+    width: f32,
+}
+
+impl CacheEntry {
+    const EMPTY: Self = Self {
+        ch: EMPTY_CHAR_SENTINEL,
+        size_bits: 0,
+        width: 0.0,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct CacheSet {
+    entries: [CacheEntry; 2],
+}
+
+impl CacheSet {
+    const EMPTY: Self = Self {
+        entries: [CacheEntry::EMPTY; 2],
+    };
+}
+
+struct GlyphCacheState {
+    ascii_size_bits: u32,
+    ascii_valid: [u64; 2],
+    ascii: [f32; 128],
+    table: Box<[CacheSet; UNICODE_SET_COUNT]>,
+}
+
+impl GlyphCacheState {
+    fn new() -> Self {
+        Self {
+            ascii_size_bits: u32::MAX,
+            ascii_valid: [0; 2],
+            ascii: [0.0; 128],
+            table: vec![CacheSet::EMPTY; UNICODE_SET_COUNT]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.ascii_size_bits = u32::MAX;
+        self.ascii_valid = [0; 2];
+        self.table.fill(CacheSet::EMPTY);
+    }
+}
+
+#[inline]
+const fn unicode_cache_index(cp: u32, size_bits: u32) -> usize {
+    let h_cp = cp.wrapping_mul(0x9E37_79B1) >> 21;
+    let h_sz = size_bits.wrapping_mul(0x85EB_CA6B) >> 21;
+    ((h_cp ^ h_sz) as usize) & UNICODE_SET_MASK
+}
+
+/// Single-threaded O(1) caching adapter for any [`GlyphMeasurer`].
+///
+/// Uses a direct 128-entry ASCII lookup table for the active `font_size` plus a
+/// 4096-entry (2048x2-way) table keyed by `(char, font_size.to_bits())` for CJK
+/// and other non-ASCII Unicode scalars.
+pub struct CachedGlyphMeasurer<M: GlyphMeasurer> {
+    inner: M,
+    cache: RefCell<GlyphCacheState>,
+}
+
+impl<M: GlyphMeasurer> CachedGlyphMeasurer<M> {
+    /// Wrap `inner` with an empty glyph-advance cache.
+    pub fn new(inner: M) -> Self {
+        Self {
+            inner,
+            cache: RefCell::new(GlyphCacheState::new()),
+        }
+    }
+
+    /// Borrow the underlying [`GlyphMeasurer`].
+    #[inline]
+    pub fn inner(&self) -> &M {
+        &self.inner
+    }
+
+    /// Consume the cache adapter and return the underlying [`GlyphMeasurer`].
+    #[inline]
+    pub fn into_inner(self) -> M {
+        self.inner
+    }
+
+    /// Clear all cached glyph widths (for example, after switching font faces).
+    pub fn clear_cache(&self) {
+        self.cache.borrow_mut().clear();
+    }
+}
+
+impl<M: GlyphMeasurer + fmt::Debug> fmt::Debug for CachedGlyphMeasurer<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedGlyphMeasurer")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<M: GlyphMeasurer> GlyphMeasurer for CachedGlyphMeasurer<M> {
+    #[inline]
+    fn advance(&self, ch: char, font_size: f32) -> f32 {
+        let cp = ch as u32;
+        let size_bits = font_size.to_bits();
+        let mut state = self.cache.borrow_mut();
+
+        if cp < 128 {
+            if state.ascii_size_bits != size_bits {
+                state.ascii_size_bits = size_bits;
+                state.ascii_valid = [0; 2];
+            }
+            let idx = cp as usize;
+            let word = idx >> 6;
+            let bit = 1u64 << (idx & 63);
+            if (state.ascii_valid[word] & bit) != 0 {
+                return state.ascii[idx];
+            }
+            let width = self.inner.advance(ch, font_size);
+            state.ascii[idx] = width;
+            state.ascii_valid[word] |= bit;
+            return width;
+        }
+
+        let set = &mut state.table[unicode_cache_index(cp, size_bits)];
+        if set.entries[0].ch == cp && set.entries[0].size_bits == size_bits {
+            return set.entries[0].width;
+        }
+        if set.entries[1].ch == cp && set.entries[1].size_bits == size_bits {
+            set.entries.swap(0, 1);
+            return set.entries[0].width;
+        }
+        let width = self.inner.advance(ch, font_size);
+        set.entries[1] = set.entries[0];
+        set.entries[0] = CacheEntry {
+            ch: cp,
+            size_bits,
+            width,
+        };
+        width
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    struct CountingMeasurer {
+        calls: Cell<usize>,
+    }
+
+    impl CountingMeasurer {
+        fn new() -> Self {
+            Self {
+                calls: Cell::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.get()
+        }
+    }
+
+    impl GlyphMeasurer for CountingMeasurer {
+        fn advance(&self, ch: char, font_size: f32) -> f32 {
+            self.calls.set(self.calls.get() + 1);
+            // Vary width deterministically by both scalar and font_size to catch collisions.
+            let base = EstimateMeasurer.advance(ch, font_size);
+            base + ((ch as u32) % 17) as f32 * 0.01 * font_size
+        }
+    }
+
+    #[test]
+    fn cached_measurer_matches_underlying_and_hits_cache() {
+        let sample = "秋风起时，庭院里的老槐树落下一地枯黄的叶子。Chapter 12: Hello, world! e\u{0301} — … 😀";
+        let counting = CountingMeasurer::new();
+        let cached = CachedGlyphMeasurer::new(counting);
+        let oracle = CountingMeasurer::new();
+
+        // First pass populates cache and matches oracle bit-for-bit.
+        for ch in sample.chars() {
+            let got = cached.advance(ch, 24.0);
+            let want = oracle.advance(ch, 24.0);
+            assert_eq!(got.to_bits(), want.to_bits(), "mismatch for {ch:?}");
+        }
+        let calls_after_first = cached.inner().calls();
+        assert!(calls_after_first > 0);
+        assert!(calls_after_first < sample.chars().count());
+
+        // Second pass on the exact same text must incur zero additional underlying calls.
+        for ch in sample.chars() {
+            let got = cached.advance(ch, 24.0);
+            let want = oracle.advance(ch, 24.0);
+            assert_eq!(got.to_bits(), want.to_bits(), "second pass mismatch for {ch:?}");
+        }
+        assert_eq!(cached.inner().calls(), calls_after_first);
+
+        // Clearing cache forces fresh measurements on subsequent lookups.
+        cached.clear_cache();
+        let _ = cached.advance('A', 24.0);
+        let _ = cached.advance('秋', 24.0);
+        assert_eq!(cached.inner().calls(), calls_after_first + 2);
+    }
+
+    #[test]
+    fn cached_measurer_handles_font_size_switching() {
+        let cached = CachedGlyphMeasurer::new(CountingMeasurer::new());
+        let oracle = CountingMeasurer::new();
+        let chars = ['A', 'm', ' ', '中', '文', '，', '\u{0301}', '\u{2014}'];
+
+        for &sz in &[18.0_f32, 24.0, 32.5, 24.0, 18.0] {
+            for &ch in &chars {
+                let got = cached.advance(ch, sz);
+                let want = oracle.advance(ch, sz);
+                assert_eq!(got.to_bits(), want.to_bits(), "size={sz} ch={ch:?}");
+            }
+        }
+
+        // Switching back to 18.0 should still hit the non-ASCII entries cached earlier.
+        let before = cached.inner().calls();
+        for &ch in &['中', '文', '，', '\u{0301}', '\u{2014}'] {
+            let got = cached.advance(ch, 24.0);
+            let want = oracle.advance(ch, 24.0);
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+        assert_eq!(cached.inner().calls(), before);
+
+        // ASCII entries at the active size 18.0 hit after re-warming once.
+        let before_ascii = cached.inner().calls();
+        let _ = cached.advance('A', 18.0);
+        let after_first = cached.inner().calls();
+        assert_eq!(after_first, before_ascii);
+        let _ = cached.advance('A', 32.5);
+        assert_eq!(cached.inner().calls(), after_first + 1);
+        let _ = cached.advance('A', 32.5);
+        assert_eq!(cached.inner().calls(), after_first + 1);
+    }
+
+    #[test]
+    fn estimate_measurer_fast_paths_match_reference() {
+        fn reference_advance(ch: char, font_size: f32) -> f32 {
+            if is_combining_mark(ch) || ch == '\r' || ch == '\n' {
+                return 0.0;
+            }
+            if is_cjk_breakable(ch) || ch == '\u{2014}' || ch == '\u{2026}' {
+                return font_size;
+            }
+            match ch {
+                ' ' | '\t' => font_size * 0.28,
+                'i' | 'l' | 'I' | '.' | ',' | '!' | ':' | ';' | '\'' | '|' => font_size * 0.30,
+                'm' | 'w' | 'M' | 'W' => font_size * 0.78,
+                'A'..='Z' => font_size * 0.62,
+                '0'..='9' => font_size * 0.54,
+                _ if ch.is_ascii() => font_size * 0.50,
+                _ => font_size * 0.85,
+            }
+        }
+
+        for cp in 0u32..=0x30000 {
+            if let Some(ch) = char::from_u32(cp) {
+                let got = EstimateMeasurer.advance(ch, 24.0);
+                let want = reference_advance(ch, 24.0);
+                assert_eq!(got.to_bits(), want.to_bits(), "mismatch at U+{cp:04X}");
+            }
         }
     }
 }

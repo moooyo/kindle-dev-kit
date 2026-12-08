@@ -130,48 +130,110 @@ bool kindle_dbus_resolve_socket_path(char *out, size_t out_cap) {
 static bool dbus_write_all(int fd, const void *buf, size_t len, uint64_t deadline_ms) {
     const unsigned char *p = (const unsigned char *)buf;
     while (len > 0) {
-        int timeout = remaining_ms(deadline_ms);
-        if (timeout <= 0) return false;
-        struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-        int pr = poll(&pfd, 1, timeout);
-        if (pr < 0 && errno == EINTR) continue;
-        if (pr <= 0) return false;
-        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        if (n > 0) {
+            p += (size_t)n;
+            len -= (size_t)n;
+            continue;
+        }
         if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        p += (size_t)n;
-        len -= (size_t)n;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            int timeout = remaining_ms(deadline_ms);
+            if (timeout <= 0) return false;
+            struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+            int pr = poll(&pfd, 1, timeout);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) return false;
+            continue;
+        }
+        return false;
     }
     return true;
 }
 
-static bool dbus_read_exact(int fd, void *buf, size_t len, uint64_t deadline_ms) {
+static bool dbus_fill_read_buf(struct kindle_dbus_client *c, uint64_t deadline_ms) {
+    if (c->read_pos < c->read_len) return true;
+    c->read_pos = 0;
+    c->read_len = 0;
+    for (;;) {
+        ssize_t n = read(c->fd, c->read_buf, sizeof(c->read_buf));
+        if (n > 0) {
+            c->read_len = (size_t)n;
+            return true;
+        }
+        if (n == 0) return false;
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            int timeout = remaining_ms(deadline_ms);
+            if (timeout <= 0) return false;
+            struct pollfd pfd = {.fd = c->fd, .events = POLLIN};
+            int pr = poll(&pfd, 1, timeout);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) return false;
+            continue;
+        }
+        return false;
+    }
+}
+
+static bool dbus_read_exact(struct kindle_dbus_client *c,
+                            void *buf,
+                            size_t len,
+                            uint64_t deadline_ms) {
     unsigned char *p = (unsigned char *)buf;
     while (len > 0) {
-        int timeout = remaining_ms(deadline_ms);
-        if (timeout <= 0) return false;
-        struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int pr = poll(&pfd, 1, timeout);
-        if (pr < 0 && errno == EINTR) continue;
-        if (pr <= 0) return false;
-        ssize_t n = read(fd, p, len);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        p += (size_t)n;
-        len -= (size_t)n;
+        size_t avail = c->read_len - c->read_pos;
+        if (avail > 0) {
+            size_t take = avail < len ? avail : len;
+            memcpy(p, c->read_buf + c->read_pos, take);
+            c->read_pos += take;
+            p += take;
+            len -= take;
+            continue;
+        }
+        if (len >= sizeof(c->read_buf)) {
+            c->read_pos = 0;
+            c->read_len = 0;
+            ssize_t n = read(c->fd, p, len);
+            if (n > 0) {
+                p += (size_t)n;
+                len -= (size_t)n;
+                continue;
+            }
+            if (n == 0) return false;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                int timeout = remaining_ms(deadline_ms);
+                if (timeout <= 0) return false;
+                struct pollfd pfd = {.fd = c->fd, .events = POLLIN};
+                int pr = poll(&pfd, 1, timeout);
+                if (pr < 0 && errno == EINTR) continue;
+                if (pr <= 0) return false;
+                continue;
+            }
+            return false;
+        }
+        if (!dbus_fill_read_buf(c, deadline_ms)) return false;
     }
     return true;
 }
 
-static bool dbus_read_line_crlf(int fd, char *buf, size_t cap, uint64_t deadline_ms) {
+static bool dbus_read_line_crlf(struct kindle_dbus_client *c,
+                                char *buf,
+                                size_t cap,
+                                uint64_t deadline_ms) {
     size_t used = 0;
     while (used + 1 < cap) {
-        char c = 0;
-        if (!dbus_read_exact(fd, &c, 1, deadline_ms)) return false;
-        buf[used++] = c;
-        if (used >= 2 && buf[used - 2] == '\r' && buf[used - 1] == '\n') {
-            buf[used] = '\0';
-            return true;
+        if (c->read_pos >= c->read_len) {
+            if (!dbus_fill_read_buf(c, deadline_ms)) return false;
+        }
+        while (c->read_pos < c->read_len && used + 1 < cap) {
+            char ch = (char)c->read_buf[c->read_pos++];
+            buf[used++] = ch;
+            if (used >= 2 && buf[used - 2] == '\r' && buf[used - 1] == '\n') {
+                buf[used] = '\0';
+                return true;
+            }
         }
     }
     return false;
@@ -348,10 +410,12 @@ static void copy_bounded(char *dst, size_t cap, const unsigned char *src, size_t
     dst[take] = '\0';
 }
 
-static bool dbus_read_frame(int fd, uint64_t deadline_ms, struct dbus_frame *out) {
+static bool dbus_read_frame(struct kindle_dbus_client *c,
+                            uint64_t deadline_ms,
+                            struct dbus_frame *out) {
     memset(out, 0, sizeof(*out));
     unsigned char hdr[16];
-    if (!dbus_read_exact(fd, hdr, sizeof(hdr), deadline_ms)) return false;
+    if (!dbus_read_exact(c, hdr, sizeof(hdr), deadline_ms)) return false;
     if ((hdr[0] != 'l' && hdr[0] != 'B') || hdr[3] != 1) return false;
     bool le = (hdr[0] == 'l');
     uint8_t mtype = hdr[1];
@@ -364,7 +428,7 @@ static bool dbus_read_frame(int fd, uint64_t deadline_ms, struct dbus_frame *out
     size_t total_payload = fields_padded + (size_t)body_len;
     unsigned char *payload = (unsigned char *)malloc(total_payload + 1);
     if (!payload) return false;
-    if (total_payload > 0 && !dbus_read_exact(fd, payload, total_payload, deadline_ms)) {
+    if (total_payload > 0 && !dbus_read_exact(c, payload, total_payload, deadline_ms)) {
         free(payload);
         return false;
     }
@@ -537,10 +601,17 @@ bool kindle_dbus_connect(struct kindle_dbus_client *client,
         return false;
     }
 
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) != 0) {
+        close(fd);
+        return false;
+    }
+    client->fd = fd;
+
     char uid_dec[32], auth[128];
     int uid_len = snprintf(uid_dec, sizeof(uid_dec), "%u", (unsigned)geteuid());
     if (uid_len <= 0 || (size_t)uid_len >= sizeof(uid_dec)) {
-        close(fd);
+        kindle_dbus_close(client);
         return false;
     }
     size_t pos = 0;
@@ -550,27 +621,26 @@ bool kindle_dbus_connect(struct kindle_dbus_client *client,
     for (int i = 0; i < uid_len; ++i) {
         int w = snprintf(auth + pos, sizeof(auth) - pos, "%02x", (unsigned char)uid_dec[i]);
         if (w != 2) {
-            close(fd);
+            kindle_dbus_close(client);
             return false;
         }
         pos += 2;
     }
     if (sizeof(auth) - pos < 2) {
-        close(fd);
+        kindle_dbus_close(client);
         return false;
     }
     auth[pos++] = '\r';
     auth[pos++] = '\n';
 
     char line[256];
-    if (!dbus_write_all(fd, auth, pos, deadline_ms) ||
-        !dbus_read_line_crlf(fd, line, sizeof(line), deadline_ms) ||
+    if (!dbus_write_all(client->fd, auth, pos, deadline_ms) ||
+        !dbus_read_line_crlf(client, line, sizeof(line), deadline_ms) ||
         strncmp(line, "OK ", 3) != 0) {
-        close(fd);
+        kindle_dbus_close(client);
         return false;
     }
 
-    client->fd = fd;
     uint32_t hello_serial = next_serial(client);
     struct dbus_msg_buf hello;
     if (!dbus_encode_call(&hello, hello_serial, "org.freedesktop.DBus",
@@ -581,14 +651,14 @@ bool kindle_dbus_connect(struct kindle_dbus_client *client,
     unsigned char begin_and_hello[7 + sizeof(hello.data)];
     memcpy(begin_and_hello, "BEGIN\r\n", 7);
     memcpy(begin_and_hello + 7, hello.data, hello.len);
-    if (!dbus_write_all(fd, begin_and_hello, 7 + hello.len, deadline_ms)) {
+    if (!dbus_write_all(client->fd, begin_and_hello, 7 + hello.len, deadline_ms)) {
         kindle_dbus_close(client);
         return false;
     }
 
     for (;;) {
         struct dbus_frame f;
-        if (!dbus_read_frame(fd, deadline_ms, &f)) {
+        if (!dbus_read_frame(client, deadline_ms, &f)) {
             kindle_dbus_close(client);
             return false;
         }
@@ -677,7 +747,7 @@ bool kindle_dbus_lipc_query_batch(struct kindle_dbus_client *client,
         }
 
         struct dbus_frame f;
-        if (!dbus_read_frame(client->fd, wait_dl, &f)) {
+        if (!dbus_read_frame(client, wait_dl, &f)) {
             return pending_req == 0;
         }
         if (f.mtype == DBUS_MSG_SIGNAL) {
@@ -759,7 +829,7 @@ bool kindle_dbus_lipc_get_int(struct kindle_dbus_client *client,
 
     for (;;) {
         struct dbus_frame f;
-        if (!dbus_read_frame(client->fd, deadline_ms, &f)) return false;
+        if (!dbus_read_frame(client, deadline_ms, &f)) return false;
         if (f.mtype == DBUS_MSG_SIGNAL) {
             enqueue_signal_frame(client, &f);
             free(f.payload);
@@ -803,7 +873,7 @@ bool kindle_dbus_lipc_set_int(struct kindle_dbus_client *client,
 
     for (;;) {
         struct dbus_frame f;
-        if (!dbus_read_frame(client->fd, deadline_ms, &f)) return false;
+        if (!dbus_read_frame(client, deadline_ms, &f)) return false;
         if (f.mtype == DBUS_MSG_SIGNAL) {
             enqueue_signal_frame(client, &f);
             free(f.payload);
@@ -860,7 +930,7 @@ bool kindle_dbus_add_match_batch(struct kindle_dbus_client *client,
     size_t pending = count;
     while (pending > 0) {
         struct dbus_frame f;
-        if (!dbus_read_frame(client->fd, deadline_ms, &f)) return false;
+        if (!dbus_read_frame(client, deadline_ms, &f)) return false;
         if (f.mtype == DBUS_MSG_SIGNAL) {
             enqueue_signal_frame(client, &f);
             free(f.payload);
@@ -885,6 +955,11 @@ bool kindle_dbus_add_match_batch(struct kindle_dbus_client *client,
     return true;
 }
 
+bool kindle_dbus_has_buffered_data(const struct kindle_dbus_client *client) {
+    if (!client || client->fd < 0) return false;
+    return client->read_pos < client->read_len || client->sig_count > 0;
+}
+
 int kindle_dbus_poll_signal(struct kindle_dbus_client *client,
                             int timeout_ms,
                             struct kindle_dbus_signal *out) {
@@ -901,36 +976,38 @@ int kindle_dbus_poll_signal(struct kindle_dbus_client *client,
     uint64_t deadline = timeout_ms > 0 ? (now + (uint64_t)timeout_ms) : now;
 
     for (;;) {
-        int wait_ms = 0;
-        if (timeout_ms < 0) {
-            wait_ms = -1;
-        } else if (timeout_ms > 0) {
-            wait_ms = remaining_ms(deadline);
-            if (wait_ms <= 0) return 0;
-        }
-        struct pollfd pfd = {.fd = client->fd, .events = POLLIN};
-        int pr = poll(&pfd, 1, wait_ms);
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (pr == 0) return 0;
-        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
-            if (!(pfd.revents & POLLIN)) return -1;
+        if (client->read_pos >= client->read_len) {
+            int wait_ms = 0;
+            if (timeout_ms < 0) {
+                wait_ms = -1;
+            } else if (timeout_ms > 0) {
+                wait_ms = remaining_ms(deadline);
+                if (wait_ms <= 0) return 0;
+            }
+            struct pollfd pfd = {.fd = client->fd, .events = POLLIN};
+            int pr = poll(&pfd, 1, wait_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                return -1;
+            }
+            if (pr == 0) return 0;
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                if (!(pfd.revents & POLLIN)) return -1;
+            }
         }
 
         uint64_t frame_deadline = (timeout_ms < 0)
                                       ? (kindle_dbus_monotonic_ms() + 2000ULL)
                                       : (deadline + 500ULL);
         struct dbus_frame f;
-        if (!dbus_read_frame(client->fd, frame_deadline, &f)) return -1;
+        if (!dbus_read_frame(client, frame_deadline, &f)) return -1;
         if (f.mtype == DBUS_MSG_SIGNAL) {
             frame_to_signal(&f, out);
             free(f.payload);
             return 1;
         }
         free(f.payload);
-        /* For timeout_ms == 0, keep draining any queued non-signal frames until
-         * a signal is found or poll(..., 0) confirms the socket buffer is empty. */
+        /* For timeout_ms == 0, keep draining any buffered/queued non-signal
+         * frames until a signal is found or the socket buffer is empty. */
     }
 }

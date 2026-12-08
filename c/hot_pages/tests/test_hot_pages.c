@@ -109,6 +109,29 @@ static void test_mirror_fuse_exec_and_pread(void) {
     assert(kindle_hp_pread_runs(dst, &run, 1, 16384) == sizeof(data));
     assert(kindle_hp_prefetch_prefix(dst, 32768, 16384, false) == 32768);
 
+#if defined(__linux__)
+    /* Multi-run non-resident filter over a single mmap: warm pages should be filtered out,
+     * and out-of-bounds / zero-length runs should be ignored safely. */
+    struct kindle_hp_run multi_in[4] = {
+        {.offset = 40960, .len = 8192},
+        {.offset = 4096, .len = 8192},
+        {.offset = 0, .len = 0},
+        {.offset = sizeof(data) + 4096, .len = 4096},
+    };
+    struct kindle_hp_run multi_out[8];
+    assert(kindle_hp_filter_non_resident(dst, multi_in, 4, multi_out, 8) == 0);
+
+    int dfd = open(dst, O_RDONLY);
+    assert(dfd >= 0);
+    (void)posix_fadvise(dfd, 0, 0, POSIX_FADV_DONTNEED);
+    close(dfd);
+    size_t cold_n = kindle_hp_filter_non_resident(dst, multi_in, 4, multi_out, 8);
+    for (size_t i = 0; i < cold_n; ++i) {
+        assert(multi_out[i].len > 0);
+        assert(multi_out[i].offset + (uint64_t)multi_out[i].len <= sizeof(data));
+    }
+#endif
+
     unlink(src);
     unlink(dst);
     rmdir(dir);

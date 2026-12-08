@@ -11,6 +11,7 @@ use std::os::{
 
 // Touchscreen driver event. Layout has to match exactly what the kernel writes.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct TouchInputEvent {
     timestamp_seconds: libc::c_ulong,
     timestamp_microseconds: libc::c_ulong,
@@ -33,6 +34,7 @@ const TOUCH_POSITION_Y: u16 = 0x36;
 const TOUCH_TRACKING_ID: u16 = 0x39;
 const BTN_TOUCH: u16 = 0x14a;
 const MAX_QUEUED_EVENTS: usize = 4096;
+const READ_BATCH_EVENTS: usize = 32;
 
 // The following constants/functions replicate Linux kernel C macros from <linux/input.h>
 // that aren't exposed by the `libc` crate. The formulas expand the _IOW/_IOR macro:
@@ -469,10 +471,20 @@ impl TouchInput {
 
     /// Bounded draining prevents an unresponsive input source from pinning the UI.
     pub(crate) fn drain_pending(&mut self) -> std::io::Result<()> {
-        for _ in 0..MAX_QUEUED_EVENTS {
-            if self.read_event()?.is_none() {
+        let mut batch = [const { std::mem::MaybeUninit::<TouchInputEvent>::uninit() }; READ_BATCH_EVENTS];
+        let mut drained = 0usize;
+        while drained < MAX_QUEUED_EVENTS {
+            let limit = (MAX_QUEUED_EVENTS - drained).min(READ_BATCH_EVENTS);
+            let count = self.read_events(&mut batch[..limit])?;
+            if count == 0 {
                 return Ok(());
             }
+            for slot in &batch[..count] {
+                // SAFETY: `read_events` initialized `batch[..count]` with kernel records.
+                let event = unsafe { slot.assume_init_read() };
+                self.reorientation.observe(event.kind, event.code);
+            }
+            drained += count;
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
@@ -481,10 +493,20 @@ impl TouchInput {
     }
 
     fn drain_reorientation(&mut self) -> std::io::Result<usize> {
-        for count in 0..MAX_QUEUED_EVENTS {
-            if self.read_event()?.is_none() {
-                return Ok(count);
+        let mut batch = [const { std::mem::MaybeUninit::<TouchInputEvent>::uninit() }; READ_BATCH_EVENTS];
+        let mut drained = 0usize;
+        while drained < MAX_QUEUED_EVENTS {
+            let limit = (MAX_QUEUED_EVENTS - drained).min(READ_BATCH_EVENTS);
+            let count = self.read_events(&mut batch[..limit])?;
+            if count == 0 {
+                return Ok(drained);
             }
+            for slot in &batch[..count] {
+                // SAFETY: `read_events` initialized `batch[..count]` with kernel records.
+                let event = unsafe { slot.assume_init_read() };
+                self.reorientation.observe(event.kind, event.code);
+            }
+            drained += count;
         }
         Err(snapshot_pending())
     }
@@ -494,7 +516,8 @@ impl TouchInput {
         self.synchronize_state()
     }
 
-    /// Read any waiting touch events and forward them to the window as pointer events.
+    /// Read any waiting touch events in stack-allocated batches and forward them
+    /// to the window as pointer events.
     pub(crate) fn poll(
         &mut self,
         window: &MinimalSoftwareWindow,
@@ -505,21 +528,35 @@ impl TouchInput {
             return Ok(());
         }
         self.state.rotation = rotation;
-        for _ in 0..MAX_QUEUED_EVENTS {
-            let Some(event) = self.read_event()? else {
+        let mut batch = [const { std::mem::MaybeUninit::<TouchInputEvent>::uninit() }; READ_BATCH_EVENTS];
+        let mut processed = 0usize;
+        while processed < MAX_QUEUED_EVENTS {
+            let limit = (MAX_QUEUED_EVENTS - processed).min(READ_BATCH_EVENTS);
+            let count = self.read_events(&mut batch[..limit])?;
+            if count == 0 {
                 return Ok(());
-            };
+            }
+            for slot in &batch[..count] {
+                // SAFETY: `read_events` initialized `batch[..count]` with kernel records.
+                let event = unsafe { slot.assume_init_read() };
+                self.reorientation.observe(event.kind, event.code);
+                if !self.reorientation.snapshot_required
+                    && let Some(pointer_event) = self.state.process_event(
+                        event.kind,
+                        event.code,
+                        event.value,
+                        window.scale_factor(),
+                    )
+                {
+                    forward_pointer_event(pointer_event, observer, |pointer_event| {
+                        let _ = window.dispatch_event(pointer_event);
+                    });
+                }
+            }
             if self.reorientation.snapshot_required {
                 return Err(snapshot_pending());
             }
-            if let Some(event) =
-                self.state
-                    .process_event(event.kind, event.code, event.value, window.scale_factor())
-            {
-                forward_pointer_event(event, observer, |event| {
-                    let _ = window.dispatch_event(event);
-                });
-            }
+            processed += count;
         }
         Err(std::io::Error::new(
             std::io::ErrorKind::WouldBlock,
@@ -527,22 +564,23 @@ impl TouchInput {
         ))
     }
 
-    fn read_event(&mut self) -> std::io::Result<Option<TouchInputEvent>> {
-        let mut event = TouchInputEvent {
-            timestamp_seconds: 0,
-            timestamp_microseconds: 0,
-            kind: 0,
-            code: 0,
-            value: 0,
-        };
+    fn read_events(
+        &mut self,
+        buf: &mut [std::mem::MaybeUninit<TouchInputEvent>],
+    ) -> std::io::Result<usize> {
+        let event_size = std::mem::size_of::<TouchInputEvent>();
+        let max_bytes = buf.len() * event_size;
+        if max_bytes == 0 {
+            return Ok(0);
+        }
         let bytes_read = loop {
-            // SAFETY: This matching native input_event buffer remains live. A
-            // nonblocking evdev read returns complete records or an error.
+            // SAFETY: `buf` is a valid, aligned stack buffer of `max_bytes` bytes.
+            // A nonblocking evdev read returns complete `input_event` records or an error.
             let read = unsafe {
                 libc::read(
                     self.file_descriptor,
-                    &mut event as *mut TouchInputEvent as *mut libc::c_void,
-                    std::mem::size_of::<TouchInputEvent>(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    max_bytes,
                 )
             };
             if read < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
@@ -551,22 +589,22 @@ impl TouchInput {
             }
             break read;
         };
-        if bytes_read == std::mem::size_of::<TouchInputEvent>() as isize {
-            self.reorientation.observe(event.kind, event.code);
-            return Ok(Some(event));
-        }
         if bytes_read < 0 {
             let error = std::io::Error::last_os_error();
             return if error.kind() == std::io::ErrorKind::WouldBlock {
-                Ok(None)
+                Ok(0)
             } else {
                 Err(error)
             };
         }
-        Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "native touch returned an incomplete input event",
-        ))
+        let bytes_read = bytes_read as usize;
+        if bytes_read == 0 || bytes_read % event_size != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "native touch returned an incomplete input event",
+            ));
+        }
+        Ok(bytes_read / event_size)
     }
 }
 
@@ -1427,5 +1465,108 @@ mod tests {
         assert!(!lists_accelerometer("B: ABS=260000 1000000\n"));
         // Pen: pressure plus x/y.
         assert!(!lists_accelerometer("B: ABS=1000003\n"));
+    }
+
+    #[test]
+    fn batched_poll_drains_multi_batch_events_in_order_and_handles_drop_boundaries() {
+        use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+
+        let mut fds = [-1; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) },
+            0
+        );
+        let mut writer = unsafe { std::fs::File::from_raw_fd(fds[1]) };
+        let mut touch = super::TouchInput {
+            file_descriptor: fds[0],
+            active: true,
+            state: protocol_b_state(0, &[(0, 0, -1)]),
+            reorientation: super::ReorientationDrain::default(),
+        };
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::ReusedBuffer);
+        window.dispatch_event(WindowEvent::ScaleFactorChanged { scale_factor: 2.0 });
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let sink = observed.clone();
+        let observer: InputObserver = Rc::new(RefCell::new(Some(Box::new(move |ev| {
+            sink.borrow_mut().push(match *ev {
+                WindowEvent::PointerPressed { position, .. } => ("press", position),
+                WindowEvent::PointerMoved { position } => ("move", position),
+                WindowEvent::PointerReleased { position, .. } => ("release", position),
+                _ => ("other", LogicalPosition::new(-1.0, -1.0)),
+            });
+            true
+        }))));
+
+        let make_ev = |kind: u16, code: u16, value: i32| super::TouchInputEvent {
+            timestamp_seconds: 0,
+            timestamp_microseconds: 0,
+            kind,
+            code,
+            value,
+        };
+        let write_evs = |w: &mut std::fs::File, evs: &[super::TouchInputEvent]| {
+            let bytes = unsafe {
+                std::slice::from_raw_parts(evs.as_ptr().cast::<u8>(), std::mem::size_of_val(evs))
+            };
+            w.write_all(bytes).unwrap();
+        };
+
+        // Write > READ_BATCH_EVENTS (32) events in one go: 1 press + 18 moves + 1 release = 42 events.
+        let mut events = Vec::new();
+        events.push(make_ev(EVENT_ABSOLUTE_AXIS, TOUCH_TRACKING_ID, 1));
+        events.push(make_ev(EVENT_ABSOLUTE_AXIS, TOUCH_POSITION_X, 200));
+        events.push(make_ev(EVENT_ABSOLUTE_AXIS, TOUCH_POSITION_Y, 400));
+        events.push(make_ev(EVENT_SYNC, SYNC_REPORT, 0));
+        for step in 1..=18i32 {
+            events.push(make_ev(EVENT_ABSOLUTE_AXIS, TOUCH_POSITION_X, 200 + step * 10));
+            events.push(make_ev(EVENT_SYNC, SYNC_REPORT, 0));
+        }
+        events.push(make_ev(EVENT_ABSOLUTE_AXIS, TOUCH_TRACKING_ID, -1));
+        events.push(make_ev(EVENT_SYNC, SYNC_REPORT, 0));
+        assert!(events.len() > super::READ_BATCH_EVENTS);
+        write_evs(&mut writer, &events);
+
+        touch.poll(&window, 0, &observer).unwrap();
+        // Empty pipe returns Ok(()) via EAGAIN.
+        touch.poll(&window, 0, &observer).unwrap();
+
+        let got = observed.borrow();
+        assert_eq!(got.len(), 20);
+        assert_eq!(got[0], ("press", LogicalPosition::new(100.0, 200.0)));
+        for step in 1..=18usize {
+            assert_eq!(
+                got[step],
+                ("move", LogicalPosition::new(100.0 + (step as f32) * 5.0, 200.0))
+            );
+        }
+        assert_eq!(got[19], ("release", LogicalPosition::new(190.0, 200.0)));
+        drop(got);
+
+        // A SYN_DROPPED followed by SYN_REPORT inside the same read batch must
+        // suppress post-drop events, return WouldBlock, and not lose SYN_REPORT.
+        observed.borrow_mut().clear();
+        write_evs(
+            &mut writer,
+            &[
+                make_ev(EVENT_ABSOLUTE_AXIS, TOUCH_TRACKING_ID, 2),
+                make_ev(EVENT_SYNC, SYNC_REPORT, 0),
+                make_ev(EVENT_SYNC, super::SYNC_DROPPED, 0),
+                make_ev(EVENT_ABSOLUTE_AXIS, TOUCH_POSITION_X, 500),
+                make_ev(EVENT_SYNC, SYNC_REPORT, 0),
+            ],
+        );
+        let err = touch.poll(&window, 0, &observer).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(observed.borrow().len(), 1);
+        assert!(touch.reorientation.snapshot_required);
+        assert!(!touch.reorientation.awaiting_report);
+
+        // Truncated/closed pipe returns UnexpectedEof.
+        writer.write_all(&[0u8; 3]).unwrap();
+        let err = touch.drain_pending().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

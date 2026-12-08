@@ -691,34 +691,71 @@ impl Framebuffer {
             return;
         }
         let bpp = self.bytes_per_pixel;
-        let native_gray = encode_native_gray(value, self.inverted_gray8.get());
+        let width = self.width as usize;
+        let height = self.height as usize;
+        let row_bytes = width * bpp;
+        let inverted_gray8 = self.inverted_gray8.get();
+        let native_gray = encode_native_gray(value, inverted_gray8);
         let fallback = self.software_dither_active();
         self.mapped_software_dithered.set(fallback);
-        for y in 0..self.height as usize {
-            let row = unsafe {
-                std::slice::from_raw_parts_mut(
-                    self.map.add(y * self.stride),
-                    self.width as usize * bpp,
-                )
-            };
-            if fallback {
-                for (x, pixel) in row.chunks_exact_mut(bpp).enumerate() {
-                    let value = software_gray(value, x, y);
-                    if bpp == 1 {
-                        pixel[0] = encode_native_gray(value, self.inverted_gray8.get());
-                    } else {
-                        pixel.copy_from_slice(&[value, value, value, 0xff]);
+        if fallback {
+            // The 4x4 Bayer matrix depends only on `(x & 3, y & 3)`, so a
+            // constant fill has at most 4 distinct dithered scanlines. Build
+            // them in cached RAM and copy each row contiguously to /dev/fb0.
+            let pattern_rows = height.min(4);
+            let mut patterns = vec![0u8; pattern_rows * row_bytes];
+            for ry in 0..pattern_rows {
+                let pattern = &mut patterns[ry * row_bytes..(ry + 1) * row_bytes];
+                if bpp == 1 {
+                    let tile = [
+                        encode_native_gray(software_gray(value, 0, ry), inverted_gray8),
+                        encode_native_gray(software_gray(value, 1, ry), inverted_gray8),
+                        encode_native_gray(software_gray(value, 2, ry), inverted_gray8),
+                        encode_native_gray(software_gray(value, 3, ry), inverted_gray8),
+                    ];
+                    let mut chunks = pattern.chunks_exact_mut(4);
+                    for chunk in &mut chunks {
+                        chunk.copy_from_slice(&tile);
+                    }
+                    let rem = chunks.into_remainder();
+                    rem.copy_from_slice(&tile[..rem.len()]);
+                } else {
+                    let tile = [
+                        software_gray(value, 0, ry),
+                        software_gray(value, 1, ry),
+                        software_gray(value, 2, ry),
+                        software_gray(value, 3, ry),
+                    ];
+                    for (x, pixel) in pattern.chunks_exact_mut(4).enumerate() {
+                        let g = tile[x & 3];
+                        pixel.copy_from_slice(&[g, g, g, 0xff]);
                     }
                 }
-            } else {
-                match bpp {
-                    1 => row.fill(native_gray),
-                    _ => {
-                        for px in row.chunks_exact_mut(4) {
-                            px.copy_from_slice(&[value, value, value, 0xff]);
-                        }
-                    }
-                }
+            }
+            for y in 0..height {
+                let row = unsafe {
+                    std::slice::from_raw_parts_mut(self.map.add(y * self.stride), row_bytes)
+                };
+                let start = (y & 3) * row_bytes;
+                row.copy_from_slice(&patterns[start..start + row_bytes]);
+            }
+        } else if bpp == 1 {
+            for y in 0..height {
+                let row = unsafe {
+                    std::slice::from_raw_parts_mut(self.map.add(y * self.stride), row_bytes)
+                };
+                row.fill(native_gray);
+            }
+        } else {
+            let mut row_buf = vec![0u8; row_bytes];
+            for px in row_buf.chunks_exact_mut(4) {
+                px.copy_from_slice(&[value, value, value, 0xff]);
+            }
+            for y in 0..height {
+                let row = unsafe {
+                    std::slice::from_raw_parts_mut(self.map.add(y * self.stride), row_bytes)
+                };
+                row.copy_from_slice(&row_buf);
             }
         }
     }
@@ -951,6 +988,31 @@ impl Framebuffer {
         Ok(receipt)
     }
 
+    #[inline]
+    fn write_dithered_row(
+        &self,
+        y: usize,
+        inverted: bool,
+        gray_row: &[u8],
+        out_row: &mut [u8],
+        dither_row: &mut [u8],
+    ) {
+        let width = self.width as usize;
+        let row_bytes = width * self.bytes_per_pixel;
+        if self.bytes_per_pixel == 1 {
+            software_gray_row(out_row, gray_row, 0, y, inverted);
+        } else {
+            software_gray_row(dither_row, gray_row, 0, y, false);
+            for (dst_px, &g) in out_row.chunks_exact_mut(4).zip(dither_row.iter()) {
+                dst_px.copy_from_slice(&[g, g, g, 0xff]);
+            }
+        }
+        // SAFETY: Coordinates remain within the owned visible mapping.
+        let dst_row =
+            unsafe { std::slice::from_raw_parts_mut(self.map.add(y * self.stride), row_bytes) };
+        dst_row.copy_from_slice(out_row);
+    }
+
     /// Rebuild from the canonical retained scene (or an immutable direct Gray8
     /// frame) after the accepted-update fence. Neither night mode nor native
     /// Y8INV is applied to an old output.
@@ -999,38 +1061,48 @@ impl Framebuffer {
                     && !scene.mode.black_and_white =>
             {
                 let src_bytes = crate::gray_target::Gray8Pixel::as_u8_slice(pixels);
+                let mut out_row = vec![0u8; width];
                 for y in 0..height {
                     let src_row = &src_bytes[y * width..(y + 1) * width];
+                    software_gray_row(&mut out_row, src_row, 0, y, inverted);
                     // SAFETY: Coordinates remain within the owned visible mapping.
                     let dst_row = unsafe {
                         std::slice::from_raw_parts_mut(self.map.add(y * self.stride), width)
                     };
-                    software_gray_row(dst_row, src_row, 0, y, inverted);
+                    dst_row.copy_from_slice(&out_row);
                 }
             }
             FallbackPixels::Scene(pixels) => {
+                let mut gray_row = vec![0u8; width];
+                let mut out_row = vec![0u8; width * self.bytes_per_pixel];
+                let mut dither_row = if self.bytes_per_pixel == 4 {
+                    vec![0u8; width]
+                } else {
+                    Vec::new()
+                };
                 for y in 0..height {
-                    for x in 0..width {
-                        let index = y * width + x;
-                        let gray = match pixels {
-                            ScenePixels::Gray(pixels) => scene.mode.grayscale(pixels[index].value()),
-                            ScenePixels::Rgb(pixels) => scene.mode.pixel(pixels[index]),
-                        };
-                        let gray = software_gray(gray, x, y);
-                        let offset = y * self.stride + x * self.bytes_per_pixel;
-                        // SAFETY: Coordinates remain within the owned visible mapping.
-                        unsafe {
-                            if self.bytes_per_pixel == 1 {
-                                *self.map.add(offset) = encode_native_gray(gray, inverted);
-                            } else {
-                                std::ptr::copy_nonoverlapping(
-                                    [gray, gray, gray, 0xff].as_ptr(),
-                                    self.map.add(offset),
-                                    4,
-                                );
-                            }
+                    let row_start = y * width;
+                    match pixels {
+                        ScenePixels::Gray(pixels) => {
+                            let src_row = crate::gray_target::Gray8Pixel::as_u8_slice(
+                                &pixels[row_start..row_start + width],
+                            );
+                            scene.mode.transform_gray_span(&mut gray_row, src_row);
+                        }
+                        ScenePixels::Rgb(pixels) => {
+                            scene.mode.transform_rgb_span(
+                                &mut gray_row,
+                                &pixels[row_start..row_start + width],
+                            );
                         }
                     }
+                    self.write_dithered_row(
+                        y,
+                        inverted,
+                        &gray_row,
+                        &mut out_row,
+                        &mut dither_row,
+                    );
                 }
             }
             FallbackPixels::DirectGray {
@@ -1048,42 +1120,57 @@ impl Framebuffer {
                 let x_end = x_start + sw;
                 let y_start = if !rotate_180 { y0 } else { height - y0 - sh };
                 let y_end = y_start + sh;
-                for y in 0..height {
-                    let row_in_src = y >= y_start && y < y_end;
-                    let src_row = if row_in_src {
-                        if !rotate_180 {
-                            y - y0
-                        } else {
-                            (height - 1 - y) - y0
-                        }
+                let paper_gray = scene.mode.grayscale(paper);
+                let mut gray_row = vec![paper_gray; width];
+                let mut out_row = vec![0u8; width * self.bytes_per_pixel];
+                let mut dither_row = if self.bytes_per_pixel == 4 {
+                    vec![0u8; width]
+                } else {
+                    Vec::new()
+                };
+                for y in 0..y_start {
+                    self.write_dithered_row(
+                        y,
+                        inverted,
+                        &gray_row,
+                        &mut out_row,
+                        &mut dither_row,
+                    );
+                }
+                for y in y_start..y_end {
+                    let src_y = if !rotate_180 {
+                        y - y0
                     } else {
-                        0
+                        (height - 1 - y) - y0
                     };
-                    for x in 0..width {
-                        let raw = if row_in_src && x >= x_start && x < x_end {
-                            let src_col = if !rotate_180 {
-                                x - x0
-                            } else {
-                                (sw - 1) - (x - right_margin)
-                            };
-                            src[src_row * sw + src_col]
-                        } else {
-                            paper
-                        };
-                        let gray = software_gray(scene.mode.grayscale(raw), x, y);
-                        let offset = y * self.stride + x * self.bytes_per_pixel;
-                        // SAFETY: Coordinates remain within the owned visible mapping.
-                        unsafe {
-                            if self.bytes_per_pixel == 1 {
-                                *self.map.add(offset) = encode_native_gray(gray, inverted);
-                            } else {
-                                std::ptr::copy_nonoverlapping(
-                                    [gray, gray, gray, 0xff].as_ptr(),
-                                    self.map.add(offset),
-                                    4,
-                                );
-                            }
-                        }
+                    let src_slice = &src[src_y * sw..(src_y + 1) * sw];
+                    if !rotate_180 {
+                        scene
+                            .mode
+                            .transform_gray_span(&mut gray_row[x_start..x_end], src_slice);
+                    } else {
+                        scene
+                            .mode
+                            .transform_gray_span_rev(&mut gray_row[x_start..x_end], src_slice);
+                    }
+                    self.write_dithered_row(
+                        y,
+                        inverted,
+                        &gray_row,
+                        &mut out_row,
+                        &mut dither_row,
+                    );
+                }
+                if y_end < height {
+                    gray_row[x_start..x_end].fill(paper_gray);
+                    for y in y_end..height {
+                        self.write_dithered_row(
+                            y,
+                            inverted,
+                            &gray_row,
+                            &mut out_row,
+                            &mut dither_row,
+                        );
                     }
                 }
             }
