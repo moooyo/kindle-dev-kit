@@ -17,8 +17,8 @@
 #   KINDLE_CARGO_OFFLINE   1 to pass --offline (default: 1); 0 to omit --offline
 #   KINDLE_CARGO_EXTRA_ARGS Optional extra arguments passed to cargo zigbuild (e.g. --bins)
 #   KINDLE_SYMBOL_ORDERING 1 for two-pass symbol ordering (default: 1); 0 for single pass
-#   KINDLE_ORDER_PROFILE   Path to app ordering profile JSON (required unless
-#                          KINDLE_ORDER_SCRIPT uses --app-rs)
+#   KINDLE_ORDER_PROFILE   Optional path to app ordering profile JSON
+#   KINDLE_TRACE_SYMBOLS   Optional path to real-device cold-start canonical symbol trace
 #   KINDLE_ORDER_SCRIPT    Optional custom symbol-order generator script
 #   KINDLE_RODATA_SCRIPT   Linker script (default: <kit>/linker/kindle-rodata-buckets.ld)
 #   KINDLE_EXTRA_RUSTFLAGS Additional RUSTFLAGS appended to the standard set
@@ -37,6 +37,7 @@ SYMBOL_ORDERING="${KINDLE_SYMBOL_ORDERING:-1}"
 RODATA_SCRIPT="${KINDLE_RODATA_SCRIPT:-${SCRIPT_DIR}/kindle-rodata-buckets.ld}"
 ORDER_SCRIPT="${KINDLE_ORDER_SCRIPT:-${SCRIPT_DIR}/generate_symbol_order.py}"
 ORDER_PROFILE="${KINDLE_ORDER_PROFILE:-}"
+TRACE_SYMBOLS="${KINDLE_TRACE_SYMBOLS:-}"
 
 export CARGO_TARGET_DIR
 
@@ -86,31 +87,29 @@ run_cargo_zigbuild
 
 APP_RS="$(find "${PROFILE_DIR}/build" -path '*/out/app.rs' 2>/dev/null | head -n 1 || true)"
 
+set -- "${ORDER_SCRIPT}" --map "${MAP_FILE}" --output "${ORDER_FILE}"
 if [ -n "${ORDER_PROFILE}" ]; then
+    set -- "$@" --profile "${ORDER_PROFILE}"
     if [ -n "${APP_RS}" ]; then
-        python3 "${ORDER_SCRIPT}" \
-            --map "${MAP_FILE}" \
-            --profile "${ORDER_PROFILE}" \
-            --slint-app-rs "${APP_RS}" \
-            --output "${ORDER_FILE}" \
-            --summary
-    else
-        python3 "${ORDER_SCRIPT}" \
-            --map "${MAP_FILE}" \
-            --profile "${ORDER_PROFILE}" \
-            --output "${ORDER_FILE}" \
-            --summary
+        set -- "$@" --slint-app-rs "${APP_RS}"
     fi
+    set -- "$@" --summary
+elif [ "${ORDER_SCRIPT}" = "${SCRIPT_DIR}/generate_symbol_order.py" ]; then
+    if [ -n "${APP_RS}" ]; then
+        set -- "$@" --slint-app-rs "${APP_RS}"
+    fi
+    set -- "$@" --summary
 else
     if [ -z "${APP_RS}" ]; then
         echo "error: could not locate generated app.rs" >&2
         exit 1
     fi
-    python3 "${ORDER_SCRIPT}" \
-        --app-rs "${APP_RS}" \
-        --map "${MAP_FILE}" \
-        --output "${ORDER_FILE}"
+    set -- "$@" --app-rs "${APP_RS}"
 fi
+if [ -n "${TRACE_SYMBOLS}" ] && [ -f "${TRACE_SYMBOLS}" ]; then
+    set -- "$@" --trace-symbols "${TRACE_SYMBOLS}"
+fi
+python3 "$@"
 
 touch "${WORK_DIR}/src/main.rs"
 run_cargo_zigbuild

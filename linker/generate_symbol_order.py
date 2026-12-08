@@ -158,6 +158,27 @@ INNER_BLOCK_RE = re.compile(
 )
 INNER_IDENT_RE = re.compile(r"\bInner[A-Za-z0-9_]+\b")
 SLINT_MOD_PREFIX_RE = re.compile(r"slint_generated[A-Za-z0-9_]+::")
+RUST_HASH_SUFFIX_RE = re.compile(r"::h[0-9a-f]{16}\b")
+RUST_V0_CRATE_HASH_RE = re.compile(r"\[[0-9a-f]{16}\]::")
+
+
+def canonical_trace_key(demangled: str, mangled: str) -> str:
+    """Return a rebuild-stable symbol identity for matching real-device traces."""
+    raw = demangled.strip() if demangled and demangled.strip() else mangled.strip()
+    key = RUST_HASH_SUFFIX_RE.sub("", raw)
+    key = RUST_V0_CRATE_HASH_RE.sub("::", key)
+    return key
+
+
+def load_trace_symbols(trace_path: Path) -> set[str]:
+    """Load canonical symbol keys from a trace file (one key per non-comment line)."""
+    keys: set[str] = set()
+    for line in trace_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        keys.add(canonical_trace_key(stripped, stripped))
+    return keys
 
 
 def extract_brace_block(text: str, start: int) -> str:
@@ -235,12 +256,13 @@ def collect_hot_slint_inners(
     return hot
 
 
-def parse_lld_text_symbols(map_path: Path) -> list[tuple[int, str, str, str, bool]]:
-    """Parse LLD `--Map` output into `(size, obj, mangled, demangled, is_unlikely)` rows."""
+def parse_lld_text_symbols_with_vma(map_path: Path) -> list[tuple[int, int, str, str, str, bool]]:
+    """Parse LLD `--Map` output into `(vma, size, obj, mangled, demangled, is_unlikely)` rows."""
     in_text = False
-    entries: list[tuple[int, str, str, str, bool]] = []
+    entries: list[tuple[int, int, str, str, str, bool]] = []
     cur_obj = ""
     cur_sz = 0
+    cur_sec_vma = 0
     cur_mangled: str | None = None
     cur_unlikely = False
 
@@ -249,7 +271,8 @@ def parse_lld_text_symbols(map_path: Path) -> list[tuple[int, str, str, str, boo
             match = HEX_ROW_RE.match(line)
             if not match:
                 continue
-            _, _, sz_hex, _, rest = match.groups()
+            vma_hex, _, sz_hex, _, rest = match.groups()
+            vma = int(vma_hex, 16)
             size = int(sz_hex, 16)
             lead = len(rest) - len(rest.lstrip(" "))
             text = rest.strip()
@@ -264,6 +287,7 @@ def parse_lld_text_symbols(map_path: Path) -> list[tuple[int, str, str, str, boo
                 cur_obj, cur_sec = text.split(":(", 1)
                 cur_sec = cur_sec[:-1]
                 cur_sz = size
+                cur_sec_vma = vma
                 if cur_sec.startswith(".text.unlikely."):
                     cur_mangled = cur_sec[15:]
                     cur_unlikely = True
@@ -278,12 +302,23 @@ def parse_lld_text_symbols(map_path: Path) -> list[tuple[int, str, str, str, boo
                     continue
                 mangled = cur_mangled if cur_mangled else text
                 use_sz = size if size > 0 else cur_sz
-                entries.append((use_sz, cur_obj, mangled, text, cur_unlikely))
+                use_vma = vma if vma > 0 else cur_sec_vma
+                entries.append((use_vma, use_sz, cur_obj, mangled, text, cur_unlikely))
                 if cur_mangled:
                     cur_mangled = None
                     cur_sz = 0
                     cur_unlikely = False
     return entries
+
+
+def parse_lld_text_symbols(map_path: Path) -> list[tuple[int, str, str, str, bool]]:
+    """Parse LLD `--Map` output into `(size, obj, mangled, demangled, is_unlikely)` rows."""
+    return [
+        (size, obj, mangled, demangled, is_unlikely)
+        for _vma, size, obj, mangled, demangled, is_unlikely in parse_lld_text_symbols_with_vma(
+            map_path
+        )
+    ]
 
 
 def normalize_demangled(symbol: str) -> str:
@@ -428,6 +463,7 @@ def generate_order_with_stats(
     map_path: Path,
     profile: dict[str, object],
     slint_app_rs: Path | None = None,
+    trace_symbols: set[str] | None = None,
 ) -> tuple[list[str], dict[str, int]]:
     hot_inners: set[str] = set()
     if slint_app_rs is not None:
@@ -438,8 +474,11 @@ def generate_order_with_stats(
         )
 
     entries = parse_lld_text_symbols(map_path)
-    buckets: dict[int, list[str]] = defaultdict(list)
-    phase_bytes: dict[int, int] = defaultdict(int)
+    tier0_buckets: dict[int, list[str]] = defaultdict(list)
+    tier0_bytes = 0
+    tier0_count = 0
+    tier1_buckets: dict[int, list[str]] = defaultdict(list)
+    tier1_bytes = 0
     seen: set[str] = set()
     total_bytes = sum(entry[0] for entry in entries)
     for size, obj, mangled, demangled, is_unlikely in entries:
@@ -453,18 +492,33 @@ def generate_order_with_stats(
             hot_inners=hot_inners,
             profile=profile,
         )
+        if trace_symbols is not None:
+            key = canonical_trace_key(demangled, mangled)
+            in_trace = (not is_unlikely) and (key in trace_symbols)
+            is_mandatory_entry = mangled in ("_start", "main", "__libc_start_main")
+            if in_trace or is_mandatory_entry:
+                seen.add(mangled)
+                tier0_buckets[phase if phase is not None else 55].append(mangled)
+                tier0_bytes += size
+                tier0_count += 1
+                continue
         if phase is not None:
             seen.add(mangled)
-            buckets[phase].append(mangled)
-            phase_bytes[phase] += size
+            tier1_buckets[phase].append(mangled)
+            tier1_bytes += size
 
     ordered: list[str] = []
-    hot_bytes = 0
-    for phase in sorted(buckets):
-        hot_bytes += phase_bytes[phase]
-        ordered.extend(buckets[phase])
+    for phase in sorted(tier0_buckets):
+        ordered.extend(tier0_buckets[phase])
+    for phase in sorted(tier1_buckets):
+        ordered.extend(tier1_buckets[phase])
+
+    hot_bytes = tier0_bytes + tier1_bytes
     return ordered, {
         "symbols": len(ordered),
+        "trace_symbols": tier0_count,
+        "trace_bytes": tier0_bytes,
+        "fallback_bytes": tier1_bytes,
         "hot_bytes": hot_bytes,
         "total_bytes": total_bytes,
         "hot_inners": len(hot_inners),
@@ -475,15 +529,18 @@ def generate_order(
     map_path: Path,
     profile: dict[str, object],
     slint_app_rs: Path | None = None,
+    trace_symbols: set[str] | None = None,
 ) -> list[str]:
-    ordered, _stats = generate_order_with_stats(map_path, profile, slint_app_rs)
+    ordered, _stats = generate_order_with_stats(
+        map_path, profile, slint_app_rs, trace_symbols=trace_symbols
+    )
     return ordered
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--map", type=Path, required=True, help="LLD --Map file from Pass 1")
-    parser.add_argument("--profile", type=Path, required=True, help="App ordering profile JSON")
+    parser.add_argument("--profile", type=Path, help="Optional app ordering profile JSON")
     parser.add_argument(
         "--slint-app-rs",
         "--app-rs",
@@ -491,21 +548,38 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="Optional Slint generated app.rs for component-graph pruning",
     )
+    parser.add_argument(
+        "--trace-symbols",
+        type=Path,
+        help="Optional real-device cold-start canonical symbol trace (packs traced symbols in Tier 0 ahead of heuristics)",
+    )
     parser.add_argument("--output", type=Path, required=True, help="Output --symbol-ordering-file path")
     parser.add_argument("--summary", action="store_true", help="Print hot/total .text byte summary")
     args = parser.parse_args(argv)
 
-    profile = json.loads(args.profile.read_text(encoding="utf-8"))
-    ordered, stats = generate_order_with_stats(args.map, profile, args.slint_app_rs)
+    profile = json.loads(args.profile.read_text(encoding="utf-8")) if args.profile else {}
+    trace_set = load_trace_symbols(args.trace_symbols) if args.trace_symbols else None
+    ordered, stats = generate_order_with_stats(
+        args.map, profile, args.slint_app_rs, trace_symbols=trace_set
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("\n".join(ordered) + ("\n" if ordered else ""), encoding="utf-8")
     if args.summary:
-        print(
-            f"wrote {stats['symbols']} symbols "
-            f"({stats['hot_bytes'] / (1024 * 1024):.2f} MB / "
-            f"{stats['total_bytes'] / (1024 * 1024):.2f} MB, "
-            f"hot_inners={stats['hot_inners']}) to {args.output}"
-        )
+        if trace_set is not None:
+            print(
+                f"wrote {stats['symbols']} symbols "
+                f"(tier0_trace={stats['trace_symbols']} syms / {stats['trace_bytes'] / (1024 * 1024):.2f} MB, "
+                f"tier1_fallback={stats['fallback_bytes'] / (1024 * 1024):.2f} MB, "
+                f"total={stats['total_bytes'] / (1024 * 1024):.2f} MB, "
+                f"hot_inners={stats['hot_inners']}) to {args.output}"
+            )
+        else:
+            print(
+                f"wrote {stats['symbols']} symbols "
+                f"({stats['hot_bytes'] / (1024 * 1024):.2f} MB / "
+                f"{stats['total_bytes'] / (1024 * 1024):.2f} MB, "
+                f"hot_inners={stats['hot_inners']}) to {args.output}"
+            )
     return 0
 
 
