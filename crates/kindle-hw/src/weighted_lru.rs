@@ -77,6 +77,17 @@ where
         self.index.is_empty()
     }
 
+    /// Iterate cached entries from most-recently-used to least-recently-used.
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        let mut cursor = self.head;
+        std::iter::from_fn(move || {
+            let idx = cursor?;
+            let node = self.nodes.get(idx)?.as_ref()?;
+            cursor = node.next;
+            Some((&node.key, &node.value))
+        })
+    }
+
     pub const fn total_bytes(&self) -> usize {
         self.total_bytes
     }

@@ -3,7 +3,6 @@
 
 use std::fmt;
 use std::io;
-#[cfg(feature = "skrifa-font")]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -204,6 +203,143 @@ impl GlyphAtlas {
         self.lru.clear();
         self.hits = 0;
         self.misses = 0;
+    }
+
+    /// Non-mutating advance lookup from already-cached glyphs (zero font-engine
+    /// calls or mutex locks on warm glyphs).
+    #[inline]
+    pub fn peek_advance(&self, font_id: FontId, ch: char, px: f32) -> Option<f32> {
+        let key = GlyphKey {
+            font_id,
+            px_q4: quantize_px_q4(px),
+            ch,
+        };
+        self.lru.peek(&key).map(|bmp| bmp.advance_x)
+    }
+
+    /// Load a compact binary warm-glyph cache (`KGLC` v1) previously saved by
+    /// [`Self::save_warm_cache`], validating `font_fingerprint` so font changes
+    /// automatically invalidate stale entries. Returns the number of loaded glyphs.
+    pub fn load_warm_cache(&mut self, path: &Path, font_fingerprint: u64) -> usize {
+        const MAGIC: &[u8; 4] = b"KGLC";
+        const VERSION: u32 = 1;
+        const HEADER_LEN: usize = 20;
+
+        let Ok(bytes) = std::fs::read(path) else {
+            return 0;
+        };
+        if bytes.len() < HEADER_LEN || &bytes[0..4] != MAGIC {
+            return 0;
+        }
+        let ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let fp = u64::from_le_bytes([
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ]);
+        let count = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+        if ver != VERSION || fp != font_fingerprint {
+            return 0;
+        }
+
+        let mut pos = HEADER_LEN;
+        let mut loaded = 0usize;
+        for _ in 0..count {
+            if pos + 22 > bytes.len() {
+                break;
+            }
+            let font_id = FontId(u16::from_le_bytes([bytes[pos], bytes[pos + 1]]));
+            let px_q4 = u16::from_le_bytes([bytes[pos + 4], bytes[pos + 5]]);
+            let ch_u32 = u32::from_le_bytes([
+                bytes[pos + 6],
+                bytes[pos + 7],
+                bytes[pos + 8],
+                bytes[pos + 9],
+            ]);
+            let width = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]);
+            let height = u16::from_le_bytes([bytes[pos + 12], bytes[pos + 13]]);
+            let bearing_x = i16::from_le_bytes([bytes[pos + 14], bytes[pos + 15]]);
+            let bearing_y = i16::from_le_bytes([bytes[pos + 16], bytes[pos + 17]]);
+            let advance_x = f32::from_bits(u32::from_le_bytes([
+                bytes[pos + 18],
+                bytes[pos + 19],
+                bytes[pos + 20],
+                bytes[pos + 21],
+            ]));
+            pos += 22;
+            let Some(alpha_len) = (width as usize).checked_mul(height as usize) else {
+                break;
+            };
+            if pos + alpha_len > bytes.len() {
+                break;
+            }
+            let alpha_slice = &bytes[pos..pos + alpha_len];
+            pos += alpha_len;
+            let Some(ch) = char::from_u32(ch_u32) else {
+                continue;
+            };
+            let bitmap = GlyphBitmap {
+                width,
+                height,
+                bearing_x,
+                bearing_y,
+                advance_x,
+                alpha: Arc::from(alpha_slice),
+            };
+            let weight = bitmap.byte_weight();
+            self.lru.insert(
+                GlyphKey { font_id, px_q4, ch },
+                bitmap,
+                weight,
+                OversizePolicy::RemoveExisting,
+            );
+            loaded += 1;
+        }
+        loaded
+    }
+
+    /// Persist up to `max_entries` most-recently-used glyphs into a compact
+    /// `KGLC` v1 binary warm cache atomically (write temp + rename).
+    pub fn save_warm_cache(
+        &self,
+        path: &Path,
+        font_fingerprint: u64,
+        max_entries: usize,
+    ) -> std::io::Result<usize> {
+        const MAGIC: &[u8; 4] = b"KGLC";
+        const VERSION: u32 = 1;
+
+        let cap = self.lru.len().min(max_entries);
+        let mut buf = Vec::with_capacity(20 + cap * 256);
+        buf.extend_from_slice(MAGIC);
+        buf.extend_from_slice(&VERSION.to_le_bytes());
+        buf.extend_from_slice(&font_fingerprint.to_le_bytes());
+        buf.extend_from_slice(&(cap as u32).to_le_bytes());
+
+        let mut written = 0usize;
+        for (key, bmp) in self.lru.iter().take(cap) {
+            buf.extend_from_slice(&u32::from(key.font_id.0).to_le_bytes());
+            buf.extend_from_slice(&key.px_q4.to_le_bytes());
+            buf.extend_from_slice(&(key.ch as u32).to_le_bytes());
+            buf.extend_from_slice(&bmp.width.to_le_bytes());
+            buf.extend_from_slice(&bmp.height.to_le_bytes());
+            buf.extend_from_slice(&bmp.bearing_x.to_le_bytes());
+            buf.extend_from_slice(&bmp.bearing_y.to_le_bytes());
+            buf.extend_from_slice(&bmp.advance_x.to_bits().to_le_bytes());
+            buf.extend_from_slice(&bmp.alpha);
+            written += 1;
+        }
+        // Patch exact written count in header.
+        let count_bytes = (written as u32).to_le_bytes();
+        buf[16..20].copy_from_slice(&count_bytes);
+
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = path.with_extension("bin.tmp");
+        std::fs::write(&tmp, &buf)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(written)
     }
 }
 
@@ -863,7 +999,11 @@ impl FontRegistry {
 
     #[inline]
     pub fn advance(&self, family: FontFamily, px: f32, ch: char) -> f32 {
-        self.face(family).1.advance(ch, px)
+        let (font_id, face) = self.face(family);
+        if let Some(adv) = self.atlas.peek_advance(font_id, ch, px) {
+            return adv;
+        }
+        face.advance(ch, px)
     }
 
     #[inline]
@@ -873,10 +1013,13 @@ impl FontRegistry {
 
     /// Measure the total horizontal advance width of a single-line string.
     pub fn measure_text(&self, family: FontFamily, px: f32, text: &str) -> f32 {
-        let (_, face) = self.face(family);
+        let (font_id, face) = self.face(family);
         let mut width = 0.0_f32;
         for ch in text.chars() {
-            width += face.advance(ch, px);
+            width += self
+                .atlas
+                .peek_advance(font_id, ch, px)
+                .unwrap_or_else(|| face.advance(ch, px));
         }
         width
     }
@@ -907,11 +1050,52 @@ impl FontRegistry {
     pub fn atlas_mut(&mut self) -> &mut GlyphAtlas {
         &mut self.atlas
     }
+
+    /// Preload warm UI glyphs into the atlas from `path` if `font_fingerprint` matches.
+    pub fn load_warm_cache(&mut self, path: &Path, font_fingerprint: u64) -> usize {
+        self.atlas.load_warm_cache(path, font_fingerprint)
+    }
+
+    /// Persist up to `max_entries` MRU glyphs from the atlas to `path`.
+    pub fn save_warm_cache(
+        &self,
+        path: &Path,
+        font_fingerprint: u64,
+        max_entries: usize,
+    ) -> std::io::Result<usize> {
+        self.atlas.save_warm_cache(path, font_fingerprint, max_entries)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glyph_atlas_warm_cache_roundtrip_and_fingerprint_invalidation() {
+        let mut reg = FontRegistry::new_fallback();
+        for ch in ['A', 'B', '中', '文'] {
+            let _ = reg.glyph(FontFamily::Sans, 24.0, ch).expect("glyph");
+        }
+        let path = std::env::temp_dir().join(format!(
+            "kindle-eink-glyph-cache-test-{}.bin",
+            std::process::id()
+        ));
+        let saved = reg
+            .save_warm_cache(&path, 0x1234_5678_9abc_def0, 64)
+            .expect("save warm cache");
+        assert_eq!(saved, 4);
+
+        let mut cold = FontRegistry::new_fallback();
+        // Wrong fingerprint must load 0 glyphs.
+        assert_eq!(cold.load_warm_cache(&path, 0xdead_beef), 0);
+        // Matching fingerprint loads all 4 glyphs and hits without rasterizing.
+        assert_eq!(cold.load_warm_cache(&path, 0x1234_5678_9abc_def0), 4);
+        let _ = cold.glyph(FontFamily::Sans, 24.0, '中').expect("cached hit");
+        assert_eq!(cold.atlas().hits(), 1);
+        assert_eq!(cold.atlas().misses(), 0);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn glyph_atlas_caches_hits_and_enforces_budget() {
