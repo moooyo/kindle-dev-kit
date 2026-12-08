@@ -12,6 +12,10 @@ applications (`aidokuForKindle`, `weread`, `bilicomics`).
   `fontTools` respectively.
 - `c/hot_pages/` and `c/dbus_lipc/` (POSIX/Linux C11 standard headers only; zero
   external C libraries; compiles cleanly as static ARMv7 musl binaries).
+- `crates/kindle-eink-ui/` depends on internal workspace crates (`kindle-hw`,
+  `kindle-imaging`, `kindle-ime`, `kindle-text-layout`), `libc = "0.2"`, and
+  optionally `skrifa = "0.42"` (MIT OR Apache-2.0) for OpenType/TrueType glyph
+  outline loading.
 - `crates/kindle-fonts/` and `crates/kindle-hot-pages/` depend only on
   `libc = "0.2"` (MIT OR Apache-2.0), which is already present in each
   consuming application's offline Cargo vendor tree.

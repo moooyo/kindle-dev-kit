@@ -153,7 +153,7 @@ echo "==> C native_query evdev probe host tests"
 echo "==> C native_query startup snapshot host + mock D-Bus tests"
 python3 -m unittest "$ROOT/c/native_query/tests/test_startup_snapshot.py" -v
 
-echo "==> Rust workspace tests (kindle-fonts + kindle-hot-pages + kindle-hw + kindle-imaging + kindle-ime + kindle-text-layout + kindle-ui-harness + slint-backend-kindle + kindle-ui-check)"
+echo "==> Rust workspace tests (kindle-bench + kindle-diag + kindle-eink-ui + kindle-fonts + kindle-hot-pages + kindle-hw + kindle-imaging + kindle-ime + kindle-local-import + kindle-text-layout)"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test --workspace --manifest-path "$ROOT/Cargo.toml"
 
 echo "==> Rust kindle-imaging c-neon + jpeg-luma + png-luma + turbo-jpeg FFI parity tests"
@@ -161,9 +161,6 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-imaging --featur
 
 echo "==> Rust kindle-eink-ui zero-skrifa feature check"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-eink-ui --no-default-features --manifest-path "$ROOT/Cargo.toml"
-
-echo "==> Rust kindle-bench frame-observer feature tests"
-CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-bench --features frame-observer --manifest-path "$ROOT/Cargo.toml"
 
 if command -v zig >/dev/null 2>&1; then
     echo "==> ARMv7 musl static cross-compile check (C libraries)"

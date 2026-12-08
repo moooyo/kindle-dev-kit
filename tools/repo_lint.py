@@ -3,11 +3,11 @@
 
 Zero external dependencies (Python 3.9+ stdlib only). Checks:
   1. Crate dependency budgets (`Cargo.toml` per workspace crate).
-  2. Exact `slint` / `slint-build` version pinning (`=1.17.1`) and software renderer flags.
-  3. `@kindle-ui` four-layer import isolation and animation-free E-ink UI rules.
-  4. Python stdlib-only imports for `tools/*.py`.
-  5. Starter template build-profile settings (`release` fat LTO vs `release-fast` thin LTO cgu=1).
-  6. Required packaging notice files (`LICENSE`, `README.md`, `THIRD_PARTY_NOTICES.md`).
+  2. Zero-Slint invariant across all workspace crates and the starter template.
+  3. Python stdlib-only imports for `tools/*.py`.
+  4. Starter template build-profile settings (`release` fat LTO vs `release-fast` thin LTO cgu=1).
+  5. Required packaging notice files (`LICENSE`, `README.md`, `THIRD_PARTY_NOTICES.md`).
+  6. POSIX sh compatibility (no bashisms) in `sh/*.sh`.
   7. Optional relative markdown link verification (`--check-doc-links`).
 """
 
@@ -22,7 +22,11 @@ import subprocess
 import sys
 import sysconfig
 
-SLINT_PIN = "=1.17.1"
+FORBIDDEN_SLINT_DEPS: tuple[str, ...] = (
+    "slint",
+    "slint-build",
+    "slint-backend-kindle",
+)
 
 # Allowed `[dependencies]` keys per crate (crate dir name -> (required_allowed, optional_allowed)).
 CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
@@ -38,8 +42,6 @@ CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
         {"kindle-hw", "kindle-imaging", "kindle-ime", "kindle-text-layout", "libc"},
         {"skrifa"},
     ),
-    "kindle-ui-harness": ({"kindle-hw", "slint"}, set()),
-    "kindle-ui-check": ({"kindle-ui-harness", "slint"}, set()),
     "kindle-bench": (
         {
             "kindle-fonts",
@@ -49,24 +51,12 @@ CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
             "kindle-local-import",
             "kindle-text-layout",
         },
-        {"image-webp", "png", "slint-backend-kindle"},
+        {"image-webp", "png"},
     ),
-}
-
-# `@kindle-ui` layer -> allowed imported layers (relative to `ui/`).
-UI_LAYER_IMPORTS: dict[str, set[str]] = {
-    "base": {"base"},
-    "keyboard": {"base", "keyboard"},
-    "shell": {"base", "shell"},
-    "reader/common": {"base", "reader/common"},
-    "reader/comic": {"base", "reader/common", "reader/comic"},
-    "reader/text": {"base", "reader/common", "reader/text"},
 }
 
 _SECTION_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
 _KV_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\s*=\s*(.+?)\s*$")
-_SLINT_IMPORT_RE = re.compile(r'\bimport\b[\s\S]*?\bfrom\s*"([^"]+)"\s*;')
-_SLINT_ANIMATE_RE = re.compile(r"(?m)^\s*animate\s+[A-Za-z0-9_.-]")
 _MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+[^)]*)?\)")
 
 
@@ -160,7 +150,8 @@ def check_crate_dependency_budgets(root: Path) -> list[str]:
     return errors
 
 
-def check_slint_version_pins(root: Path) -> list[str]:
+def check_no_slint_dependencies(root: Path) -> list[str]:
+    """Enforce that no workspace crate or starter template depends on Slint."""
     errors: list[str] = []
     manifests = sorted((root / "crates").glob("*/Cargo.toml"))
     template_manifest = root / "templates/new-kindle-app/Cargo.toml.example"
@@ -170,79 +161,15 @@ def check_slint_version_pins(root: Path) -> list[str]:
     for manifest in manifests:
         rel = manifest.relative_to(root)
         sections = _parse_simple_toml(manifest.read_text(encoding="utf-8"))
-        for sec_name in ("dependencies", "build-dependencies"):
-            deps = sections.get(sec_name, {})
-            for pkg in ("slint", "slint-build"):
-                if pkg not in deps:
-                    continue
-                val = deps[pkg]
-                if f'"{SLINT_PIN}"' not in val:
-                    errors.append(f"{rel}: [{sec_name}] {pkg} must pin {SLINT_PIN!r} (got {val})")
-                if pkg == "slint":
-                    if not re.search(r"\bdefault-features\s*=\s*false\b", val):
-                        errors.append(f"{rel}: [{sec_name}] slint must set default-features = false")
-                    if '"renderer-software"' not in val:
-                        errors.append(f"{rel}: [{sec_name}] slint must enable renderer-software")
-    return errors
-
-
-def _ui_layer(rel_path: Path) -> str | None:
-    parts = rel_path.parts
-    if len(parts) < 2:
-        return None
-    if parts[0] == "reader" and len(parts) >= 3:
-        return f"reader/{parts[1]}"
-    return parts[0]
-
-
-def _strip_slint_comments(text: str) -> str:
-    text = re.sub(r"/\*[\s\S]*?\*/", "", text)
-    text = re.sub(r"//[^\n]*", "", text)
-    return text
-
-
-def check_ui_layer_isolation_and_eink_rules(root: Path) -> list[str]:
-    errors: list[str] = []
-    ui_root = root / "ui"
-    if not ui_root.is_dir():
-        return ["missing ui/ directory"]
-
-    for slint_file in sorted(ui_root.rglob("*.slint")):
-        rel = slint_file.relative_to(ui_root)
-        layer = _ui_layer(rel)
-        text = _strip_slint_comments(slint_file.read_text(encoding="utf-8"))
-
-        if _SLINT_ANIMATE_RE.search(text):
-            errors.append(
-                f"ui/{rel}: forbidden `animate` declaration in animation-free E-ink UI kit"
-            )
-
-        if layer is None or layer not in UI_LAYER_IMPORTS:
-            continue
-        allowed_layers = UI_LAYER_IMPORTS[layer]
-        for match in _SLINT_IMPORT_RE.finditer(text):
-            target = match.group(1)
-            if target.startswith("std-widgets"):
-                errors.append(f"ui/{rel}: shared @kindle-ui must not import {target!r}")
-                continue
-            if target.startswith("@"):
-                errors.append(f"ui/{rel}: internal @kindle-ui files must use relative imports, not {target!r}")
-                continue
-            resolved = (slint_file.parent / target).resolve()
-            try:
-                target_rel = resolved.relative_to(ui_root.resolve())
-            except ValueError:
-                errors.append(f"ui/{rel}: import escapes ui/: {target!r}")
-                continue
-            if not resolved.is_file():
-                errors.append(f"ui/{rel}: broken import target {target!r}")
-                continue
-            target_layer = _ui_layer(target_rel)
-            if target_layer not in allowed_layers:
-                errors.append(
-                    f"ui/{rel} (layer {layer!r}): forbidden cross-layer import of "
-                    f"ui/{target_rel} (layer {target_layer!r}; allowed: {sorted(allowed_layers)})"
-                )
+        for sec_name, deps in sorted(sections.items()):
+            if sec_name in ("dependencies", "build-dependencies", "dev-dependencies") or sec_name.endswith(
+                (".dependencies", ".build-dependencies", ".dev-dependencies")
+            ):
+                for pkg in FORBIDDEN_SLINT_DEPS:
+                    if pkg in deps:
+                        errors.append(
+                            f"{rel}: [{sec_name}] forbidden Slint dependency {pkg!r}"
+                        )
     return errors
 
 
@@ -399,8 +326,7 @@ def check_posix_shell_scripts(root: Path) -> list[str]:
 def run_all_checks(root: Path, *, check_doc_links: bool = True) -> list[str]:
     errors: list[str] = []
     errors.extend(check_crate_dependency_budgets(root))
-    errors.extend(check_slint_version_pins(root))
-    errors.extend(check_ui_layer_isolation_and_eink_rules(root))
+    errors.extend(check_no_slint_dependencies(root))
     errors.extend(check_tools_stdlib_only(root))
     errors.extend(check_template_build_profiles(root))
     errors.extend(check_required_notices(root))

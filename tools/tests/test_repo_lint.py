@@ -36,35 +36,38 @@ class RepoLintTests(unittest.TestCase):
                 p.mkdir(parents=True)
                 (p / "Cargo.toml").write_text("[package]\nname = 'x'\n[dependencies]\n", encoding="utf-8")
             (root / "crates/kindle-hw/Cargo.toml").write_text(
-                '[package]\nname = "kindle-hw"\n[dependencies]\nslint = "=1.17.1"\n',
+                '[package]\nname = "kindle-hw"\n[dependencies]\nserde = "1"\n',
                 encoding="utf-8",
             )
             errors = repo_lint.check_crate_dependency_budgets(root)
             self.assertEqual(len(errors), 1)
             self.assertIn("kindle-hw", errors[0])
-            self.assertIn("slint", errors[0])
+            self.assertIn("serde", errors[0])
 
-    def test_detects_ui_cross_layer_import_and_animation(self) -> None:
+    def test_detects_forbidden_slint_dependencies(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "ui/base").mkdir(parents=True)
-            (root / "ui/reader/comic").mkdir(parents=True)
-            (root / "ui/reader/text").mkdir(parents=True)
-            (root / "ui/base/theme.slint").write_text("export global KindleTheme {}\n", encoding="utf-8")
-            (root / "ui/reader/text/typography.slint").write_text(
-                "export component T {}\n", encoding="utf-8"
-            )
-            (root / "ui/reader/comic/bad.slint").write_text(
-                'import { T } from "../text/typography.slint";\n'
-                "export component Bad {\n"
-                "    animate opacity { duration: 100ms; }\n"
-                "}\n",
+            crate_dir = root / "crates/sample"
+            crate_dir.mkdir(parents=True)
+            (crate_dir / "Cargo.toml").write_text(
+                '[package]\nname = "sample"\n'
+                '[dependencies]\nslint = "1.17.1"\n'
+                '[build-dependencies]\nslint-build = "1.17.1"\n',
                 encoding="utf-8",
             )
-            errors = repo_lint.check_ui_layer_isolation_and_eink_rules(root)
-            self.assertEqual(len(errors), 2)
-            self.assertTrue(any("animate" in e for e in errors))
-            self.assertTrue(any("forbidden cross-layer import" in e for e in errors))
+            tpl_dir = root / "templates/new-kindle-app"
+            tpl_dir.mkdir(parents=True)
+            (tpl_dir / "Cargo.toml.example").write_text(
+                '[package]\nname = "app"\n'
+                '[target.\'cfg(target_os = "linux")\'.dependencies]\n'
+                'slint-backend-kindle = { path = "x" }\n',
+                encoding="utf-8",
+            )
+            errors = repo_lint.check_no_slint_dependencies(root)
+            self.assertEqual(len(errors), 3)
+            self.assertTrue(any("slint'" in e for e in errors))
+            self.assertTrue(any("slint-build" in e for e in errors))
+            self.assertTrue(any("slint-backend-kindle" in e for e in errors))
 
     def test_detects_non_stdlib_tool_import(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

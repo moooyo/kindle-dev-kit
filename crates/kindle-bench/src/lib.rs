@@ -1,8 +1,7 @@
 //! Unified cold-start & page-turn benchmark observer primitives for Kindle apps.
 //!
 //! Tracks the two core Kindle performance metrics without adding any external
-//! dependencies (`std` only by default, with an optional `frame-observer`
-//! feature bridging directly to `slint_backend_kindle::FrameObserver`):
+//! dependencies (`std` only):
 //! 1. **Cold-start first-screen time**: from launch monotonic timestamp to the
 //!    qualifying first real content frame (render, EPDC submit, and driver
 //!    completion).
@@ -11,11 +10,6 @@
 //!    full-screen flashes can be excluded from non-flashing page-turn averages.
 
 use std::sync::{Arc, Mutex};
-
-#[cfg(feature = "frame-observer")]
-use slint_backend_kindle::{
-    FrameCompletionEvent, FrameObserver, FrameSubmissionEvent, RefreshWaveform,
-};
 
 /// Single recorded reader page-turn sample.
 #[derive(Clone, Debug, PartialEq)]
@@ -299,68 +293,81 @@ impl BenchObserverHandle {
     }
 }
 
-#[cfg(feature = "frame-observer")]
-pub fn waveform_name(waveform: RefreshWaveform) -> &'static str {
-    match waveform {
-        RefreshWaveform::Auto => "auto",
-        RefreshWaveform::Gc16 => "gc16",
-        RefreshWaveform::Gl16 => "gl16",
-        RefreshWaveform::Reagl => "reagl",
-        RefreshWaveform::Du => "du",
-        RefreshWaveform::A2 => "a2",
-    }
-}
-
-/// `slint_backend_kindle::FrameObserver` implementation recording exact
-/// cold-start first-screen and page-turn timings.
-#[cfg(feature = "frame-observer")]
+/// Zero-dependency frame observer recording exact cold-start first-screen and
+/// page-turn timings into a shared [`BenchObserverHandle`].
 pub struct ExactBenchObserver(BenchObserverHandle);
 
-#[cfg(feature = "frame-observer")]
 impl ExactBenchObserver {
     pub fn new(handle: BenchObserverHandle) -> Self {
         Self(handle)
     }
-}
 
-#[cfg(feature = "frame-observer")]
-impl FrameObserver for ExactBenchObserver {
-    fn wants_completion_wait(&self) -> bool {
-        true
+    pub fn handle(&self) -> &BenchObserverHandle {
+        &self.0
     }
 
-    fn on_frame_submitted(&mut self, ev: FrameSubmissionEvent) {
-        let Ok(mut state) = self.0.0.lock() else {
-            return;
-        };
-        state.on_submitted(&BenchFrameSubmission {
-            sequence: ev.sequence,
-            rendered_monotonic_ns: ev.rendered_monotonic_ns,
-            submitted_monotonic_ns: ev.submitted_monotonic_ns,
-            update_marker: ev.update_marker,
-            is_initial_fill: ev.is_initial_fill,
-            is_full_refresh: ev.is_full_refresh,
-            is_direct_gray: ev.is_direct_gray,
-            flashing: ev.flashing,
-            waveform: waveform_name(ev.waveform).to_string(),
-        });
+    pub fn on_frame_submitted(&mut self, ev: &BenchFrameSubmission) {
+        if let Ok(mut state) = self.0.0.lock() {
+            state.on_submitted(ev);
+        }
     }
 
-    fn on_frame_completed(&mut self, ev: FrameCompletionEvent) {
-        let Ok(mut state) = self.0.0.lock() else {
-            return;
-        };
-        state.on_completed(BenchFrameCompletion {
-            sequence: ev.sequence,
-            update_marker: ev.update_marker,
-            completed_monotonic_ns: ev.completed_monotonic_ns,
-        });
+    pub fn on_frame_completed(&mut self, ev: BenchFrameCompletion) {
+        if let Ok(mut state) = self.0.0.lock() {
+            state.on_completed(ev);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_observer_records_via_shared_handle() {
+        let handle = BenchObserverHandle::new(500_000_000, PerfReport::default());
+        let mut observer = ExactBenchObserver::new(handle.clone());
+        observer.on_frame_submitted(&BenchFrameSubmission {
+            sequence: 1,
+            rendered_monotonic_ns: 620_000_000,
+            submitted_monotonic_ns: 625_000_000,
+            update_marker: 1,
+            is_initial_fill: true,
+            is_full_refresh: true,
+            is_direct_gray: false,
+            flashing: true,
+            waveform: "gc16".into(),
+        });
+        assert!(!handle.first_screen_done());
+        observer.on_frame_completed(BenchFrameCompletion {
+            sequence: 1,
+            update_marker: 1,
+            completed_monotonic_ns: 800_000_000,
+        });
+        assert!(handle.first_screen_done());
+
+        handle.begin_turn("comic", 1, 1_000_000_000);
+        observer.on_frame_submitted(&BenchFrameSubmission {
+            sequence: 2,
+            rendered_monotonic_ns: 1_015_000_000,
+            submitted_monotonic_ns: 1_020_000_000,
+            update_marker: 2,
+            is_initial_fill: false,
+            is_full_refresh: false,
+            is_direct_gray: true,
+            flashing: false,
+            waveform: "gc16".into(),
+        });
+        observer.on_frame_completed(BenchFrameCompletion {
+            sequence: 2,
+            update_marker: 2,
+            completed_monotonic_ns: 1_180_000_000,
+        });
+
+        let report = observer.handle().snapshot_report();
+        assert_eq!(report.first_screen_complete_ms, Some(300.0));
+        assert_eq!(report.mean_non_flashing_turn_complete_ms(), Some(180.0));
+    }
 
     #[test]
     fn records_first_screen_and_excludes_full_refresh_from_turn_average() {

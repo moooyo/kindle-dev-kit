@@ -1,7 +1,3 @@
-[workspace]
-resolver = "3"
-members = [".", "ui/crate"]
-
 [package]
 name = "my-kindle-app"
 version = "0.1.0"
@@ -9,28 +5,20 @@ edition = "2024"
 publish = false
 
 [features]
-default = ["desktop"]
-desktop = ["slint/backend-winit", "slint/renderer-software"]
-kindle = ["dep:slint-backend-kindle"]
+default = ["skrifa-font"]
+skrifa-font = ["kindle-eink-ui/skrifa-font"]
 
 [dependencies]
+kindle-eink-ui = { path = "third_party/kindle-dev-kit/crates/kindle-eink-ui", default-features = false }
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
 kindle-hw = { path = "third_party/kindle-dev-kit/crates/kindle-hw" }
 kindle-imaging = { path = "third_party/kindle-dev-kit/crates/kindle-imaging", features = ["c-neon"] }
 kindle-ime = { path = "third_party/kindle-dev-kit/crates/kindle-ime" }
 kindle-text-layout = { path = "third_party/kindle-dev-kit/crates/kindle-text-layout" }
-my-kindle-app-ui = { path = "ui/crate" }
-slint = { version = "=1.17.1", default-features = false, features = ["std", "compat-1-2", "renderer-software"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-slint-backend-kindle = { path = "third_party/kindle-dev-kit/crates/slint-backend-kindle", optional = true }
 
 [build-dependencies]
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
-
-[dev-dependencies]
-kindle-ui-harness = { path = "third_party/kindle-dev-kit/crates/kindle-ui-harness" }
 
 [profile.release]
 opt-level = "z"
@@ -38,7 +26,7 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
-[profile.release.package.slint-backend-kindle]
+[profile.release.package.kindle-eink-ui]
 opt-level = 3
 
 [profile.release.package.kindle-hw]
@@ -47,8 +35,8 @@ opt-level = 3
 [profile.release.package.kindle-imaging]
 opt-level = 3
 
-[profile.release.package.i-slint-renderer-software]
-opt-level = 3
+[profile.release.package.skrifa]
+opt-level = "z"
 
 # Parallel ThinLTO profile for fast day-to-day UI/feature iteration
 # (`cargo build --profile release-fast`, outputs under `target/<triple>/release-fast/`).
@@ -60,16 +48,11 @@ inherits = "release"
 lto = "thin"
 codegen-units = 1
 
-# Skip heavy LLVM optimization on the generated Slint UI glue crate during day-to-day
-# iteration while keeping hot software-rendering/imaging crates at `opt-level = 3`.
-# Use `opt-level = 1` if you want smaller dev binaries at a modest compile-time cost.
-[profile.release-fast.package.my-kindle-app-ui]
-opt-level = 0
-
 [profile.dev]
 debug = 0
 incremental = true
 
 [patch.crates-io]
-i-slint-renderer-software = { path = "third_party/kindle-dev-kit/vendor/i-slint-renderer-software" }
+image-webp = { path = "third_party/kindle-dev-kit/vendor/image-webp" }
+png = { path = "third_party/kindle-dev-kit/vendor/png" }
 zune-jpeg = { path = "third_party/kindle-dev-kit/vendor/zune-jpeg" }

@@ -1,9 +1,6 @@
-// Root crate `build.rs` example for non-UI build steps (for example staging
-// bundled OTF fonts with `build_fonts_helper.rs`).
-//
-// Compile `.slint` sources inside the dedicated `ui/crate` workspace member
-// (`ui/crate/build.rs.example`) so editing application Rust code under `src/`
-// never recompiles the generated Slint module.
+// Root crate `build.rs` example for staging bundled assets (for example
+// bundled OTF fonts with `build_fonts_helper.rs`) in a native `kindle-eink-ui`
+// application.
 
 fn main() {
     // Example: emit per-file rerun hints for bundled font archives and stage
