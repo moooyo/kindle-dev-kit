@@ -33,10 +33,21 @@ pub const CJK_LATIN_MAX_EM: f32 = 0.32;
 pub const FULLWIDTH_THRESHOLD_EM: f32 = 0.75;
 /// Maximum optical ink overhang (in `em`) for hangable line-end punctuation.
 pub const MAX_HANGING_EM: f32 = 0.50;
-/// Maximum Tier-2 justification stretch (in `em`) added per inter-cluster gap.
-pub const MAX_JUSTIFY_GAP_EM: f32 = 0.40;
+/// Preferred Tier-1b justification stretch (in `em`) absorbed at unsqueezed
+/// fullwidth punctuation boundaries (after closing/stop marks or before opening
+/// marks) before stretching solid ideograph pairs.
+pub const PUNCT_BREATH_STRETCH_EM: f32 = 0.25;
+/// Standard Tier-2 justification stretch (in `em`) added per inter-cluster gap.
+pub const MAX_JUSTIFY_GAP_EM: f32 = 0.45;
+/// Tier-3 fallback justification stretch cap (in `em`) used only when a
+/// justified line immediately preceding a long unbreakable token (e.g. a long
+/// English identifier) still has slack after Tier-1 and Tier-2 absorption.
+pub const MAX_JUSTIFY_FALLBACK_GAP_EM: f32 = 0.85;
 /// Maximum space shrink (in `em`) allowed on tight lines.
 pub const SPACE_SHRINK_EM: f32 = 0.08;
+/// Sub-pixel fit tolerance (`0.05` logical px) absorbing font-engine Q26.6
+/// advance rounding (e.g. `skrifa` `19.000053px` vs `19.0px` across 18+ glyphs).
+const FIT_EPSILON_PX: f32 = 0.05;
 
 /// Maximum clusters solved in a single DP window so pathological newline-free
 /// documents stay strictly O(N) time and O(1) working memory.
@@ -144,9 +155,23 @@ pub fn is_tier2_flex_gap(left: char, right: char, squeezed: bool) -> bool {
         || is_fullwidth_opening_punct(right)
 }
 
+/// Returns `true` when the inter-cluster gap `(left, right)` sits at an
+/// unsqueezed fullwidth punctuation whitespace boundary (after closing/stop
+/// punctuation or before opening punctuation), making it eligible for Tier-1b
+/// breathing stretch before solid ideographs are stretched.
+#[inline]
+pub fn is_punct_breath_gap(left: char, right: char, squeezed: bool) -> bool {
+    if squeezed || is_unbreakable_pair(left, right) {
+        return false;
+    }
+    punct_squeeze_side(left) == SqueezeSide::Trailing
+        || punct_squeeze_side(right) == SqueezeSide::Leading
+}
+
 #[derive(Clone, Copy)]
 struct LineAdjustment {
     cjk_latin_glue_px: f32,
+    punct_breath_extra_px: f32,
     tier2_extra_gap_px: f32,
     space_shrink_px: f32,
 }
@@ -158,6 +183,7 @@ fn compute_line_adjustment(
     avail_width: f32,
     can_justify: bool,
     cjk_latin_count: usize,
+    punct_breath_count: usize,
     flex_gap_count: usize,
     space_count: usize,
     trailing_blank: f32,
@@ -170,7 +196,7 @@ fn compute_line_adjustment(
     let effective_w = visual_w.min(avail_width);
 
     // Case 1: Tight line chosen using shrinkable glue -> compress glues to fit.
-    if visual_w > max_allowed_w + 1e-4 {
+    if visual_w > max_allowed_w + FIT_EPSILON_PX {
         let over = visual_w - max_allowed_w;
         let max_cjk_shrink = (cjk_latin_count as f32) * (CJK_LATIN_NOMINAL_EM - CJK_LATIN_MIN_EM) * font_size;
         let cjk_shrunk = over.min(max_cjk_shrink);
@@ -187,30 +213,53 @@ fn compute_line_adjustment(
         };
         return LineAdjustment {
             cjk_latin_glue_px,
+            punct_breath_extra_px: 0.0,
             tier2_extra_gap_px: 0.0,
             space_shrink_px,
         };
     }
 
-    // Case 2: Justified line with positive slack -> stretch CJK-Latin glue first,
-    // then distribute remaining slack across Tier-2 flexible gaps.
+    // Case 2: Justified line with positive slack ->
+    //   Tier 1a: stretch CJK-Latin / CJK-Digit optical glue first;
+    //   Tier 1b: stretch unsqueezed fullwidth punctuation boundaries;
+    //   Tier 2/3: distribute remaining slack across Tier-2 flex gaps up to the
+    //             fallback cap so lines preceding long unbreakable English words
+    //             still flush cleanly to the right column margin.
     if can_justify && effective_w < avail_width {
         let delta = avail_width - effective_w;
-        let max_cjk_stretch = (cjk_latin_count as f32) * (CJK_LATIN_MAX_EM - CJK_LATIN_NOMINAL_EM) * font_size;
+        let max_cjk_stretch =
+            (cjk_latin_count as f32) * (CJK_LATIN_MAX_EM - CJK_LATIN_NOMINAL_EM) * font_size;
         let cjk_used = delta.min(max_cjk_stretch);
         let cjk_latin_glue_px = if cjk_latin_count > 0 {
             nominal + cjk_used / (cjk_latin_count as f32)
         } else {
             nominal
         };
-        let rem = delta - cjk_used;
+
+        let rem_after_cjk = delta - cjk_used;
+        let max_punct_stretch = (punct_breath_count as f32) * PUNCT_BREATH_STRETCH_EM * font_size;
+        let punct_used = rem_after_cjk.min(max_punct_stretch);
+        let punct_breath_extra_px = if punct_breath_count > 0 {
+            punct_used / (punct_breath_count as f32)
+        } else {
+            0.0
+        };
+
+        let rem = rem_after_cjk - punct_used;
         let tier2_extra_gap_px = if rem > 0.0 && flex_gap_count > 0 {
-            (rem / (flex_gap_count as f32)).min(MAX_JUSTIFY_GAP_EM * font_size)
+            let per_gap = rem / (flex_gap_count as f32);
+            let standard_cap = MAX_JUSTIFY_GAP_EM * font_size;
+            if per_gap <= standard_cap {
+                per_gap
+            } else {
+                per_gap.min(MAX_JUSTIFY_FALLBACK_GAP_EM * font_size)
+            }
         } else {
             0.0
         };
         return LineAdjustment {
             cjk_latin_glue_px,
+            punct_breath_extra_px,
             tier2_extra_gap_px,
             space_shrink_px: 0.0,
         };
@@ -218,6 +267,7 @@ fn compute_line_adjustment(
 
     LineAdjustment {
         cjk_latin_glue_px: nominal,
+        punct_breath_extra_px: 0.0,
         tier2_extra_gap_px: 0.0,
         space_shrink_px: 0.0,
     }
@@ -245,10 +295,12 @@ pub fn position_line_glyphs_with(
     let nominal_cjk_latin = CJK_LATIN_NOMINAL_EM * font_size;
     let avail_width = (config.width.max(1.0) - indent).max(0.0);
 
-    // Pass 1: Measure natural line width, CJK-Latin glue count, Tier-2 flex
-    // gaps, spaces, and trailing hangable punctuation using stack scalars only.
+    // Pass 1: Measure natural line width, CJK-Latin glue count, Tier-1b
+    // punctuation breath count, Tier-2 flex gaps, spaces, and trailing hangable
+    // punctuation using stack scalars only.
     let mut raw_width = 0.0_f32;
     let mut cjk_latin_count = 0usize;
+    let mut punct_breath_count = 0usize;
     let mut flex_gap_count = 0usize;
     let mut space_count = 0usize;
     let mut prev_base: Option<(char, f32)> = None;
@@ -272,8 +324,15 @@ pub fn position_line_glyphs_with(
             if is_cjk_latin {
                 raw_width += nominal_cjk_latin;
                 cjk_latin_count += 1;
-            } else if is_tier2_flex_gap(prev_ch, ch, squeeze < 0.0) {
-                flex_gap_count += 1;
+            } else {
+                if config.punctuation_compression
+                    && is_punct_breath_gap(prev_ch, ch, squeeze < 0.0)
+                {
+                    punct_breath_count += 1;
+                }
+                if is_tier2_flex_gap(prev_ch, ch, squeeze < 0.0) {
+                    flex_gap_count += 1;
+                }
             }
         } else if config.punctuation_compression {
             first_trim = line_start_opening_trim(ch, adv, font_size);
@@ -298,6 +357,7 @@ pub fn position_line_glyphs_with(
         avail_width,
         can_justify,
         cjk_latin_count,
+        punct_breath_count,
         flex_gap_count,
         space_count,
         trailing_blank,
@@ -334,8 +394,15 @@ pub fn position_line_glyphs_with(
             pen_x += kern + squeeze;
             if is_cjk_latin {
                 pen_x += adj.cjk_latin_glue_px;
-            } else if is_tier2_flex_gap(prev_ch, ch, squeeze < 0.0) {
-                pen_x += adj.tier2_extra_gap_px;
+            } else {
+                if config.punctuation_compression
+                    && is_punct_breath_gap(prev_ch, ch, squeeze < 0.0)
+                {
+                    pen_x += adj.punct_breath_extra_px;
+                }
+                if is_tier2_flex_gap(prev_ch, ch, squeeze < 0.0) {
+                    pen_x += adj.tier2_extra_gap_px;
+                }
             }
             if (prev_ch == ' ' || prev_ch == '\t') && adj.space_shrink_px < 0.0 {
                 pen_x += adj.space_shrink_px;
@@ -667,16 +734,17 @@ fn line_demerits(
         extra_penalty += 500.0;
     }
     if m.hanging_width > 0.01 {
-        // Gentle preference against unnecessary hanging when a natural fit exists,
-        // while staying tiny compared to pulling back a full ideograph.
-        extra_penalty += 5.0;
+        // Tiny tie-breaker against unnecessary hanging when an exact zero-stretch
+        // fit exists, while strongly preferring optical hanging over pulling an
+        // ideograph down and stretching the entire line.
+        extra_penalty += 0.5;
     }
 
     if is_final {
         // Final paragraph line is ragged-right: penalize only over-compression
         // or a lonely 1–2 character widow line when the paragraph has > 1 line.
         let mut badness = 0.0_f64;
-        if m.visual_width > m.max_allowed_width {
+        if m.visual_width > m.max_allowed_width + FIT_EPSILON_PX {
             let ratio = ((m.visual_width - m.max_allowed_width) / m.total_shrink.max(1e-3)) as f64;
             badness = 125.0 * ratio * ratio * ratio;
         }
@@ -687,7 +755,7 @@ fn line_demerits(
         return d * d + 50.0;
     }
 
-    let badness = if m.visual_width > m.max_allowed_width {
+    let badness = if m.visual_width > m.max_allowed_width + FIT_EPSILON_PX {
         let ratio = ((m.visual_width - m.max_allowed_width) / m.total_shrink.max(1e-3)) as f64;
         (125.0 * ratio * ratio * ratio).min(10_000.0)
     } else {
@@ -745,7 +813,7 @@ fn forced_break_end(
     while end <= limit {
         let vis_end = trim_trailing_spaces(&scratch.clusters, start, end);
         let m = evaluate_line(scratch, start, vis_end, max_w, config);
-        if end > start + 1 && m.visual_width > m.max_allowed_width + m.total_shrink + 1e-4 {
+        if end > start + 1 && m.visual_width > m.max_allowed_width + m.total_shrink + FIT_EPSILON_PX {
             break;
         }
         best = end;
@@ -817,7 +885,7 @@ fn solve_window_dp(
             let m = evaluate_line(scratch, start, vis_end, max_w, config);
 
             if brk_kind != BREAK_FORBIDDEN {
-                let fits = m.visual_width <= m.max_allowed_width + m.total_shrink + 1e-4;
+                let fits = m.visual_width <= m.max_allowed_width + m.total_shrink + FIT_EPSILON_PX;
                 if fits {
                     found_feasible = true;
                     let next_start = skip_spaces(&scratch.clusters, end, win_end);
@@ -1011,7 +1079,7 @@ fn wrap_paragraph_greedy(
             };
             let vis_end = trim_trailing_spaces(&scratch.clusters, pos, end);
             let m = evaluate_line(scratch, pos, vis_end, max_w, config);
-            let fits = m.visual_width <= m.max_allowed_width + m.total_shrink + 1e-4;
+            let fits = m.visual_width <= m.max_allowed_width + m.total_shrink + FIT_EPSILON_PX;
             if fits {
                 if brk_kind == BREAK_CLEAN {
                     best_clean = Some((end, vis_end, m));
@@ -1374,5 +1442,94 @@ mod tests {
             }
         }
         assert_eq!(reconstructed, mega);
+    }
+
+    #[test]
+    fn tiered_justification_flushes_line_before_long_english_word_via_punct_breath_first() {
+        let cfg = LayoutConfig {
+            width: 392.0,
+            height: 600.0,
+            font_size: 19.0,
+            first_line_indent_em: 2.0,
+            justify: true,
+            punctuation_compression: true,
+            cjk_latin_spacing: true,
+            hanging_punctuation: true,
+            optimal_line_break: true,
+            ..LayoutConfig::default()
+        };
+        let line = "“你看《三体》了吗？”林声把";
+        let positions = layout_line_positions(
+            line,
+            cfg.first_line_indent(),
+            true,
+            &cfg,
+            &EstimateMeasurer,
+        );
+        let last = positions.last().unwrap();
+        let right_edge = last.x + last.advance;
+        assert!(
+            (right_edge - cfg.width).abs() < 0.25,
+            "justified line before long English word should flush cleanly to right margin ({right_edge:.2} vs {:.2})",
+            cfg.width
+        );
+
+        // Verify punctuation boundary (`”` -> `林`) absorbed more stretch than a plain ideograph pair (`林` -> `声`).
+        let idx_close_quote = positions.iter().position(|g| g.ch == '”').unwrap();
+        let idx_lin = idx_close_quote + 1;
+        let idx_sheng = idx_lin + 1;
+        let punct_gap = positions[idx_lin].x - (positions[idx_close_quote].x + positions[idx_close_quote].advance);
+        let cjk_gap = positions[idx_sheng].x - (positions[idx_lin].x + positions[idx_lin].advance);
+        assert!(
+            punct_gap > cjk_gap + 2.0,
+            "expected punctuation boundary gap ({punct_gap:.2}) to absorb Tier-1b stretch ahead of ideograph gap ({cjk_gap:.2})"
+        );
+    }
+
+    #[test]
+    fn optimal_dp_prefers_hanging_punctuation_over_stretching_17_ideographs() {
+        let cfg = LayoutConfig {
+            width: 342.0, // exact 18.0em at 19px
+            height: 600.0,
+            font_size: 19.0,
+            first_line_indent_em: 0.0,
+            justify: true,
+            punctuation_compression: true,
+            cjk_latin_spacing: true,
+            hanging_punctuation: true,
+            optimal_line_break: true,
+            ..LayoutConfig::default()
+        };
+        let text = "精装纸书排版规范专门强调行尾标点悬挂，倘若一行排满十八个汉字后恰好紧接句号。普通算法只能把末字连同标点硬挤到下一行，让整行变得松散难看。";
+        let doc = paginate(text, &cfg, &EstimateMeasurer);
+        let page = doc.page(0).unwrap();
+        assert!(
+            page.lines[0].text(text).ends_with('，') && page.lines[0].hanging_width > 0.1,
+            "line 0 should hang trailing comma instead of pulling ideograph down: {:?} (hang={})",
+            page.lines[0].text(text),
+            page.lines[0].hanging_width
+        );
+        // Also verify real skrifa Q26.6 advance rounding (19.000053px per em) still fits
+        // 18 fullwidth ideographs + hanging punctuation cleanly in a 342.0px column.
+        struct SkrifaRoundedMeasurer;
+        impl GlyphMeasurer for SkrifaRoundedMeasurer {
+            fn advance(&self, ch: char, font_size: f32) -> f32 {
+                EstimateMeasurer.advance(ch, font_size) * (19.000053 / 19.0)
+            }
+        }
+        let doc_rounded = paginate(text, &cfg, &SkrifaRoundedMeasurer);
+        let page_r = doc_rounded.page(0).unwrap();
+        assert!(
+            page_r.lines[0].text(text).ends_with('，') && page_r.lines[0].hanging_width > 0.1,
+            "rounded skrifa advance should still hang trailing comma: {:?} (hang={})",
+            page_r.lines[0].text(text),
+            page_r.lines[0].hanging_width
+        );
+        assert!(
+            page_r.lines[1].text(text).ends_with('。') && page_r.lines[1].hanging_width > 0.1,
+            "rounded skrifa advance should still hang trailing period: {:?} (hang={})",
+            page_r.lines[1].text(text),
+            page_r.lines[1].hanging_width
+        );
     }
 }
