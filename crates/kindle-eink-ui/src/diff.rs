@@ -94,19 +94,23 @@ pub const fn arbitrate_waveform(
     }
 
     match max_class {
-        SurfaceClass::PhotoRaw => (RefreshWaveform::Gc16, false),
+        SurfaceClass::PhotoRaw => match intent {
+            RefreshIntent::FastPageTurn => (RefreshWaveform::Gl16, false),
+            _ => (RefreshWaveform::Gc16, false),
+        },
         SurfaceClass::UiGray => match intent {
             RefreshIntent::CleanFlash => (RefreshWaveform::Gc16, true),
             RefreshIntent::Auto
             | RefreshIntent::FastPress
             | RefreshIntent::UiNormal
-            | RefreshIntent::PageTurn { .. } => (RefreshWaveform::Gl16, false),
+            | RefreshIntent::PageTurn { .. }
+            | RefreshIntent::FastPageTurn => (RefreshWaveform::Gl16, false),
         },
         SurfaceClass::Binary => match intent {
             RefreshIntent::FastPress | RefreshIntent::Auto => (RefreshWaveform::Du, false),
-            RefreshIntent::UiNormal | RefreshIntent::PageTurn { .. } => {
-                (RefreshWaveform::Gl16, false)
-            }
+            RefreshIntent::UiNormal
+            | RefreshIntent::PageTurn { .. }
+            | RefreshIntent::FastPageTurn => (RefreshWaveform::Gl16, false),
             RefreshIntent::CleanFlash => (RefreshWaveform::Gc16, true),
         },
     }
@@ -579,6 +583,11 @@ mod tests {
         assert_eq!(
             arbitrate_waveform(RefreshIntent::Auto, SurfaceClass::PhotoRaw, false),
             (RefreshWaveform::Gc16, false)
+        );
+        // FastPageTurn uses 16-level GL16 (never DU/A2) for fast manga turning.
+        assert_eq!(
+            arbitrate_waveform(RefreshIntent::FastPageTurn, SurfaceClass::PhotoRaw, false),
+            (RefreshWaveform::Gl16, false)
         );
         assert_eq!(
             arbitrate_waveform(RefreshIntent::CleanFlash, SurfaceClass::Binary, false),

@@ -70,6 +70,10 @@ pub enum RefreshIntent {
     UiNormal,
     /// Reader page turn with optional hardware swipe animation direction.
     PageTurn { swipe: Option<SwipeDirection> },
+    /// Fast non-flashing 16-level grayscale reader page turn (`GL16`, never
+    /// `DU`/`A2`, still 4px-aligned on `PhotoRaw`), selected automatically when
+    /// `RefreshPreset::Fast` is active.
+    FastPageTurn,
     /// Explicit full-quality flashing refresh (`GC16` flashing) to clear ghosting.
     CleanFlash,
 }

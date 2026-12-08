@@ -52,6 +52,9 @@ impl<A> AppContext<A> {
             }
             (_, RefreshIntent::PageTurn { swipe }) => RefreshIntent::PageTurn { swipe },
             (RefreshIntent::PageTurn { swipe }, _) => RefreshIntent::PageTurn { swipe },
+            (_, RefreshIntent::FastPageTurn) | (RefreshIntent::FastPageTurn, _) => {
+                RefreshIntent::FastPageTurn
+            }
             (_, next) => next,
         };
     }
@@ -262,7 +265,7 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
                     return RefreshIntent::CleanFlash;
                 }
                 match self.refresh_scheduler.config().preset {
-                    RefreshPreset::Fast => RefreshIntent::PageTurn { swipe: None },
+                    RefreshPreset::Fast => RefreshIntent::FastPageTurn,
                     RefreshPreset::HighQuality => RefreshIntent::CleanFlash,
                     RefreshPreset::Normal | RefreshPreset::KindleSwipe => {
                         RefreshIntent::PageTurn { swipe }
