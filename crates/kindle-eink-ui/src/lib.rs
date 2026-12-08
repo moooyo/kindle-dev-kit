@@ -23,6 +23,7 @@ pub mod kindle_loop;
 pub mod layout;
 pub mod raster;
 pub mod runtime;
+pub mod stylus;
 pub mod surface;
 pub mod text_input;
 pub mod theme;
@@ -48,7 +49,8 @@ pub use input::{
 };
 #[cfg(target_os = "linux")]
 pub use kindle_loop::{
-    EvdevTouchReader, KindleRunConfig, libc_event_to_raw, run_kindle_app, run_kindle_event_loop,
+    EvdevStylusReader, EvdevTouchReader, KindleRunConfig, libc_event_to_raw, run_kindle_app,
+    run_kindle_event_loop, run_kindle_event_loop_with_stylus,
 };
 pub use kindle_loop::{
     AppProxy, EVDEV_READ_BATCH, EvdevTouchDecoder, EventLoopCore, FrontlightControl, HardwareEvent,
@@ -62,6 +64,12 @@ pub use raster::{
 #[cfg(target_os = "linux")]
 pub use runtime::KindleFbBackend;
 pub use runtime::{AppContext, DisplayBackend, EinkApp, EinkRuntime};
+pub use stylus::{
+    DEFAULT_INK_FLUSH_INTERVAL_MS, DEFAULT_INK_REFINE_DELAY_MS, DEFAULT_PALM_COOLDOWN_MS,
+    EvdevStylusDecoder, InkConfig, InkFastPath, InkFlushRequest, PalmRejectionGate,
+    StylusCalibration, StylusEvent, StylusPoint, StylusSample, StylusStroke, StylusTool,
+    align_rect_4px, catmull_rom,
+};
 pub use surface::{PhysicalSurface, Rotation, SurfaceGeometry};
 pub use text_input::{AdmissionPolicy, AdmissionRejectReason, TextInputState, text_input};
 pub use theme::{Palette, ThemeMetrics};

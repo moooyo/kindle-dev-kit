@@ -27,6 +27,7 @@ use kindle_hw::wake_pipe::{WakePipe, poke_pipe};
 use crate::diff::DamagePlan;
 use crate::input::TouchEvent;
 use crate::runtime::{DisplayBackend, EinkApp, EinkRuntime};
+use crate::stylus::{PalmRejectionGate, StylusEvent};
 use crate::surface::{Rotation, SurfaceGeometry};
 use crate::theme::ThemeMetrics;
 use crate::types::RefreshIntent;
@@ -65,6 +66,7 @@ pub enum LifecyclePhase {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum HardwareEvent {
     Touch(TouchEvent),
+    Stylus(StylusEvent),
     WakePipeSignaled,
     TimerTick,
     Supervisor(IpcMessage),
@@ -657,10 +659,11 @@ impl EvdevTouchDecoder {
 }
 
 type SleepCoverHook<App, B> = Box<dyn FnMut(&mut EinkRuntime<App, B>, bool) -> io::Result<bool>>;
+type StylusHook<App, B> = Box<dyn FnMut(&mut EinkRuntime<App, B>, StylusEvent) -> io::Result<()>>;
 
 /// Platform-independent event-loop state machine combining [`EinkRuntime`],
 /// cross-thread [`AppProxy`] wake pipe, [`TimerQueue`], [`FrontlightControl`],
-/// and supervisor sleep/wake lifecycle handling.
+/// [`PalmRejectionGate`], and supervisor sleep/wake lifecycle handling.
 pub struct EventLoopCore<App: EinkApp, B: DisplayBackend>
 where
     App::Action: Send + 'static,
@@ -670,9 +673,12 @@ where
     proxy_queue: Arc<Mutex<VecDeque<App::Action>>>,
     timers: TimerQueue<App::Action>,
     frontlight: FrontlightControl,
+    palm_rejection: PalmRejectionGate,
+    last_stylus_event: Option<StylusEvent>,
     phase: LifecyclePhase,
     supervisor_generation: u64,
     sleep_cover_hook: Option<SleepCoverHook<App, B>>,
+    stylus_hook: Option<StylusHook<App, B>>,
 }
 
 impl<App: EinkApp, B: DisplayBackend> EventLoopCore<App, B>
@@ -688,14 +694,31 @@ where
             proxy_queue: Arc::new(Mutex::new(VecDeque::new())),
             timers: TimerQueue::new(),
             frontlight: FrontlightControl::new(caps),
+            palm_rejection: PalmRejectionGate::default(),
+            last_stylus_event: None,
             phase: LifecyclePhase::Active,
             supervisor_generation: 0,
             sleep_cover_hook: None,
+            stylus_hook: None,
         })
     }
 
     pub fn with_frontlight(mut self, frontlight: FrontlightControl) -> Self {
         self.frontlight = frontlight;
+        self
+    }
+
+    pub fn with_palm_rejection(mut self, palm_rejection: PalmRejectionGate) -> Self {
+        self.palm_rejection = palm_rejection;
+        self
+    }
+
+    /// Install an optional callback invoked on each active [`StylusEvent`].
+    pub fn with_stylus_hook<F>(mut self, hook: F) -> Self
+    where
+        F: FnMut(&mut EinkRuntime<App, B>, StylusEvent) -> io::Result<()> + 'static,
+    {
+        self.stylus_hook = Some(Box::new(hook));
         self
     }
 
@@ -754,6 +777,21 @@ where
     }
 
     #[inline]
+    pub const fn palm_rejection(&self) -> &PalmRejectionGate {
+        &self.palm_rejection
+    }
+
+    #[inline]
+    pub fn palm_rejection_mut(&mut self) -> &mut PalmRejectionGate {
+        &mut self.palm_rejection
+    }
+
+    #[inline]
+    pub const fn last_stylus_event(&self) -> Option<StylusEvent> {
+        self.last_stylus_event
+    }
+
+    #[inline]
     pub const fn phase(&self) -> LifecyclePhase {
         self.phase
     }
@@ -792,16 +830,51 @@ where
     }
 
     /// Feed a logical [`TouchEvent`] into the runtime when [`LifecyclePhase::Active`].
-    /// Touch input is silenced automatically while [`LifecyclePhase::Sleeping`].
+    /// Touch input is silenced automatically while [`LifecyclePhase::Sleeping`]
+    /// or while [`PalmRejectionGate`] is suppressing capacitive palm contact.
     pub fn handle_touch(&mut self, event: TouchEvent) -> io::Result<Option<DamagePlan>> {
         if self.phase != LifecyclePhase::Active {
             return Ok(None);
+        }
+        match event {
+            TouchEvent::Down { time_ms, .. }
+            | TouchEvent::Move { time_ms, .. }
+            | TouchEvent::Up { time_ms, .. } => {
+                if !self.palm_rejection.allow_touch(time_ms) {
+                    self.runtime.cancel_touch();
+                    return Ok(None);
+                }
+            }
+            TouchEvent::Cancel => {}
         }
         let plan = self.runtime.handle_touch(event)?;
         if self.runtime.should_quit() {
             self.phase = LifecyclePhase::Exiting;
         }
         Ok(plan)
+    }
+
+    /// Process a Wacom EMR [`StylusEvent`]: updates [`PalmRejectionGate`],
+    /// aborts any in-flight capacitive touch gesture while the stylus is active,
+    /// and forwards the event to the optional stylus hook when [`LifecyclePhase::Active`].
+    pub fn handle_stylus(&mut self, event: StylusEvent) -> io::Result<()> {
+        self.palm_rejection.on_stylus_event(&event);
+        self.last_stylus_event = Some(event);
+        if self.phase != LifecyclePhase::Active {
+            return Ok(());
+        }
+        if self.palm_rejection.is_touch_suppressed(event.time_ms()) {
+            self.runtime.cancel_touch();
+        }
+        if let Some(mut hook) = self.stylus_hook.take() {
+            let res = hook(&mut self.runtime, event);
+            self.stylus_hook = Some(hook);
+            res?;
+            if self.runtime.should_quit() {
+                self.phase = LifecyclePhase::Exiting;
+            }
+        }
+        Ok(())
     }
 
     /// Drain the self-pipe and dispatch all queued [`AppProxy`] actions.
@@ -866,6 +939,7 @@ where
             }
             IpcMsgType::SleepReq => {
                 self.phase = LifecyclePhase::Sleeping;
+                self.palm_rejection.reset();
                 self.runtime.cancel_touch();
                 self.runtime.backend_mut().wait_for_complete()?;
                 let cover_presented = if msg.allow_cover()
@@ -893,6 +967,7 @@ where
                     self.apply_snapshot_geometry(msg);
                 }
                 self.phase = LifecyclePhase::Active;
+                self.palm_rejection.reset();
                 self.runtime.cancel_touch();
                 let _ = self.runtime.force_full_repaint()?;
                 Ok(Some(IpcMessage::wake_ack(msg.generation, msg.cycle, true)))
@@ -914,6 +989,10 @@ where
         match event {
             HardwareEvent::Touch(te) => {
                 let _ = self.handle_touch(te)?;
+                Ok(None)
+            }
+            HardwareEvent::Stylus(se) => {
+                self.handle_stylus(se)?;
                 Ok(None)
             }
             HardwareEvent::WakePipeSignaled => {
@@ -978,6 +1057,10 @@ mod linux_runner {
     use super::*;
     use crate::font::FontRegistry;
     use crate::runtime::KindleFbBackend;
+    use crate::stylus::{
+        ABS_DISTANCE, ABS_PRESSURE, ABS_TILT_X, ABS_TILT_Y, EvdevStylusDecoder, StylusCalibration,
+        StylusEvent,
+    };
 
     /// Linux `struct input_absinfo` returned by `EVIOCGABS(abs)`.
     #[repr(C)]
@@ -1154,12 +1237,181 @@ mod linux_runner {
         (rc >= 0).then_some(info)
     }
 
+    fn probe_stylus_calibration(
+        fd: RawFd,
+        fallback_fb_w: u32,
+        fallback_fb_h: u32,
+    ) -> StylusCalibration {
+        let mut cal = StylusCalibration::for_framebuffer(fallback_fb_w, fallback_fb_h);
+        if let (Some(x), Some(y)) = (ioctl_absinfo(fd, ABS_X), ioctl_absinfo(fd, ABS_Y))
+            && x.maximum > x.minimum
+            && y.maximum > y.minimum
+        {
+            cal.min_x = x.minimum;
+            cal.max_x = x.maximum;
+            cal.min_y = y.minimum;
+            cal.max_y = y.maximum;
+        }
+        if let Some(p) = ioctl_absinfo(fd, ABS_PRESSURE)
+            && p.maximum > p.minimum
+        {
+            cal.min_pressure = p.minimum;
+            cal.max_pressure = p.maximum;
+        }
+        if let Some(d) = ioctl_absinfo(fd, ABS_DISTANCE)
+            && d.maximum > d.minimum
+        {
+            cal.min_distance = d.minimum;
+            cal.max_distance = d.maximum;
+        }
+        if let Some(tx) = ioctl_absinfo(fd, ABS_TILT_X)
+            && tx.maximum > tx.minimum
+        {
+            cal.min_tilt_x = tx.minimum;
+            cal.max_tilt_x = tx.maximum;
+        }
+        if let Some(ty) = ioctl_absinfo(fd, ABS_TILT_Y)
+            && ty.maximum > ty.minimum
+        {
+            cal.min_tilt_y = ty.minimum;
+            cal.max_tilt_y = ty.maximum;
+        }
+        cal
+    }
+
+    /// Batched Linux `evdev` Wacom EMR stylus reader for Kindle Scribe.
+    ///
+    /// Discovers candidates purely via sysfs `capabilities/key` (`BTN_TOOL_PEN`),
+    /// guaranteeing zero `/dev/input/event*` `open()` calls on non-stylus models
+    /// such as Kindle Paperwhite 6 (KPW6).
+    pub struct EvdevStylusReader {
+        file: File,
+        device_path: PathBuf,
+        decoder: EvdevStylusDecoder,
+    }
+
+    impl EvdevStylusReader {
+        /// Discover the Kindle Scribe EMR stylus via `MetadataKind::KeyCaps`
+        /// (`event0..=16`). Returns `Ok(None)` with zero `open()` calls on devices
+        /// without `BTN_TOOL_PEN` (e.g. KPW6).
+        pub fn discover(fallback_fb_w: u32, fallback_fb_h: u32) -> io::Result<Option<Self>> {
+            let Some(snapshot) = EventSnapshot::capture(MetadataKind::KeyCaps, 16) else {
+                return Ok(None);
+            };
+            for candidate in snapshot.entries() {
+                if !candidate.is_emr_stylus() {
+                    continue;
+                }
+                if let Some(file) = candidate.open_checked()? {
+                    let cal =
+                        probe_stylus_calibration(file.as_raw_fd(), fallback_fb_w, fallback_fb_h);
+                    return Ok(Some(Self {
+                        file,
+                        device_path: candidate.path().to_path_buf(),
+                        decoder: EvdevStylusDecoder::new(cal),
+                    }));
+                }
+            }
+            Ok(None)
+        }
+
+        /// Open an explicit `/dev/input/eventN` path for EMR stylus input.
+        pub fn open_path(
+            path: impl AsRef<Path>,
+            fallback_fb_w: u32,
+            fallback_fb_h: u32,
+        ) -> io::Result<Self> {
+            let path = path.as_ref();
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(path)?;
+            let cal = probe_stylus_calibration(file.as_raw_fd(), fallback_fb_w, fallback_fb_h);
+            Ok(Self {
+                file,
+                device_path: path.to_path_buf(),
+                decoder: EvdevStylusDecoder::new(cal),
+            })
+        }
+
+        #[inline]
+        pub fn device_path(&self) -> &Path {
+            &self.device_path
+        }
+
+        #[inline]
+        pub const fn calibration(&self) -> StylusCalibration {
+            self.decoder.calibration()
+        }
+
+        pub fn set_calibration(&mut self, cal: StylusCalibration) {
+            self.decoder.set_calibration(cal);
+        }
+
+        pub fn reset(&mut self) {
+            self.decoder.reset();
+        }
+
+        /// Decode a slice of raw `libc::input_event` structs into [`StylusEvent`]s.
+        pub fn decode_libc_events(
+            decoder: &mut EvdevStylusDecoder,
+            events: &[libc::input_event],
+            geom: SurfaceGeometry,
+            out: &mut Vec<StylusEvent>,
+        ) {
+            for ev in events {
+                decoder.feed(libc_event_to_raw(ev), geom, out);
+            }
+        }
+
+        /// Non-blockingly read up to [`EVDEV_READ_BATCH`] `libc::input_event`
+        /// records in one `read(2)` syscall and decode them into [`StylusEvent`]s.
+        pub fn read_batch(
+            &mut self,
+            geom: SurfaceGeometry,
+            out: &mut Vec<StylusEvent>,
+        ) -> io::Result<usize> {
+            let mut raw_buf = [MaybeUninit::<libc::input_event>::uninit(); EVDEV_READ_BATCH];
+            let byte_cap = EVDEV_READ_BATCH * size_of::<libc::input_event>();
+            let fd = self.file.as_raw_fd();
+            let n = loop {
+                // SAFETY: `raw_buf` provides `byte_cap` writable bytes aligned for `input_event`.
+                let rc = unsafe { libc::read(fd, raw_buf.as_mut_ptr().cast(), byte_cap) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        return Ok(0);
+                    }
+                    return Err(err);
+                }
+                break rc as usize;
+            };
+            let count = n / size_of::<libc::input_event>();
+            for slot in &raw_buf[..count] {
+                // SAFETY: Kernel initialized the first `count` complete `input_event` structs.
+                let ev = unsafe { slot.assume_init() };
+                self.decoder.feed(libc_event_to_raw(&ev), geom, out);
+            }
+            Ok(count)
+        }
+    }
+
+    impl AsRawFd for EvdevStylusReader {
+        fn as_raw_fd(&self) -> RawFd {
+            self.file.as_raw_fd()
+        }
+    }
+
     /// Configuration for launching a real-device Kindle application via [`run_kindle_app`].
     #[derive(Clone, Debug)]
     pub struct KindleRunConfig {
         pub scale_factor: u32,
         pub dark_surface: bool,
         pub touch_device_override: Option<PathBuf>,
+        pub stylus_device_override: Option<PathBuf>,
         pub refresh_policy: RefreshPolicyConfig,
     }
 
@@ -1169,17 +1421,36 @@ mod linux_runner {
                 scale_factor: 2,
                 dark_surface: false,
                 touch_device_override: None,
+                stylus_device_override: None,
                 refresh_policy: RefreshPolicyConfig::default(),
             }
         }
     }
 
     /// Drive an initialized [`EventLoopCore`] on native Kindle hardware using
-    /// a single `poll(2)` loop over `WakePipe`, `evdev` touch, and optional
-    /// supervisor `SOCK_SEQPACKET` IPC.
+    /// a single `poll(2)` loop over `WakePipe`, `evdev` touch, optional EMR
+    /// stylus (auto-discovered via sysfs `capabilities/key` with zero opens on
+    /// KPW6), and optional supervisor `SOCK_SEQPACKET` IPC.
     pub fn run_kindle_event_loop<App>(
         core: &mut EventLoopCore<App, KindleFbBackend>,
+        touch: Option<&mut EvdevTouchReader>,
+        supervisor: Option<&SupervisorSockEndpoint>,
+    ) -> io::Result<()>
+    where
+        App: EinkApp,
+        App::Action: Send + 'static,
+    {
+        let obs = core.runtime().backend().observation();
+        let mut stylus = EvdevStylusReader::discover(obs.xres, obs.yres)?;
+        run_kindle_event_loop_with_stylus(core, touch, stylus.as_mut(), supervisor)
+    }
+
+    /// Variant of [`run_kindle_event_loop`] accepting an explicitly supplied
+    /// [`EvdevStylusReader`] alongside touch, wake pipe, and supervisor IPC.
+    pub fn run_kindle_event_loop_with_stylus<App>(
+        core: &mut EventLoopCore<App, KindleFbBackend>,
         mut touch: Option<&mut EvdevTouchReader>,
+        mut stylus: Option<&mut EvdevStylusReader>,
         supervisor: Option<&SupervisorSockEndpoint>,
     ) -> io::Result<()>
     where
@@ -1209,13 +1480,14 @@ mod linux_runner {
         }
 
         let mut touch_events: Vec<TouchEvent> = Vec::with_capacity(EVDEV_READ_BATCH);
+        let mut stylus_events: Vec<StylusEvent> = Vec::with_capacity(EVDEV_READ_BATCH);
 
         while !core.should_quit() {
             let mut pfds = [libc::pollfd {
                 fd: -1,
                 events: 0,
                 revents: 0,
-            }; 3];
+            }; 4];
             let mut nfds: usize = 0;
 
             let wake_slot = nfds;
@@ -1225,6 +1497,21 @@ mod linux_runner {
                 revents: 0,
             };
             nfds += 1;
+
+            let stylus_slot = if core.phase() == LifecyclePhase::Active
+                && let Some(reader) = stylus.as_deref()
+            {
+                let slot = nfds;
+                pfds[nfds] = libc::pollfd {
+                    fd: reader.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                nfds += 1;
+                Some(slot)
+            } else {
+                None
+            };
 
             let touch_slot = if core.phase() == LifecyclePhase::Active
                 && let Some(reader) = touch.as_deref()
@@ -1292,6 +1579,22 @@ mod linux_runner {
                 let _ = core.drain_proxy_actions()?;
             }
 
+            // Drain EMR stylus BEFORE capacitive touch so palm rejection updates
+            // immediately when pen hover and palm contact arrive in the same wakeup.
+            if let (Some(reader), Some(slot)) = (stylus.as_deref_mut(), stylus_slot)
+                && (pfds[slot].revents & libc::POLLIN) != 0
+            {
+                stylus_events.clear();
+                let geom = core.runtime().backend().geometry();
+                let _ = reader.read_batch(geom, &mut stylus_events)?;
+                for ev in stylus_events.drain(..) {
+                    core.handle_stylus(ev)?;
+                    if core.should_quit() {
+                        break;
+                    }
+                }
+            }
+
             if let (Some(reader), Some(slot)) = (touch.as_deref_mut(), touch_slot)
                 && (pfds[slot].revents & libc::POLLIN) != 0
             {
@@ -1318,9 +1621,10 @@ mod linux_runner {
         Ok(())
     }
 
-    /// Convenience entrypoint opening `/dev/fb0`, discovering the touch device,
-    /// attaching to `KINDLE_SUP_IPC_FD` if launched under `kindle_supervisor`,
-    /// handing an [`AppProxy`] to `on_start`, and running the native event loop.
+    /// Convenience entrypoint opening `/dev/fb0`, discovering the touch and optional
+    /// EMR stylus devices, attaching to `KINDLE_SUP_IPC_FD` if launched under
+    /// `kindle_supervisor`, handing an [`AppProxy`] to `on_start`, and running
+    /// the native event loop.
     pub fn run_kindle_app<App>(
         app: App,
         config: KindleRunConfig,
@@ -1354,15 +1658,25 @@ mod linux_runner {
             Some(path) => Some(EvdevTouchReader::open_path(path, obs.xres, obs.yres)?),
             None => EvdevTouchReader::discover(obs.xres, obs.yres)?,
         };
+        let mut stylus = match config.stylus_device_override {
+            Some(path) => Some(EvdevStylusReader::open_path(path, obs.xres, obs.yres)?),
+            None => EvdevStylusReader::discover(obs.xres, obs.yres)?,
+        };
         let supervisor = SupervisorSockEndpoint::from_env()?;
 
-        run_kindle_event_loop(&mut core, touch.as_mut(), supervisor.as_ref())
+        run_kindle_event_loop_with_stylus(
+            &mut core,
+            touch.as_mut(),
+            stylus.as_mut(),
+            supervisor.as_ref(),
+        )
     }
 }
 
 #[cfg(target_os = "linux")]
 pub use linux_runner::{
-    EvdevTouchReader, KindleRunConfig, libc_event_to_raw, run_kindle_app, run_kindle_event_loop,
+    EvdevStylusReader, EvdevTouchReader, KindleRunConfig, libc_event_to_raw, run_kindle_app,
+    run_kindle_event_loop, run_kindle_event_loop_with_stylus,
 };
 
 #[cfg(test)]
@@ -1818,5 +2132,173 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn event_loop_core_palm_rejection_blocks_accidental_touch_during_stylus_and_cooldown() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        use crate::stylus::{StylusSample, StylusTool};
+
+        let received = Rc::new(RefCell::new(Vec::<StylusEvent>::new()));
+        let received_cb = Rc::clone(&received);
+        let mut core = make_core(RefreshPolicyConfig::default()).with_stylus_hook(move |_rt, ev| {
+            received_cb.borrow_mut().push(ev);
+            Ok(())
+        });
+        core.render_initial_frame().unwrap();
+
+        let now = Instant::now();
+        let sample = |t: u64, pressure: u16| StylusSample {
+            x: 400,
+            y: 600,
+            pressure,
+            max_pressure: 4095,
+            tool: StylusTool::Pen,
+            time_ms: t,
+            ..StylusSample::default()
+        };
+
+        // Stylus enters hover -> palm touch arriving immediately must be suppressed.
+        core.handle_hardware_event(
+            HardwareEvent::Stylus(StylusEvent::Hover(sample(100, 0))),
+            now,
+        )
+        .unwrap();
+        core.handle_hardware_event(
+            HardwareEvent::Touch(TouchEvent::Down {
+                x: 200,
+                y: 200,
+                time_ms: 110,
+            }),
+            now,
+        )
+        .unwrap();
+        core.handle_hardware_event(
+            HardwareEvent::Touch(TouchEvent::Up {
+                x: 200,
+                y: 200,
+                time_ms: 140,
+            }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(core.runtime().app().touch_count, 0);
+        assert_eq!(core.palm_rejection().suppressed_touch_count(), 2);
+
+        // Stylus lifts and exits hover at 200ms -> touch at 320ms (< 350ms cooldown) still dropped.
+        core.handle_hardware_event(
+            HardwareEvent::Stylus(StylusEvent::Down(sample(150, 2000))),
+            now,
+        )
+        .unwrap();
+        core.handle_hardware_event(
+            HardwareEvent::Stylus(StylusEvent::Up(sample(180, 0))),
+            now,
+        )
+        .unwrap();
+        core.handle_hardware_event(
+            HardwareEvent::Stylus(StylusEvent::HoverEnd { time_ms: 200 }),
+            now,
+        )
+        .unwrap();
+
+        core.handle_hardware_event(
+            HardwareEvent::Touch(TouchEvent::Down {
+                x: 200,
+                y: 200,
+                time_ms: 300,
+            }),
+            now,
+        )
+        .unwrap();
+        core.handle_hardware_event(
+            HardwareEvent::Touch(TouchEvent::Up {
+                x: 200,
+                y: 200,
+                time_ms: 340,
+            }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(core.runtime().app().touch_count, 0);
+        assert_eq!(received.borrow().len(), 4);
+        assert_eq!(
+            core.last_stylus_event(),
+            Some(StylusEvent::HoverEnd { time_ms: 200 })
+        );
+
+        // Once 150ms cooldown expires (>= 350ms), normal capacitive touch works again!
+        core.handle_hardware_event(
+            HardwareEvent::Touch(TouchEvent::Down {
+                x: 200,
+                y: 200,
+                time_ms: 360,
+            }),
+            now,
+        )
+        .unwrap();
+        core.handle_hardware_event(
+            HardwareEvent::Touch(TouchEvent::Up {
+                x: 200,
+                y: 200,
+                time_ms: 390,
+            }),
+            now,
+        )
+        .unwrap();
+        assert_eq!(core.runtime().app().touch_count, 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_evdev_stylus_reader_decodes_libc_input_events() {
+        use crate::stylus::{
+            ABS_PRESSURE, BTN_TOOL_PEN, EvdevStylusDecoder, StylusCalibration, StylusTool,
+        };
+
+        let make_ev = |ms: i64, type_: u16, code: u16, value: i32| libc::input_event {
+            time: libc::timeval {
+                tv_sec: (ms / 1000) as _,
+                tv_usec: ((ms % 1000) * 1000) as _,
+            },
+            type_,
+            code,
+            value,
+        };
+
+        let cal = StylusCalibration::new(0, 1859, 0, 2479, 4095);
+        let geom = SurfaceGeometry {
+            fb_width: 1860,
+            fb_height: 2480,
+            stride: 1860,
+            rotation: Rotation::Deg0,
+            inverted_gray8: false,
+            scale_factor: 2,
+        };
+        let mut decoder = EvdevStylusDecoder::new(cal);
+        let events = [
+            make_ev(100, EV_KEY, BTN_TOOL_PEN, 1),
+            make_ev(100, EV_KEY, BTN_TOUCH, 1),
+            make_ev(100, EV_ABS, ABS_X, 500),
+            make_ev(100, EV_ABS, ABS_Y, 700),
+            make_ev(100, EV_ABS, ABS_PRESSURE, 2048),
+            make_ev(100, EV_SYN, SYN_REPORT, 0),
+            make_ev(120, EV_KEY, BTN_TOUCH, 0),
+            make_ev(120, EV_ABS, ABS_PRESSURE, 0),
+            make_ev(120, EV_SYN, SYN_REPORT, 0),
+            make_ev(130, EV_KEY, BTN_TOOL_PEN, 0),
+            make_ev(130, EV_SYN, SYN_REPORT, 0),
+        ];
+        let mut decoded = Vec::new();
+        EvdevStylusReader::decode_libc_events(&mut decoder, &events, geom, &mut decoded);
+        assert_eq!(decoded.len(), 3);
+        assert!(matches!(
+            decoded[0],
+            StylusEvent::Down(s) if s.x == 500 && s.y == 700 && s.pressure == 2048 && s.tool == StylusTool::Pen
+        ));
+        assert!(matches!(decoded[1], StylusEvent::Up(s) if s.pressure == 0));
+        assert_eq!(decoded[2], StylusEvent::HoverEnd { time_ms: 130 });
     }
 }
