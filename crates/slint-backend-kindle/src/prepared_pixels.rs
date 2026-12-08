@@ -12,7 +12,9 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+
+pub use kindle_hw::prepared_handoff::{HandoffSample, PreparedHandoff};
 
 use kindle_imaging::{PixelBufferPool, gray8_to_rgb8_into};
 use slint::{Image, Rgb8Pixel, SharedPixelBuffer};
@@ -381,81 +383,6 @@ impl<K: Eq + Hash> PreparedPixelsCache<K> {
                 break;
             };
             self.entries.retain(|_, (stamp, _)| *stamp != min_stamp);
-        }
-    }
-}
-
-/// One-shot monotonic handoff tracker bridging worker-prepared first frames to
-/// first-screen qualification (`kindle-prepared-handoff-v1`).
-#[derive(Default)]
-pub struct PreparedHandoff {
-    state: Mutex<HandoffState>,
-}
-
-#[derive(Clone, Copy, Default)]
-enum HandoffState {
-    #[default]
-    Waiting,
-    Invalid,
-    Received(HandoffSample),
-    Qualified(HandoffSample),
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct HandoffSample {
-    pub prepared_monotonic_ns: u64,
-    pub received_monotonic_ns: u64,
-    pub receive_source: &'static str,
-}
-
-impl PreparedHandoff {
-    pub fn observe(
-        &self,
-        prepared_monotonic_ns: Option<u64>,
-        source: &'static str,
-        clock: impl FnOnce() -> Option<u64>,
-    ) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        if !matches!(*state, HandoffState::Waiting) {
-            return;
-        }
-        *state = HandoffState::Invalid;
-        let Some(prepared) = prepared_monotonic_ns.filter(|&v| v > 0) else {
-            return;
-        };
-        let Some(received) = clock().filter(|&v| v >= prepared) else {
-            return;
-        };
-        let receive_source = match source {
-            "maintenance_timer" => "maintenance_timer",
-            "runtime_wakeup" => "runtime_wakeup",
-            _ => return,
-        };
-        *state = HandoffState::Received(HandoffSample {
-            prepared_monotonic_ns: prepared,
-            received_monotonic_ns: received,
-            receive_source,
-        });
-    }
-
-    pub fn qualify(&self, rendered_monotonic_ns: Option<u64>) {
-        let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        if let HandoffState::Received(sample) = *state
-            && rendered_monotonic_ns.is_some_and(|rendered| rendered >= sample.received_monotonic_ns)
-        {
-            *state = HandoffState::Qualified(sample);
-        }
-    }
-
-    pub fn qualified_sample(&self) -> Option<HandoffSample> {
-        let state = *self.state.lock().ok()?;
-        match state {
-            HandoffState::Qualified(sample) => Some(sample),
-            _ => None,
         }
     }
 }

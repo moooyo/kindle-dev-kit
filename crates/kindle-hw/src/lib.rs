@@ -15,6 +15,7 @@ pub mod device_policy;
 pub mod disk_cache;
 pub mod dithering;
 pub mod epdc;
+pub mod frame_cache;
 pub mod frontlight;
 pub mod gestures;
 pub mod input_discovery;
@@ -23,6 +24,7 @@ pub mod orientation;
 pub mod power;
 pub mod powerd;
 pub mod powerd_props;
+pub mod prepared_handoff;
 pub mod profile;
 pub mod refresh;
 pub mod refresh_policy;
@@ -45,7 +47,11 @@ pub use archive_guard::{
 };
 pub use child_pool::ChildPermitPool;
 pub use clipboard::{ClipboardKind, ClipboardStore};
-pub use dbus_powerd::{PowerdObserver, PowerdSignal, resolve_system_bus_socket};
+pub use dbus_powerd::{
+    BLANKET_SERVICE, DEFAULT_SYSTEM_BUS_SOCKET, DbusLipcClient, LIPC_DEFAULT_PATH,
+    LIPC_MAX_STRING_BYTES, PowerdObserver, PowerdSignal, is_cover_sleep_supported,
+    parse_unix_bus_address, resolve_system_bus_socket, system_bus_socket_path,
+};
 pub use device_policy::{
     DEFAULT_OBSERVATION_INTERVAL, DEFAULT_OBSERVATION_MAX_AGE, DevicePolicyCapabilities,
     DevicePolicyError, DevicePolicyObservation, DevicePolicyResult, DevicePolicyWorker,
@@ -65,6 +71,9 @@ pub use epdc::{
     EpdcAbi, FrameRenderSpec, FramebufferLayout, GrayMode, NativeFramebufferObservation,
     PreRenderedGrayFrame, UpdateMarkers, all_binary_bytes, convert_rgb_scanline_to_gray,
     encode_native_gray, probe_native_framebuffer, probe_native_framebuffer_checked,
+};
+pub use frame_cache::{
+    PrerenderedFrameCache, recycle_offscreen_gray_buffer, take_offscreen_gray_buffer,
 };
 pub use frontlight::{
     FRONTLIGHT_MAX_LEVEL, LightBackend, LightCapabilities, LightKind, LightReply, LightRequest,
@@ -91,6 +100,7 @@ pub use powerd_props::{
     BATTERY_MAX_PERCENT, POWERD_SERVICE, PROP_AMBER_LEVEL, PROP_BATT_LEVEL, PROP_FL_INTENSITY,
     PROP_TOUCH_SCREENSAVER_TIMEOUT, PowerdLipcTransport, PowerdPropError, PowerdProps,
 };
+pub use prepared_handoff::{HandoffSample, PreparedHandoff};
 pub use profile::DeviceProfile;
 pub use refresh::{
     PendingRefresh, PhysicalRect, RefreshArea, RefreshError, RefreshRequest, RefreshWaveform,
@@ -106,8 +116,9 @@ pub use sleep_runtime::{
     DEFAULT_SUSPEND_TIMEOUT, ManagedSleepCoordinator, SleepCoverRuntime, SleepPhase,
 };
 pub use sqlite_pragma::{
-    DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_CACHE_SIZE_KIB, JournalMode, SqliteOpenPolicy,
-    SynchronousMode, is_kindle_fuse_path, run_user_version_migrations,
+    DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_CACHE_SIZE_KIB, JournalMode, MigrationError,
+    SqliteOpenPolicy, SynchronousMode, is_kindle_fuse_path, run_user_version_migrations,
+    run_user_version_migrations_with,
 };
 pub use startup_style::{
     DEFAULT_SIDECAR_FILENAME, DatabaseStamp, StartupStyle, cached_style_for_db, database_stamp,

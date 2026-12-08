@@ -254,16 +254,20 @@ pub fn parse_epub_container_opf_path(container_xml: &str) -> Result<String, Impo
 pub struct EpubSpine {
     pub title: Option<String>,
     pub creator: Option<String>,
+    pub description: Option<String>,
     /// Archive-relative normalized paths in reading order.
     pub spine_paths: Vec<String>,
 }
 
-/// Parse EPUB OPF XML metadata (`dc:title`, `dc:creator`) and `<manifest>` /
-/// `<spine>` reading-order archive paths resolved relative to `opf_path`.
+/// Parse EPUB OPF XML metadata (`dc:title`, `dc:creator`, `dc:description`) and
+/// `<manifest>` / `<spine>` reading-order archive paths resolved relative to
+/// `opf_path`.
 pub fn parse_epub_opf_spine(opf_path: &str, opf_xml: &str) -> Result<EpubSpine, ImportError> {
     let title = extract_tag_text(opf_xml, "dc:title").or_else(|| extract_tag_text(opf_xml, "title"));
     let creator =
         extract_tag_text(opf_xml, "dc:creator").or_else(|| extract_tag_text(opf_xml, "creator"));
+    let description = extract_tag_text(opf_xml, "dc:description")
+        .or_else(|| extract_tag_text(opf_xml, "description"));
 
     let mut manifest: HashMap<String, String> = HashMap::new();
     let mut scan = 0usize;
@@ -307,6 +311,7 @@ pub fn parse_epub_opf_spine(opf_path: &str, opf_xml: &str) -> Result<EpubSpine, 
     Ok(EpubSpine {
         title,
         creator,
+        description,
         spine_paths,
     })
 }
@@ -339,12 +344,26 @@ fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
 
 fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}");
-    let pos = xml.find(&open)?;
-    let gt = xml[pos..].find('>')? + pos;
     let close = format!("</{tag}>");
-    let end = xml[gt + 1..].find(&close)? + gt + 1;
-    let text = xml[gt + 1..end].trim();
-    (!text.is_empty()).then(|| text.to_string())
+    let mut scan = 0usize;
+    while let Some(off) = xml[scan..].find(&open) {
+        let pos = scan + off;
+        let after = pos + open.len();
+        let boundary = xml.as_bytes().get(after).copied();
+        if !matches!(boundary, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            scan = after;
+            continue;
+        }
+        let gt = xml[after..].find('>')? + after;
+        if xml.as_bytes()[gt - 1] == b'/' {
+            scan = gt + 1;
+            continue;
+        }
+        let end = xml[gt + 1..].find(&close)? + gt + 1;
+        let text = xml[gt + 1..end].trim();
+        return (!text.is_empty()).then(|| text.to_string());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -389,7 +408,11 @@ mod tests {
         assert_eq!(opf_path, "OEBPS/content.opf");
 
         let opf = r#"<package>
-          <metadata><dc:title>三体</dc:title><dc:creator>刘慈欣</dc:creator></metadata>
+          <metadata>
+            <dc:title>三体</dc:title>
+            <dc:creator>刘慈欣</dc:creator>
+            <dc:description>  地球往事三部曲第一部  </dc:description>
+          </metadata>
           <manifest>
             <item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
             <item id="c2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
@@ -399,9 +422,35 @@ mod tests {
         let spine = parse_epub_opf_spine(&opf_path, opf).unwrap();
         assert_eq!(spine.title.as_deref(), Some("三体"));
         assert_eq!(spine.creator.as_deref(), Some("刘慈欣"));
+        assert_eq!(spine.description.as_deref(), Some("地球往事三部曲第一部"));
         assert_eq!(
             spine.spine_paths,
             vec!["OEBPS/text/ch1.xhtml", "OEBPS/text/ch2.xhtml"]
         );
+    }
+
+    #[test]
+    fn epub_opf_description_handles_unprefixed_empty_and_self_closing_tags() {
+        let unprefixed = r#"<package>
+          <metadata>
+            <title>Demo</title>
+            <description>  Plain summary  </description>
+          </metadata>
+          <manifest/><spine/>
+        </package>"#;
+        let spine = parse_epub_opf_spine("content.opf", unprefixed).unwrap();
+        assert_eq!(spine.title.as_deref(), Some("Demo"));
+        assert_eq!(spine.creator, None);
+        assert_eq!(spine.description.as_deref(), Some("Plain summary"));
+
+        let empty = r#"<package>
+          <metadata>
+            <dc:description/>
+            <dc:description>   </dc:description>
+          </metadata>
+          <manifest/><spine/>
+        </package>"#;
+        let empty_spine = parse_epub_opf_spine("content.opf", empty).unwrap();
+        assert_eq!(empty_spine.description, None);
     }
 }

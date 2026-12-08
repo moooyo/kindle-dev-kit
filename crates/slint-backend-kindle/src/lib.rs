@@ -186,67 +186,12 @@ pub fn probe_native_portrait_pose() -> std::io::Result<Option<NativePortraitOrie
     Ok(observe_native_portrait_sensor()?.and_then(|obs| obs.pose))
 }
 
-const MAX_OFFSCREEN_GRAY_POOL: usize = 2;
+pub use kindle_hw::frame_cache::recycle_offscreen_gray_buffer;
+use kindle_hw::frame_cache::take_offscreen_gray_buffer;
 
 thread_local! {
     static INSTALLED_WINDOW: RefCell<Option<std::rc::Weak<MinimalSoftwareWindow>>> =
         const { RefCell::new(None) };
-    static OFFSCREEN_GRAY_POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Return a previously rendered offscreen grayscale pixel buffer to the local
-/// reuse pool when no other `Arc` clone retains it, preventing musl from
-/// calling `munmap`/`mmap` + 1,100+ minor page faults on every reader page turn.
-pub fn recycle_offscreen_gray_buffer(pixels: std::sync::Arc<Vec<u8>>) {
-    if let Ok(buf) = std::sync::Arc::try_unwrap(pixels) {
-        if buf.is_empty() {
-            return;
-        }
-        OFFSCREEN_GRAY_POOL.with(|pool| {
-            let mut pool = pool.borrow_mut();
-            if pool.len() < MAX_OFFSCREEN_GRAY_POOL {
-                pool.push(buf);
-            }
-        });
-    }
-}
-
-fn take_offscreen_gray_buffer(total: usize, paper_gray: u8) -> Vec<u8> {
-    let reused = OFFSCREEN_GRAY_POOL.with(|pool| {
-        let mut pool = pool.borrow_mut();
-        pool.iter()
-            .position(|b| b.len() == total)
-            .map(|idx| pool.swap_remove(idx))
-    });
-    if let Some(mut buf) = reused {
-        buf.fill(paper_gray);
-        buf
-    } else {
-        vec![paper_gray; total]
-    }
-}
-
-#[cfg(test)]
-mod offscreen_pool_tests {
-    use super::*;
-
-    #[test]
-    fn recycled_offscreen_buffer_reuses_exact_allocation_and_fills_paper() {
-        let first = take_offscreen_gray_buffer(4096, 0xFF);
-        let ptr = first.as_ptr();
-        let arc = Arc::new(first);
-        // Shared clone prevents premature recycling.
-        let shared = Arc::clone(&arc);
-        recycle_offscreen_gray_buffer(arc);
-        drop(shared);
-        let fresh = take_offscreen_gray_buffer(4096, 0x11);
-        let fresh_ptr = fresh.as_ptr();
-        recycle_offscreen_gray_buffer(Arc::new(fresh));
-        let reused = take_offscreen_gray_buffer(4096, 0xAA);
-        assert_eq!(reused.as_ptr(), fresh_ptr);
-        assert_ne!(ptr, std::ptr::null());
-        assert!(reused.iter().all(|&b| b == 0xAA));
-    }
 }
 
 /// Render the currently installed Slint [`MinimalSoftwareWindow`] offscreen
