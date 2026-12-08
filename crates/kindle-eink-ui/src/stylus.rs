@@ -806,6 +806,9 @@ impl Default for InkConfig {
     }
 }
 
+/// Alias for [`InkConfig`] used by [`crate::kindle_loop::EventLoopCore::enable_ink_fast_path`].
+pub type InkFastPathConfig = InkConfig;
+
 /// Partial EPDC refresh request emitted by [`InkFastPath`] (4px-aligned in
 /// upright physical canvas coordinates).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -895,6 +898,75 @@ impl InkFastPath {
     #[inline]
     pub const fn next_refine_deadline_ms(&self) -> Option<u64> {
         self.refine_due_ms
+    }
+
+    /// Relative delay in milliseconds from `reference_ms` (in the same event
+    /// clock domain) until the next `GL16` refine pass is due, if scheduled.
+    #[inline]
+    pub const fn next_refine_delay_ms(&self, reference_ms: u64) -> Option<u64> {
+        match self.refine_due_ms {
+            Some(due) => Some(due.saturating_sub(reference_ms)),
+            None => None,
+        }
+    }
+
+    /// Return `true` if any recorded stroke (or active stroke) intersects `rect`.
+    pub fn has_strokes_intersecting(&self, rect: PhysicalRect) -> bool {
+        self.strokes
+            .iter()
+            .chain(self.active_stroke.iter())
+            .any(|stroke| stroke.bounds().is_some_and(|b| rects_intersect(b, rect)))
+    }
+
+    /// Re-rasterize all recorded strokes that intersect any rectangle in `rects`
+    /// onto `surface` (e.g., after the UI repaints tiles underneath ink).
+    /// Returns a 4px-aligned `InkFlushRequest` covering the union of replayed
+    /// rectangles if at least one stroke intersected.
+    pub fn replay_strokes_over_rects(
+        &self,
+        surface: &mut PhysicalSurface<'_>,
+        rects: &[PhysicalRect],
+        clean_snapshot: Option<&[u8]>,
+    ) -> Option<InkFlushRequest> {
+        if self.strokes.is_empty() && self.active_stroke.is_none() {
+            return None;
+        }
+        let valid_snapshot = clean_snapshot.filter(|snap| {
+            snap.len() >= surface.stride().saturating_mul(surface.fb_height() as usize)
+        });
+        let mut union_rect: Option<PhysicalRect> = None;
+        for &rect in rects {
+            let aligned = align_rect_4px(rect, surface.width(), surface.height());
+            if aligned.width == 0 || aligned.height == 0 {
+                continue;
+            }
+            let mut hit = false;
+            for stroke in self.strokes.iter().chain(self.active_stroke.iter()) {
+                if stroke
+                    .bounds()
+                    .is_some_and(|b| rects_intersect(b, aligned))
+                {
+                    rasterize_stroke_refined(
+                        surface,
+                        valid_snapshot,
+                        stroke,
+                        aligned,
+                        self.config.paper_luma,
+                    );
+                    hit = true;
+                }
+            }
+            if hit {
+                union_rect = Some(match union_rect {
+                    Some(prev) => prev.union(aligned),
+                    None => aligned,
+                });
+            }
+        }
+        union_rect.map(|rect| InkFlushRequest {
+            rect,
+            waveform: self.config.refine_waveform,
+        })
     }
 
     /// Clear all recorded strokes and pending flush/refine state.

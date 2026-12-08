@@ -581,7 +581,7 @@ if scenario == "ipc_crash":
 
 if scenario == "timeout_then_resume":
     if lmode == 1:
-        append("resumed-cold-ok")
+        append(f"resumed-cold-ok gen={gen} env_gen={os.environ.get('KINDLE_SUP_GEN', '')}")
         sock.sendall(encode_msg(8, 0, gen, 0, struct.pack("<I", os.getpid())))
         sock.close()
         sys.exit(0)
@@ -591,6 +591,44 @@ if scenario == "timeout_then_resume":
     append(f"ignored-sleep-req cycle={scycle}")
     while True:
         time.sleep(0.05)
+
+if scenario == "resume_timeout_cold_restart":
+    if lmode == 1:
+        append(f"restarted-after-resume-timeout gen={gen} env_gen={os.environ.get('KINDLE_SUP_GEN', '')}")
+        sock.sendall(encode_msg(8, 0, gen, 0, struct.pack("<I", os.getpid())))
+        sock.close()
+        sys.exit(0)
+    mtype, flags, sgen, scycle, _, _ = recv_msg()
+    assert mtype == 4 and sgen == gen
+    append("sleep-ack-sent")
+    sock.sendall(encode_msg(5, 0x0400, gen, scycle))
+    mtype, flags, wgen, wcycle, _, _ = recv_msg()
+    assert mtype == 6 and wgen == gen and wcycle == scycle
+    append(f"ignored-wake-req cycle={wcycle}")
+    while True:
+        time.sleep(0.05)
+
+if scenario == "usb_during_sleep_handshake":
+    def on_term(*_):
+        append("got-sigterm-mid-sleep")
+        sys.exit(0)
+    signal.signal(signal.SIGTERM, on_term)
+    mtype, flags, sgen, scycle, _, _ = recv_msg()
+    assert mtype == 4 and sgen == gen
+    append(f"stalling-sleep-req cycle={scycle}")
+    while True:
+        time.sleep(0.05)
+
+if scenario == "fifo_logger":
+    fifo_path = Path(sys.argv[3])
+    with open(fifo_path, "wb", buffering=0) as fifo:
+        for i in range(12):
+            fifo.write(f"LINE-{i:02d}-0123456789ABCDEF\n".encode("utf-8"))
+            time.sleep(0.01)
+    append("fifo-writes-done")
+    sock.sendall(encode_msg(8, 0, gen, 0, struct.pack("<I", os.getpid())))
+    sock.close()
+    sys.exit(0)
 
 if scenario == "usb_exit":
     def on_term(*_):
@@ -804,6 +842,7 @@ class SupervisorRunnerTests(unittest.TestCase):
             dbus.send_power_signal("exitingScreenSaver")
             log = wait_for_log(log_path, "resumed-cold-ok")
             self.assertIn("mode=1", log)
+            self.assertIn("resumed-cold-ok gen=2 env_gen=2", log)
             self.assertEqual(proc.wait(timeout=5), 0)
             self.assertFalse(lock_dir.exists())
             self._assert_zero_legacy_files_in_log(log)
@@ -969,6 +1008,190 @@ class SupervisorRunnerTests(unittest.TestCase):
                 proc.wait()
             dbus.close()
             upstart.close()
+
+    def test_resume_timeout_cold_restart_increments_generation(self) -> None:
+        sock = self.tmp / "dbus.sock"
+        lock_dir = self.tmp / "app.lock"
+        log_path = self.tmp / "resume_timeout.log"
+        dbus = MockKindleDBus(sock)
+        proc = subprocess.Popen(
+            [
+                self.cli,
+                "--lock-dir", str(lock_dir),
+                "--dbus-socket", str(sock),
+                "--no-cover-sleep",
+                "--no-sigstop",
+                "--resume-timeout-ms", "200",
+                "--exe", sys.executable,
+                "--", sys.executable, str(self.ipc_app_script), "resume_timeout_cold_restart", str(log_path),
+            ]
+        )
+        try:
+            self.assertTrue(dbus.wait_connected())
+            wait_for_log(log_path, "lifecycle-ready-sent")
+            dbus.send_power_signal("goingToScreenSaver")
+            wait_for_log(log_path, "sleep-ack-sent")
+            time.sleep(0.05)
+            dbus.send_power_signal("exitingScreenSaver")
+            wait_for_log(log_path, "ignored-wake-req cycle=1")
+            log = wait_for_log(log_path, "restarted-after-resume-timeout")
+            self.assertIn("restarted-after-resume-timeout gen=2 env_gen=2", log)
+            self.assertEqual(proc.wait(timeout=5), 0)
+            self.assertFalse(lock_dir.exists())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            dbus.close()
+
+    def test_usb_configured_aborts_long_sleep_handshake_immediately(self) -> None:
+        sock = self.tmp / "dbus.sock"
+        lock_dir = self.tmp / "app.lock"
+        log_path = self.tmp / "usb_mid_sleep.log"
+        dbus = MockKindleDBus(sock)
+        proc = subprocess.Popen(
+            [
+                self.cli,
+                "--lock-dir", str(lock_dir),
+                "--dbus-socket", str(sock),
+                "--suspend-timeout-ms", "5000",
+                "--exe", sys.executable,
+                "--", sys.executable, str(self.ipc_app_script), "usb_during_sleep_handshake", str(log_path),
+            ]
+        )
+        try:
+            self.assertTrue(dbus.wait_connected())
+            wait_for_log(log_path, "lifecycle-ready-sent")
+            dbus.send_power_signal("goingToScreenSaver")
+            wait_for_log(log_path, "stalling-sleep-req cycle=1", poll_interval=0.005)
+            t0 = time.monotonic()
+            dbus.send_power_signal("usbConfigured")
+            wait_for_log(log_path, "got-sigterm-mid-sleep", poll_interval=0.005)
+            self.assertEqual(proc.wait(timeout=5), 0)
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            self.assertLess(
+                elapsed_ms,
+                1000.0,
+                f"usbConfigured was starved during 5s sleep handshake ({elapsed_ms:.1f}ms)",
+            )
+            self.assertFalse(lock_dir.exists())
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            dbus.close()
+
+    def test_auto_probe_touch_and_stylus_paths_for_scm_rights(self) -> None:
+        sock = self.tmp / "dbus.sock"
+        lock_dir = self.tmp / "app.lock"
+        log_path = self.tmp / "autoprobe.log"
+        fb_file = self.tmp / "mock_fb0"
+        fb_file.write_text("FB0-AUTOPROBE\n", encoding="utf-8")
+
+        dev_input = self.tmp / "dev_input"
+        sysfs_input = self.tmp / "sysfs_input"
+        dev_input.mkdir()
+        sysfs_input.mkdir()
+
+        bits_per_long = struct.calcsize("L") * 8
+
+        def fmt_bitmap(*bits: int) -> str:
+            if not bits:
+                return "0"
+            max_word = max(b // bits_per_long for b in bits)
+            words = [0] * (max_word + 1)
+            for b in bits:
+                words[b // bits_per_long] |= 1 << (b % bits_per_long)
+            return " ".join(f"{w:x}" for w in reversed(words))
+
+        # event0: non-touch button device (no ABS_MT, no BTN_TOOL_PEN)
+        (dev_input / "event0").write_text("KEYS-ONLY\n", encoding="utf-8")
+        cap0 = sysfs_input / "event0" / "device" / "capabilities"
+        cap0.mkdir(parents=True)
+        (cap0 / "abs").write_text("0\n", encoding="utf-8")
+        (cap0 / "key").write_text("100000\n", encoding="utf-8")
+
+        # event2: capacitive MT touch (ABS_MT_POSITION_X=0x35, ABS_MT_POSITION_Y=0x36)
+        (dev_input / "event2").write_text("TOUCH-AUTO-EVENT2\n", encoding="utf-8")
+        cap2 = sysfs_input / "event2" / "device" / "capabilities"
+        cap2.mkdir(parents=True)
+        (cap2 / "abs").write_text(fmt_bitmap(0x35, 0x36) + "\n", encoding="utf-8")
+        (cap2 / "key").write_text("0\n", encoding="utf-8")
+
+        # event3: Wacom EMR stylus (BTN_TOOL_PEN=0x140 -> bit 320; also has ABS_X/ABS_Y)
+        (dev_input / "event3").write_text("STYLUS-AUTO-EVENT3\n", encoding="utf-8")
+        cap3 = sysfs_input / "event3" / "device" / "capabilities"
+        cap3.mkdir(parents=True)
+        (cap3 / "abs").write_text(fmt_bitmap(0x00, 0x01) + "\n", encoding="utf-8")
+        (cap3 / "key").write_text(fmt_bitmap(0x140) + "\n", encoding="utf-8")
+
+        dbus = MockKindleDBus(sock)
+        try:
+            res = subprocess.run(
+                [
+                    self.cli,
+                    "--lock-dir", str(lock_dir),
+                    "--dbus-socket", str(sock),
+                    "--pass-device-paths",
+                    "--fb-path", str(fb_file),
+                    "--dev-input-root", str(dev_input),
+                    "--sysfs-input-root", str(sysfs_input),
+                    "--exe", sys.executable,
+                    "--", sys.executable, str(self.ipc_app_script), "ordinary", str(log_path),
+                ],
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0)
+            self.assertFalse(lock_dir.exists())
+            log = log_path.read_text(encoding="utf-8")
+            self.assertIn(
+                "hello gen=1 epdc=1 portrait=1 rot=0 mode=0 wait=0 fd_mask=7 "
+                "fds=FB0-AUTOPROBE|TOUCH-AUTO-EVENT2|STYLUS-AUTO-EVENT3",
+                log,
+            )
+        finally:
+            dbus.close()
+
+    def test_builtin_fifo_log_sink_bounded_rotation(self) -> None:
+        sock = self.tmp / "dbus.sock"
+        lock_dir = self.tmp / "app.lock"
+        log_path = self.tmp / "fifo_app.log"
+        fifo_path = self.tmp / "app.fifo"
+        sink_file = self.tmp / "sink.log"
+        rotated_file = self.tmp / "sink.log.1"
+
+        dbus = MockKindleDBus(sock)
+        try:
+            res = subprocess.run(
+                [
+                    self.cli,
+                    "--lock-dir", str(lock_dir),
+                    "--dbus-socket", str(sock),
+                    "--log-fifo", str(fifo_path),
+                    "--log-file", str(sink_file),
+                    "--log-max-bytes", "100",
+                    "--exe", sys.executable,
+                    "--", sys.executable, str(self.ipc_app_script), "fifo_logger", str(log_path), str(fifo_path),
+                ],
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0)
+            self.assertFalse(lock_dir.exists())
+            self.assertFalse(fifo_path.exists())
+            self.assertTrue(sink_file.exists())
+            self.assertTrue(rotated_file.exists())
+            cur_bytes = sink_file.read_bytes()
+            rot_bytes = rotated_file.read_bytes()
+            self.assertLessEqual(len(cur_bytes), 100)
+            self.assertLessEqual(len(rot_bytes), 100)
+            self.assertGreater(len(cur_bytes), 0)
+            self.assertGreater(len(rot_bytes), 0)
+            combined = rot_bytes.decode("utf-8") + cur_bytes.decode("utf-8")
+            self.assertIn("LINE-11-0123456789ABCDEF", combined)
+        finally:
+            dbus.close()
 
 
 if __name__ == "__main__":

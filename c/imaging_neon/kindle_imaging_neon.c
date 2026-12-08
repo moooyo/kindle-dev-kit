@@ -1,5 +1,7 @@
 #include "kindle_imaging_neon.h"
 
+#include <string.h>
+
 #if defined(__ARM_NEON) || defined(__ARM_NEON__)
 #include <arm_neon.h>
 #define KINDLE_HAS_NEON 1
@@ -946,5 +948,69 @@ void kindle_neon_bayer4_threshold_rgb8(uint8_t *restrict out, const uint8_t *res
         out[3 * i] = m;
         out[3 * i + 1] = m;
         out[3 * i + 2] = m;
+    }
+}
+
+void kindle_neon_preencode_row_0(uint8_t *restrict dst, const uint8_t *restrict src,
+                                 size_t len, int invert_y8) {
+    if (!invert_y8) {
+        if (len > 0) {
+            memcpy(dst, src, len);
+        }
+        return;
+    }
+    size_t i = 0;
+#if KINDLE_HAS_NEON
+    for (; i + 16 <= len; i += 16) {
+        vst1q_u8(dst + i, vmvnq_u8(vld1q_u8(src + i)));
+    }
+    if (i + 8 <= len) {
+        vst1_u8(dst + i, vmvn_u8(vld1_u8(src + i)));
+        i += 8;
+    }
+#endif
+    for (; i < len; ++i) {
+        dst[i] = (uint8_t)(~src[i]);
+    }
+}
+
+void kindle_neon_preencode_row_180(uint8_t *restrict dst, const uint8_t *restrict src,
+                                   size_t len, int invert_y8) {
+    size_t i = 0;
+#if KINDLE_HAS_NEON
+    if (invert_y8) {
+        for (; i + 16 <= len; i += 16) {
+            uint8x16_t v = vld1q_u8(src + len - 16 - i);
+            uint8x16_t rev64 = vrev64q_u8(v);
+            uint8x16_t rev16 = vcombine_u8(vget_high_u8(rev64), vget_low_u8(rev64));
+            vst1q_u8(dst + i, vmvnq_u8(rev16));
+        }
+        if (i + 8 <= len) {
+            uint8x8_t v = vld1_u8(src + len - 8 - i);
+            vst1_u8(dst + i, vmvn_u8(vrev64_u8(v)));
+            i += 8;
+        }
+    } else {
+        for (; i + 16 <= len; i += 16) {
+            uint8x16_t v = vld1q_u8(src + len - 16 - i);
+            uint8x16_t rev64 = vrev64q_u8(v);
+            uint8x16_t rev16 = vcombine_u8(vget_high_u8(rev64), vget_low_u8(rev64));
+            vst1q_u8(dst + i, rev16);
+        }
+        if (i + 8 <= len) {
+            uint8x8_t v = vld1_u8(src + len - 8 - i);
+            vst1_u8(dst + i, vrev64_u8(v));
+            i += 8;
+        }
+    }
+#endif
+    if (invert_y8) {
+        for (; i < len; ++i) {
+            dst[i] = (uint8_t)(~src[len - 1 - i]);
+        }
+    } else {
+        for (; i < len; ++i) {
+            dst[i] = src[len - 1 - i];
+        }
     }
 }

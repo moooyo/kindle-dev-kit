@@ -162,6 +162,74 @@ impl GrayImageRef {
     }
 }
 
+/// Render a square boolean QR module matrix (`side * side`, `true` = black module)
+/// into a strictly binary [`GrayImageRef`] (`SurfaceClass::Binary`) with a pure
+/// white quiet zone suitable for crisp zero-moiré E-ink display.
+pub fn render_qr_image_gray8(
+    modules: &[bool],
+    side: u32,
+    module_px: u32,
+    quiet_modules: u32,
+    generation: u64,
+) -> Result<GrayImageRef, kindle_imaging::ImagingError> {
+    let (pixels, out_side) =
+        kindle_imaging::render_qr_matrix_gray8(modules, side, module_px, quiet_modules)?;
+    Ok(GrayImageRef::from_vec(
+        pixels,
+        out_side,
+        out_side,
+        generation,
+        SurfaceClass::Binary,
+    ))
+}
+
+/// Byte-range rich-text decoration applied atop a [`kindle_text_layout::LaidOutPage`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub struct TextSpanStyle {
+    /// Render glyphs with bold weight (dedicated bold face or synthetic bold).
+    pub bold: bool,
+    /// Draw a solid monochrome underline beneath the span (e.g. links or notes).
+    pub underline: bool,
+    /// Draw a dashed monochrome underline beneath the span (e.g. community thoughts).
+    pub dashed_underline: bool,
+    /// Optional light highlight band painted behind glyphs (e.g. `Gray(0xE0)`).
+    pub highlight_bg: Option<Gray>,
+    /// Optional foreground ink color override for this span.
+    pub fg_override: Option<Gray>,
+}
+
+/// Styled UTF-8 byte range `[byte_start, byte_end)` inside a `TextPage` source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct RichTextSpan {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub style: TextSpanStyle,
+}
+
+impl RichTextSpan {
+    #[inline]
+    pub const fn new(byte_start: usize, byte_end: usize, style: TextSpanStyle) -> Self {
+        Self {
+            byte_start,
+            byte_end,
+            style,
+        }
+    }
+
+    #[inline]
+    pub const fn contains_byte(&self, byte_offset: usize) -> bool {
+        byte_offset >= self.byte_start && byte_offset < self.byte_end
+    }
+}
+
+/// Inline image slot anchored inside a `TextPage` in logical page coordinates.
+#[derive(Clone, Debug)]
+pub struct InlineImageSlot {
+    pub rect: RectI32,
+    pub image: GrayImageRef,
+    pub fit: ImageFit,
+}
+
 /// Dimension sizing constraint in logical pixels.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Size {

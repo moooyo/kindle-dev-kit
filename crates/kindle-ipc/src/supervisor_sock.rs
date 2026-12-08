@@ -12,7 +12,7 @@ use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
-use crate::orientation::NativePortraitOrientation;
+use kindle_epdc::orientation::NativePortraitOrientation;
 use crate::supervisor_protocol::{LaunchMode, SnapshotEpdc, SnapshotPortrait};
 
 pub use crate::kipc_wire::{
@@ -1141,6 +1141,11 @@ impl SupervisorSockEndpoint {
     /// descriptors (all marked `FD_CLOEXEC` and owned via [`OwnedFd`]).
     pub fn recv_with_fds(&self, timeout: Option<Duration>) -> io::Result<RecvFdsOutcome> {
         self.recv_inner(timeout, true)
+    }
+
+    /// Alias for [`Self::recv_with_fds`] matching [`Self::recv_timeout`] naming.
+    pub fn recv_fds_timeout(&self, timeout: Option<Duration>) -> io::Result<RecvFdsOutcome> {
+        self.recv_with_fds(timeout)
     }
 
     fn recv_inner(&self, timeout: Option<Duration>, keep_fds: bool) -> io::Result<RecvFdsOutcome> {

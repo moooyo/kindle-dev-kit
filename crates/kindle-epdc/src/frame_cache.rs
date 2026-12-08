@@ -6,7 +6,7 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use crate::epdc::PreRenderedGrayFrame;
-use crate::weighted_lru::{OversizePolicy, WeightedLru};
+use kindle_storage::weighted_lru::{OversizePolicy, WeightedLru};
 
 const MAX_OFFSCREEN_GRAY_POOL: usize = 2;
 

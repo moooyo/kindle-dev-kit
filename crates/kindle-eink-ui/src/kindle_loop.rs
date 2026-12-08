@@ -13,7 +13,10 @@
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use kindle_hw::frontlight::{
@@ -25,9 +28,9 @@ use kindle_hw::supervisor_sock::{IpcMessage, IpcMsgType};
 use kindle_hw::wake_pipe::{WakePipe, poke_pipe};
 
 use crate::diff::DamagePlan;
-use crate::input::TouchEvent;
-use crate::runtime::{DisplayBackend, EinkApp, EinkRuntime};
-use crate::stylus::{PalmRejectionGate, StylusEvent};
+use crate::input::{DRAG_SLOP_PX, LONG_PRESS_MS, PinchPhase, TouchEvent};
+use crate::runtime::{DisplayBackend, EinkApp, EinkRuntime, TimerCommand};
+use crate::stylus::{InkFastPath, InkFastPathConfig, PalmRejectionGate, StylusEvent};
 use crate::surface::{Rotation, SurfaceGeometry};
 use crate::theme::ThemeMetrics;
 use crate::types::RefreshIntent;
@@ -35,6 +38,10 @@ use crate::types::RefreshIntent;
 /// Maximum number of Linux `input_event` records read per `read(2)` syscall
 /// (matching the Scribe low-latency touch batching baseline).
 pub const EVDEV_READ_BATCH: usize = 32;
+
+/// Maximum number of concurrent Linux Type-B multi-touch slots tracked by
+/// [`EvdevTouchDecoder`].
+pub const MAX_MT_SLOTS: usize = 4;
 
 // Linux `evdev` event type & code constants (defined explicitly for zero extra deps).
 pub const EV_SYN: u16 = 0x00;
@@ -63,7 +70,7 @@ pub enum LifecyclePhase {
 }
 
 /// Hardware or lifecycle event fed into [`EventLoopCore::handle_hardware_event`].
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HardwareEvent {
     Touch(TouchEvent),
     Stylus(StylusEvent),
@@ -397,6 +404,330 @@ impl FrontlightControl {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SysfsBacklightChannel {
+    brightness_path: PathBuf,
+    max_raw: u32,
+}
+
+impl SysfsBacklightChannel {
+    fn from_dir(dir: &Path) -> Option<Self> {
+        let brightness_path = dir.join("brightness");
+        if !brightness_path.is_file() {
+            return None;
+        }
+        let max_raw = std::fs::read_to_string(dir.join("max_brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(u32::from(FRONTLIGHT_MAX_LEVEL));
+        Some(Self {
+            brightness_path,
+            max_raw,
+        })
+    }
+
+    fn read_level(&self) -> io::Result<u8> {
+        let raw_str = std::fs::read_to_string(&self.brightness_path)?;
+        let raw = raw_str.trim().parse::<u32>().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid sysfs backlight brightness value",
+            )
+        })?;
+        let max_f = u32::from(FRONTLIGHT_MAX_LEVEL);
+        let clamped_raw = raw.min(self.max_raw);
+        let level = (clamped_raw.saturating_mul(max_f) + self.max_raw / 2) / self.max_raw;
+        Ok(clamp_level(level.min(max_f) as u8))
+    }
+
+    fn write_level(&self, level: u8) -> io::Result<()> {
+        let max_f = u32::from(FRONTLIGHT_MAX_LEVEL);
+        let clamped = u32::from(clamp_level(level));
+        let raw = (clamped.saturating_mul(self.max_raw) + max_f / 2) / max_f;
+        std::fs::write(&self.brightness_path, format!("{raw}\n"))
+    }
+}
+
+/// Zero-subprocess sysfs frontlight backend reading and writing
+/// `/sys/class/backlight/*` directly (scaling linearly between hardware
+/// `0..=max_brightness` and Kindle's canonical `0..=24` levels).
+#[derive(Clone, Debug)]
+pub struct SysfsFrontlightBackend {
+    brightness: Option<SysfsBacklightChannel>,
+    warmth: Option<SysfsBacklightChannel>,
+}
+
+impl SysfsFrontlightBackend {
+    /// Discover frontlight brightness and warmth nodes under `/sys/class/backlight`.
+    /// Returns `None` if no usable backlight nodes exist.
+    pub fn discover() -> Option<Self> {
+        Self::discover_in(Path::new("/sys/class/backlight"))
+    }
+
+    /// Discover frontlight brightness and warmth nodes under an explicit root
+    /// directory (useful for host unit tests).
+    pub fn discover_in(backlight_root: &Path) -> Option<Self> {
+        let entries = std::fs::read_dir(backlight_root).ok()?;
+        let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(name) = entry.file_name().into_string() {
+                dirs.push((name, path));
+            }
+        }
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut brightness: Option<SysfsBacklightChannel> = None;
+        let mut brightness_priority: u8 = 0;
+        let mut warmth: Option<SysfsBacklightChannel> = None;
+
+        for (name, path) in dirs {
+            let Some(channel) = SysfsBacklightChannel::from_dir(&path) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("warm") || lower.contains("amber") {
+                if warmth.is_none() {
+                    warmth = Some(channel);
+                }
+            } else {
+                let prio = if lower == "bl" || lower.contains("frontlight") || lower.contains("white") {
+                    2
+                } else {
+                    1
+                };
+                if prio > brightness_priority {
+                    brightness = Some(channel);
+                    brightness_priority = prio;
+                }
+            }
+        }
+
+        if brightness.is_none() && warmth.is_none() {
+            return None;
+        }
+        Some(Self { brightness, warmth })
+    }
+
+    #[inline]
+    pub const fn capabilities(&self) -> LightCapabilities {
+        LightCapabilities {
+            brightness: self.brightness.is_some(),
+            warmth: self.warmth.is_some(),
+        }
+    }
+}
+
+impl LightBackend for SysfsFrontlightBackend {
+    fn query(&self, kind: LightKind) -> io::Result<u8> {
+        let ch = match kind {
+            LightKind::Brightness => self.brightness.as_ref(),
+            LightKind::Warmth => self.warmth.as_ref(),
+        };
+        match ch {
+            Some(c) => c.read_level(),
+            None => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "frontlight channel unavailable in sysfs",
+            )),
+        }
+    }
+
+    fn set(&self, kind: LightKind, value: u8) -> io::Result<()> {
+        let ch = match kind {
+            LightKind::Brightness => self.brightness.as_ref(),
+            LightKind::Warmth => self.warmth.as_ref(),
+        };
+        match ch {
+            Some(c) => c.write_level(value),
+            None => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "frontlight channel unavailable in sysfs",
+            )),
+        }
+    }
+}
+
+/// Generation-based cancellation token checked by [`BackgroundWorker`] jobs.
+#[derive(Clone, Debug)]
+pub struct CancellationToken {
+    current_gen: Arc<AtomicU64>,
+    job_gen: u64,
+}
+
+impl CancellationToken {
+    /// Return `true` if [`BackgroundWorker::cancel_pending`] (or shutdown) has
+    /// advanced the worker generation past this job's generation.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.current_gen.load(Ordering::Acquire) != self.job_gen
+    }
+
+    /// Generation number assigned when this job was submitted.
+    #[inline]
+    pub const fn generation(&self) -> u64 {
+        self.job_gen
+    }
+}
+
+type WorkerTask<A> = Box<dyn FnOnce(CancellationToken) -> Option<A> + Send + 'static>;
+type WorkerJob<A> = (CancellationToken, WorkerTask<A>);
+
+/// Bounded 1–2 thread background worker pool with a FIFO `sync_channel` job
+/// queue and generation-based cancellation, waking [`EventLoopCore`] via
+/// [`AppProxy`] whenever a non-cancelled job completes.
+pub struct BackgroundWorker<A: Send + 'static> {
+    sender: Option<mpsc::SyncSender<WorkerJob<A>>>,
+    generation: Arc<AtomicU64>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl<A: Send + 'static> BackgroundWorker<A> {
+    /// Spawn a bounded background worker pool (`num_threads` clamped to `1..=2`,
+    /// `queue_capacity` clamped to `>= 1`).
+    pub fn new(
+        proxy: AppProxy<A>,
+        num_threads: usize,
+        queue_capacity: usize,
+    ) -> io::Result<Self> {
+        let count = num_threads.clamp(1, 2);
+        let cap = queue_capacity.max(1);
+        let (tx, rx) = mpsc::sync_channel::<WorkerJob<A>>(cap);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let generation = Arc::new(AtomicU64::new(1));
+        let mut threads = Vec::with_capacity(count);
+
+        for idx in 0..count {
+            let worker_rx = Arc::clone(&shared_rx);
+            let worker_proxy = proxy.clone();
+            let handle = thread::Builder::new()
+                .name(format!("eink-bg-{idx}"))
+                .spawn(move || {
+                    loop {
+                        let next_job = {
+                            let Ok(guard) = worker_rx.lock() else {
+                                break;
+                            };
+                            guard.recv()
+                        };
+                        let Ok((token, task)) = next_job else {
+                            break;
+                        };
+                        if token.is_cancelled() {
+                            continue;
+                        }
+                        if let Some(action) = task(token.clone())
+                            && !token.is_cancelled()
+                        {
+                            worker_proxy.send(action);
+                        }
+                    }
+                })?;
+            threads.push(handle);
+        }
+
+        Ok(Self {
+            sender: Some(tx),
+            generation,
+            threads,
+        })
+    }
+
+    /// Spawn a default 2-thread worker pool with a 64-slot bounded FIFO queue.
+    pub fn spawn_default(proxy: AppProxy<A>) -> io::Result<Self> {
+        Self::new(proxy, 2, 64)
+    }
+
+    /// Current worker generation counter.
+    #[inline]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Advance the generation counter, cancelling all queued and in-flight jobs
+    /// from previous generations. Returns the new generation.
+    pub fn cancel_pending(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    /// Submit a job under the current generation, blocking if the bounded queue
+    /// is temporarily full.
+    pub fn submit<F>(&self, task: F) -> io::Result<CancellationToken>
+    where
+        F: FnOnce(CancellationToken) -> Option<A> + Send + 'static,
+    {
+        let sender = self
+            .sender
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "worker shut down"))?;
+        let token = CancellationToken {
+            current_gen: Arc::clone(&self.generation),
+            job_gen: self.generation(),
+        };
+        sender
+            .send((token.clone(), Box::new(task)))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "worker pool disconnected"))?;
+        Ok(token)
+    }
+
+    /// Non-blockingly submit a job under the current generation, returning
+    /// `ErrorKind::WouldBlock` if the bounded queue is full.
+    pub fn try_submit<F>(&self, task: F) -> io::Result<CancellationToken>
+    where
+        F: FnOnce(CancellationToken) -> Option<A> + Send + 'static,
+    {
+        let sender = self
+            .sender
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "worker shut down"))?;
+        let token = CancellationToken {
+            current_gen: Arc::clone(&self.generation),
+            job_gen: self.generation(),
+        };
+        match sender.try_send((token.clone(), Box::new(task))) {
+            Ok(()) => Ok(token),
+            Err(mpsc::TrySendError::Full(_)) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "worker queue is full",
+            )),
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "worker pool disconnected",
+            )),
+        }
+    }
+
+    /// Cancel all prior generations and immediately submit a replacement job
+    /// under the newly incremented generation.
+    pub fn submit_cancelling_previous<F>(&self, task: F) -> io::Result<CancellationToken>
+    where
+        F: FnOnce(CancellationToken) -> Option<A> + Send + 'static,
+    {
+        self.cancel_pending();
+        self.submit(task)
+    }
+
+    /// Cancel pending work, close the job queue, and join all worker threads.
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        self.cancel_pending();
+        self.sender.take();
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<A: Send + 'static> Drop for BackgroundWorker<A> {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
 /// Raw sensor axis bounds for mapping touch coordinates onto framebuffer space.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TouchCalibration {
@@ -475,21 +806,53 @@ impl RawEvdevEvent {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MtSlotState {
+    active: bool,
+    x: i32,
+    y: i32,
+    just_down: bool,
+    just_up: bool,
+    dirty: bool,
+}
+
+impl MtSlotState {
+    const fn new(x: i32, y: i32) -> Self {
+        Self {
+            active: false,
+            x,
+            y,
+            just_down: false,
+            just_up: false,
+            dirty: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.active = false;
+        self.just_down = false;
+        self.just_up = false;
+        self.dirty = false;
+    }
+}
+
 /// Stateful Linux `evdev` touch protocol decoder handling both Type-B multi-touch
-/// (`ABS_MT_SLOT`, `ABS_MT_TRACKING_ID`, `ABS_MT_POSITION_X/Y`) and single-touch
-/// (`ABS_X`, `ABS_Y`, `BTN_TOUCH`) streams.
+/// (`ABS_MT_SLOT` across slots `0..4`, `ABS_MT_TRACKING_ID`, `ABS_MT_POSITION_X/Y`)
+/// with two-finger pinch synthesis and single-touch (`ABS_X`, `ABS_Y`, `BTN_TOUCH`)
+/// fallback streams.
 #[derive(Clone, Debug)]
 pub struct EvdevTouchDecoder {
     calibration: TouchCalibration,
-    // Type-B multi-touch state (tracking slot 0).
+    // Type-B multi-touch state across slots 0..MAX_MT_SLOTS.
     mt_protocol_seen: bool,
     mt_current_slot: i32,
-    mt_active: bool,
-    mt_x: i32,
-    mt_y: i32,
-    mt_just_down: bool,
-    mt_just_up: bool,
-    mt_dirty: bool,
+    slots: [MtSlotState; MAX_MT_SLOTS],
+    pinch_active: bool,
+    pinch_slots: (usize, usize),
+    pinch_initial_dist: f32,
+    pinch_last_scale: f32,
+    pinch_last_center: (i32, i32),
+    multi_touch_suppress_single: bool,
     // Single-touch fallback state.
     st_active: bool,
     st_x: i32,
@@ -501,16 +864,18 @@ pub struct EvdevTouchDecoder {
 
 impl EvdevTouchDecoder {
     pub const fn new(calibration: TouchCalibration) -> Self {
+        let slot = MtSlotState::new(calibration.min_x, calibration.min_y);
         Self {
             calibration,
             mt_protocol_seen: false,
             mt_current_slot: 0,
-            mt_active: false,
-            mt_x: calibration.min_x,
-            mt_y: calibration.min_y,
-            mt_just_down: false,
-            mt_just_up: false,
-            mt_dirty: false,
+            slots: [slot; MAX_MT_SLOTS],
+            pinch_active: false,
+            pinch_slots: (0, 1),
+            pinch_initial_dist: 1.0,
+            pinch_last_scale: 1.0,
+            pinch_last_center: (0, 0),
+            multi_touch_suppress_single: false,
             st_active: false,
             st_x: calibration.min_x,
             st_y: calibration.min_y,
@@ -529,16 +894,59 @@ impl EvdevTouchDecoder {
         self.calibration = calibration;
     }
 
+    /// Number of currently active touch contact slots (`0..=MAX_MT_SLOTS`).
+    pub fn active_slot_count(&self) -> usize {
+        if self.mt_protocol_seen {
+            self.slots.iter().filter(|s| s.active).count()
+        } else {
+            usize::from(self.st_active)
+        }
+    }
+
+    /// Snapshot of currently active contact `(slot, logical_x, logical_y)` positions.
+    pub fn active_contacts(&self, geom: SurfaceGeometry) -> Vec<(usize, i32, i32)> {
+        if self.mt_protocol_seen {
+            self.slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.active)
+                .map(|(idx, s)| {
+                    let (x, y) = self.calibration.map_to_logical(s.x, s.y, geom);
+                    (idx, x, y)
+                })
+                .collect()
+        } else if self.st_active {
+            let (x, y) = self.calibration.map_to_logical(self.st_x, self.st_y, geom);
+            vec![(0, x, y)]
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn reset(&mut self) {
         self.mt_current_slot = 0;
-        self.mt_active = false;
-        self.mt_just_down = false;
-        self.mt_just_up = false;
-        self.mt_dirty = false;
+        for slot in &mut self.slots {
+            slot.reset();
+        }
+        self.pinch_active = false;
+        self.pinch_slots = (0, 1);
+        self.pinch_initial_dist = 1.0;
+        self.pinch_last_scale = 1.0;
+        self.pinch_last_center = (0, 0);
+        self.multi_touch_suppress_single = false;
         self.st_active = false;
         self.st_just_down = false;
         self.st_just_up = false;
         self.st_dirty = false;
+    }
+
+    #[inline]
+    fn current_slot_mut(&mut self) -> Option<&mut MtSlotState> {
+        if self.mt_current_slot >= 0 && (self.mt_current_slot as usize) < MAX_MT_SLOTS {
+            Some(&mut self.slots[self.mt_current_slot as usize])
+        } else {
+            None
+        }
     }
 
     /// Feed one raw `evdev` event, pushing any completed logical [`TouchEvent`]s
@@ -557,34 +965,34 @@ impl EvdevTouchDecoder {
                 }
                 ABS_MT_TRACKING_ID => {
                     self.mt_protocol_seen = true;
-                    if self.mt_current_slot == 0 {
+                    if let Some(slot) = self.current_slot_mut() {
                         if ev.value >= 0 {
-                            if !self.mt_active {
-                                self.mt_active = true;
-                                self.mt_just_down = true;
+                            if !slot.active {
+                                slot.active = true;
+                                slot.just_down = true;
                             }
-                            self.mt_dirty = true;
+                            slot.dirty = true;
                         } else {
-                            if self.mt_active {
-                                self.mt_active = false;
-                                self.mt_just_up = true;
+                            if slot.active {
+                                slot.active = false;
+                                slot.just_up = true;
                             }
-                            self.mt_dirty = true;
+                            slot.dirty = true;
                         }
                     }
                 }
                 ABS_MT_POSITION_X => {
                     self.mt_protocol_seen = true;
-                    if self.mt_current_slot == 0 {
-                        self.mt_x = ev.value;
-                        self.mt_dirty = true;
+                    if let Some(slot) = self.current_slot_mut() {
+                        slot.x = ev.value;
+                        slot.dirty = true;
                     }
                 }
                 ABS_MT_POSITION_Y => {
                     self.mt_protocol_seen = true;
-                    if self.mt_current_slot == 0 {
-                        self.mt_y = ev.value;
-                        self.mt_dirty = true;
+                    if let Some(slot) = self.current_slot_mut() {
+                        slot.y = ev.value;
+                        slot.dirty = true;
                     }
                 }
                 ABS_X => {
@@ -620,20 +1028,114 @@ impl EvdevTouchDecoder {
                 SYN_REPORT => {
                     let time_ms = ev.time_ms;
                     if self.mt_protocol_seen {
-                        let (x, y) = self.calibration.map_to_logical(self.mt_x, self.mt_y, geom);
-                        if self.mt_just_down && self.mt_just_up {
-                            out.push(TouchEvent::Down { x, y, time_ms });
-                            out.push(TouchEvent::Up { x, y, time_ms });
-                        } else if self.mt_just_down {
-                            out.push(TouchEvent::Down { x, y, time_ms });
-                        } else if self.mt_just_up {
-                            out.push(TouchEvent::Up { x, y, time_ms });
-                        } else if self.mt_active && self.mt_dirty {
-                            out.push(TouchEvent::Move { x, y, time_ms });
+                        let mut active_indices = [0usize; MAX_MT_SLOTS];
+                        let mut active_count = 0usize;
+                        let mut any_dirty = false;
+                        for (idx, slot) in self.slots.iter().enumerate() {
+                            if slot.active {
+                                active_indices[active_count] = idx;
+                                active_count += 1;
+                            }
+                            if slot.dirty || slot.just_down || slot.just_up {
+                                any_dirty = true;
+                            }
                         }
-                        self.mt_just_down = false;
-                        self.mt_just_up = false;
-                        self.mt_dirty = false;
+
+                        if active_count >= 2 {
+                            let s0 = active_indices[0];
+                            let s1 = active_indices[1];
+                            let (x0, y0) = self.calibration.map_to_logical(
+                                self.slots[s0].x,
+                                self.slots[s0].y,
+                                geom,
+                            );
+                            let (x1, y1) = self.calibration.map_to_logical(
+                                self.slots[s1].x,
+                                self.slots[s1].y,
+                                geom,
+                            );
+                            let center = ((x0 + x1) / 2, (y0 + y1) / 2);
+                            let dist = ((x1 - x0) as f32).hypot((y1 - y0) as f32).max(1.0);
+                            if !self.pinch_active {
+                                self.pinch_active = true;
+                                self.multi_touch_suppress_single = true;
+                                self.pinch_slots = (s0, s1);
+                                self.pinch_initial_dist = dist;
+                                self.pinch_last_scale = 1.0;
+                                self.pinch_last_center = center;
+                                out.push(TouchEvent::Pinch {
+                                    scale: 1.0,
+                                    center_x: center.0,
+                                    center_y: center.1,
+                                    phase: PinchPhase::Start,
+                                    time_ms,
+                                });
+                            } else if any_dirty {
+                                if self.pinch_slots != (s0, s1) {
+                                    self.pinch_slots = (s0, s1);
+                                    self.pinch_initial_dist =
+                                        (dist / self.pinch_last_scale.max(0.05)).max(1.0);
+                                }
+                                let scale = (dist / self.pinch_initial_dist).clamp(0.05, 20.0);
+                                self.pinch_last_scale = scale;
+                                self.pinch_last_center = center;
+                                out.push(TouchEvent::Pinch {
+                                    scale,
+                                    center_x: center.0,
+                                    center_y: center.1,
+                                    phase: PinchPhase::Update,
+                                    time_ms,
+                                });
+                            }
+                        } else if self.pinch_active {
+                            self.pinch_active = false;
+                            out.push(TouchEvent::Pinch {
+                                scale: self.pinch_last_scale,
+                                center_x: self.pinch_last_center.0,
+                                center_y: self.pinch_last_center.1,
+                                phase: PinchPhase::End,
+                                time_ms,
+                            });
+                            if active_count == 0 {
+                                self.multi_touch_suppress_single = false;
+                            }
+                        } else if self.multi_touch_suppress_single {
+                            if active_count == 0 {
+                                self.multi_touch_suppress_single = false;
+                            }
+                        } else {
+                            let primary = if self.slots[0].active
+                                || self.slots[0].just_down
+                                || self.slots[0].just_up
+                            {
+                                Some(0)
+                            } else {
+                                self.slots
+                                    .iter()
+                                    .position(|s| s.active || s.just_down || s.just_up)
+                            };
+                            if let Some(idx) = primary {
+                                let slot = self.slots[idx];
+                                let (x, y) =
+                                    self.calibration.map_to_logical(slot.x, slot.y, geom);
+                                if slot.just_down && slot.just_up {
+                                    out.push(TouchEvent::Down { x, y, time_ms });
+                                    out.push(TouchEvent::Up { x, y, time_ms });
+                                } else if slot.just_down {
+                                    out.push(TouchEvent::Down { x, y, time_ms });
+                                } else if slot.just_up {
+                                    out.push(TouchEvent::Up { x, y, time_ms });
+                                } else if slot.active && slot.dirty {
+                                    out.push(TouchEvent::Move { x, y, time_ms });
+                                }
+                            }
+                        }
+
+                        for slot in &mut self.slots {
+                            slot.just_down = false;
+                            slot.just_up = false;
+                            slot.dirty = false;
+                        }
                     } else {
                         let (x, y) = self.calibration.map_to_logical(self.st_x, self.st_y, geom);
                         if self.st_just_down && self.st_just_up {
@@ -660,10 +1162,23 @@ impl EvdevTouchDecoder {
 
 type SleepCoverHook<App, B> = Box<dyn FnMut(&mut EinkRuntime<App, B>, bool) -> io::Result<bool>>;
 type StylusHook<App, B> = Box<dyn FnMut(&mut EinkRuntime<App, B>, StylusEvent) -> io::Result<()>>;
+type InkOverlayHook<App, B> =
+    Box<dyn FnMut(&mut EinkRuntime<App, B>, &mut InkFastPath, &DamagePlan) -> io::Result<()>>;
+
+#[derive(Clone, Copy, Debug)]
+struct PendingLongPress {
+    deadline: Instant,
+    start_x: i32,
+    start_y: i32,
+    last_x: i32,
+    last_y: i32,
+    start_time_ms: u64,
+}
 
 /// Platform-independent event-loop state machine combining [`EinkRuntime`],
 /// cross-thread [`AppProxy`] wake pipe, [`TimerQueue`], [`FrontlightControl`],
-/// [`PalmRejectionGate`], and supervisor sleep/wake lifecycle handling.
+/// [`PalmRejectionGate`], [`InkFastPath`], and supervisor sleep/wake lifecycle
+/// handling.
 pub struct EventLoopCore<App: EinkApp, B: DisplayBackend>
 where
     App::Action: Send + 'static,
@@ -674,12 +1189,20 @@ where
     timers: TimerQueue<App::Action>,
     frontlight: FrontlightControl,
     palm_rejection: PalmRejectionGate,
+    ink_fast_path: Option<InkFastPath>,
+    ink_refine_at: Option<(Instant, u64)>,
+    ink_clean_snapshot: Option<Vec<u8>>,
     last_stylus_event: Option<StylusEvent>,
+    pending_long_press: Option<PendingLongPress>,
+    long_press_fired: bool,
     phase: LifecyclePhase,
     initial_refresh_intent: RefreshIntent,
     supervisor_generation: u64,
+    wait_display_ready: bool,
+    display_ready_received: bool,
     sleep_cover_hook: Option<SleepCoverHook<App, B>>,
     stylus_hook: Option<StylusHook<App, B>>,
+    ink_overlay_hook: Option<InkOverlayHook<App, B>>,
 }
 
 impl<App: EinkApp, B: DisplayBackend> EventLoopCore<App, B>
@@ -696,12 +1219,20 @@ where
             timers: TimerQueue::new(),
             frontlight: FrontlightControl::new(caps),
             palm_rejection: PalmRejectionGate::default(),
+            ink_fast_path: None,
+            ink_refine_at: None,
+            ink_clean_snapshot: None,
             last_stylus_event: None,
+            pending_long_press: None,
+            long_press_fired: false,
             phase: LifecyclePhase::Active,
             initial_refresh_intent: RefreshIntent::Auto,
             supervisor_generation: 0,
+            wait_display_ready: false,
+            display_ready_received: false,
             sleep_cover_hook: None,
             stylus_hook: None,
+            ink_overlay_hook: None,
         })
     }
 
@@ -730,6 +1261,56 @@ where
     {
         self.stylus_hook = Some(Box::new(hook));
         self
+    }
+
+    /// Install an optional callback invoked whenever a non-empty UI repaint
+    /// completes while [`InkFastPath`] is enabled, allowing apps to replay or
+    /// reconcile ink strokes over re-rendered UI tiles.
+    pub fn with_ink_overlay_hook<F>(mut self, hook: F) -> Self
+    where
+        F: FnMut(&mut EinkRuntime<App, B>, &mut InkFastPath, &DamagePlan) -> io::Result<()>
+            + 'static,
+    {
+        self.ink_overlay_hook = Some(Box::new(hook));
+        self
+    }
+
+    /// Replace or install the ink overlay coherence hook after construction.
+    pub fn set_ink_overlay_hook<F>(&mut self, hook: F)
+    where
+        F: FnMut(&mut EinkRuntime<App, B>, &mut InkFastPath, &DamagePlan) -> io::Result<()>
+            + 'static,
+    {
+        self.ink_overlay_hook = Some(Box::new(hook));
+    }
+
+    /// Enable the direct-to-framebuffer [`InkFastPath`] with `config`.
+    pub fn enable_ink_fast_path(&mut self, config: InkFastPathConfig) {
+        self.ink_fast_path = Some(InkFastPath::new(config));
+        self.ink_refine_at = None;
+    }
+
+    /// Disable the direct-to-framebuffer [`InkFastPath`] and cancel any pending
+    /// post-lift `GL16` refine deadline.
+    pub fn disable_ink_fast_path(&mut self) {
+        self.ink_fast_path = None;
+        self.ink_refine_at = None;
+    }
+
+    #[inline]
+    pub fn ink_fast_path(&self) -> Option<&InkFastPath> {
+        self.ink_fast_path.as_ref()
+    }
+
+    #[inline]
+    pub fn ink_fast_path_mut(&mut self) -> Option<&mut InkFastPath> {
+        self.ink_fast_path.as_mut()
+    }
+
+    /// Supply or clear the clean page framebuffer snapshot used by
+    /// [`InkFastPath`] for rubber erasure and `GL16` anti-aliased refine passes.
+    pub fn set_ink_clean_snapshot(&mut self, snapshot: Option<Vec<u8>>) {
+        self.ink_clean_snapshot = snapshot;
     }
 
     /// Install an optional callback invoked on `SleepReq` when `allow_cover` is set.
@@ -815,6 +1396,21 @@ where
         self.supervisor_generation = generation;
     }
 
+    /// Whether the supervisor's `HelloSnapshot` asked the app to wait for
+    /// `DISPLAY_READY` before its first framebuffer flush.
+    #[inline]
+    pub const fn wait_display_ready(&self) -> bool {
+        self.wait_display_ready
+    }
+
+    /// Whether display ownership has been confirmed ready (either because
+    /// `wait_display_ready` was `false` or `DISPLAY_READY` was received from
+    /// the supervisor).
+    #[inline]
+    pub const fn is_display_ready(&self) -> bool {
+        self.display_ready_received
+    }
+
     #[inline]
     pub fn should_quit(&self) -> bool {
         self.phase == LifecyclePhase::Exiting || self.runtime.should_quit()
@@ -825,40 +1421,168 @@ where
         self.runtime.request_quit();
     }
 
-    /// Earliest pending timer timeout (`None` allows `poll(2)` to sleep indefinitely).
+    /// Earliest pending timeout across app timers, `InkFastPath` post-lift
+    /// `GL16` refine, and live `LongPress` detection (`None` lets `poll(2)`
+    /// sleep indefinitely).
     pub fn next_timeout(&self) -> Option<Duration> {
-        self.timers.next_timeout()
+        self.next_timeout_at(Instant::now())
     }
 
     pub fn next_timeout_at(&self, now: Instant) -> Option<Duration> {
-        self.timers.next_timeout_at(now)
+        let mut earliest = self.timers.next_timeout_at(now);
+        if let Some((deadline, _)) = self.ink_refine_at {
+            let rem = deadline.saturating_duration_since(now);
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        }
+        if let Some(lp) = self.pending_long_press {
+            let rem = lp.deadline.saturating_duration_since(now);
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        }
+        earliest
+    }
+
+    fn sync_runtime_side_effects(&mut self, now: Instant) {
+        for (brightness, warmth) in self.runtime.take_frontlight_requests() {
+            if let Some(b) = brightness {
+                self.frontlight.set_brightness(b);
+            }
+            if let Some(w) = warmth {
+                self.frontlight.set_warmth(w);
+            }
+        }
+        for cmd in self.runtime.take_timer_commands() {
+            match cmd {
+                TimerCommand::Schedule { id, delay, action } => {
+                    self.timers.schedule_after_at(id, now, delay, action);
+                }
+                TimerCommand::Cancel { id } => {
+                    self.timers.cancel(id);
+                }
+            }
+        }
+    }
+
+    fn notify_ui_rendered_over_ink(&mut self, plan: &DamagePlan) -> io::Result<()> {
+        if plan.is_empty() || self.ink_fast_path.is_none() {
+            return Ok(());
+        }
+        if let Some(mut hook) = self.ink_overlay_hook.take() {
+            let res = if let Some(ink) = self.ink_fast_path.as_mut() {
+                hook(&mut self.runtime, ink, plan)
+            } else {
+                Ok(())
+            };
+            self.ink_overlay_hook = Some(hook);
+            res?;
+        }
+        Ok(())
+    }
+
+    /// Dispatch a single action into `EinkRuntime`, draining any queued
+    /// frontlight requests, timer commands, and ink overlay coherence hooks.
+    pub fn dispatch_action(&mut self, action: App::Action) -> io::Result<DamagePlan> {
+        let now = Instant::now();
+        let plan = self.runtime.dispatch(action)?;
+        self.sync_runtime_side_effects(now);
+        self.notify_ui_rendered_over_ink(&plan)?;
+        if self.runtime.should_quit() {
+            self.phase = LifecyclePhase::Exiting;
+        }
+        Ok(plan)
     }
 
     /// Render the first screen using the configured initial refresh intent
     /// (defaults to `RefreshIntent::Auto`, which flashes cleanly on frame 0).
     pub fn render_initial_frame(&mut self) -> io::Result<DamagePlan> {
-        self.runtime.render_frame(self.initial_refresh_intent)
+        let plan = self.runtime.render_frame(self.initial_refresh_intent)?;
+        self.notify_ui_rendered_over_ink(&plan)?;
+        Ok(plan)
     }
 
     /// Feed a logical [`TouchEvent`] into the runtime when [`LifecyclePhase::Active`].
     /// Touch input is silenced automatically while [`LifecyclePhase::Sleeping`]
     /// or while [`PalmRejectionGate`] is suppressing capacitive palm contact.
     pub fn handle_touch(&mut self, event: TouchEvent) -> io::Result<Option<DamagePlan>> {
+        self.handle_touch_at(event, Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::handle_touch`] anchored at `now` for
+    /// timer-driven live `LongPress` deadlines and `TimerCommand` scheduling.
+    pub fn handle_touch_at(
+        &mut self,
+        event: TouchEvent,
+        now: Instant,
+    ) -> io::Result<Option<DamagePlan>> {
         if self.phase != LifecyclePhase::Active {
             return Ok(None);
         }
         match event {
             TouchEvent::Down { time_ms, .. }
             | TouchEvent::Move { time_ms, .. }
-            | TouchEvent::Up { time_ms, .. } => {
+            | TouchEvent::Up { time_ms, .. }
+            | TouchEvent::Pinch { time_ms, .. } => {
                 if !self.palm_rejection.allow_touch(time_ms) {
+                    self.pending_long_press = None;
+                    self.long_press_fired = false;
                     self.runtime.cancel_touch();
                     return Ok(None);
                 }
             }
             TouchEvent::Cancel => {}
         }
+
+        // Maintain monotonic live long-press deadline and suppress duplicate Up/Move
+        // once a timer-driven LongPress has already fired while held.
+        match event {
+            TouchEvent::Down { x, y, time_ms } => {
+                self.long_press_fired = false;
+                self.pending_long_press = Some(PendingLongPress {
+                    deadline: now + Duration::from_millis(LONG_PRESS_MS),
+                    start_x: x,
+                    start_y: y,
+                    last_x: x,
+                    last_y: y,
+                    start_time_ms: time_ms,
+                });
+            }
+            TouchEvent::Move { x, y, .. } => {
+                if self.long_press_fired {
+                    return Ok(None);
+                }
+                if let Some(lp) = self.pending_long_press.as_mut() {
+                    lp.last_x = x;
+                    lp.last_y = y;
+                    if (x - lp.start_x).abs() >= DRAG_SLOP_PX
+                        || (y - lp.start_y).abs() >= DRAG_SLOP_PX
+                    {
+                        self.pending_long_press = None;
+                    }
+                }
+            }
+            TouchEvent::Up { .. } => {
+                self.pending_long_press = None;
+                if self.long_press_fired {
+                    self.long_press_fired = false;
+                    return Ok(None);
+                }
+            }
+            TouchEvent::Pinch { .. } | TouchEvent::Cancel => {
+                self.pending_long_press = None;
+                self.long_press_fired = false;
+            }
+        }
+
         let plan = self.runtime.handle_touch(event)?;
+        self.sync_runtime_side_effects(now);
+        if let Some(ref p) = plan {
+            self.notify_ui_rendered_over_ink(p)?;
+        }
         if self.runtime.should_quit() {
             self.phase = LifecyclePhase::Exiting;
         }
@@ -867,20 +1591,49 @@ where
 
     /// Process a Wacom EMR [`StylusEvent`]: updates [`PalmRejectionGate`],
     /// aborts any in-flight capacitive touch gesture while the stylus is active,
-    /// and forwards the event to the optional stylus hook when [`LifecyclePhase::Active`].
+    /// drives [`InkFastPath`] (flushing directly through
+    /// [`DisplayBackend::present_direct_region`] and bridging its post-lift
+    /// `GL16` refine deadline onto monotonic [`Instant`]), and forwards the
+    /// event to the optional stylus hook when [`LifecyclePhase::Active`].
     pub fn handle_stylus(&mut self, event: StylusEvent) -> io::Result<()> {
+        self.handle_stylus_at(event, Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::handle_stylus`] anchored at monotonic `now`.
+    pub fn handle_stylus_at(&mut self, event: StylusEvent, now: Instant) -> io::Result<()> {
         self.palm_rejection.on_stylus_event(&event);
         self.last_stylus_event = Some(event);
         if self.phase != LifecyclePhase::Active {
             return Ok(());
         }
         if self.palm_rejection.is_touch_suppressed(event.time_ms()) {
+            self.pending_long_press = None;
+            self.long_press_fired = false;
             self.runtime.cancel_touch();
+        }
+        if let Some(ink) = self.ink_fast_path.as_mut() {
+            let flush_req = {
+                let mut surface = self.runtime.backend_mut().surface_mut();
+                ink.handle_stylus_event(&event, &mut surface, self.ink_clean_snapshot.as_deref())
+            };
+            if let Some(req) = flush_req {
+                let region = req.to_damage_region();
+                self.runtime.backend_mut().present_direct_region(&region)?;
+            }
+            // Bridge evdev-epoch refine deadline onto monotonic `Instant` using
+            // the relative delay in the evdev clock domain.
+            if let Some(due_ms) = ink.next_refine_deadline_ms() {
+                let delay_ms = ink.next_refine_delay_ms(event.time_ms()).unwrap_or(0);
+                self.ink_refine_at = Some((now + Duration::from_millis(delay_ms), due_ms));
+            } else {
+                self.ink_refine_at = None;
+            }
         }
         if let Some(mut hook) = self.stylus_hook.take() {
             let res = hook(&mut self.runtime, event);
             self.stylus_hook = Some(hook);
             res?;
+            self.sync_runtime_side_effects(now);
             if self.runtime.should_quit() {
                 self.phase = LifecyclePhase::Exiting;
             }
@@ -898,13 +1651,16 @@ where
                 .map_err(|_| io::Error::other("AppProxy queue mutex poisoned"))?;
             guard.drain(..).collect()
         };
+        let now = Instant::now();
         let mut plans = Vec::with_capacity(actions.len());
         for action in actions {
             if self.phase == LifecyclePhase::Exiting {
                 break;
             }
             let plan = self.runtime.dispatch(action)?;
+            self.sync_runtime_side_effects(now);
             if !plan.is_empty() {
+                self.notify_ui_rendered_over_ink(&plan)?;
                 plans.push(plan);
             }
             if self.runtime.should_quit() {
@@ -915,16 +1671,64 @@ where
         Ok(plans)
     }
 
-    /// Fire all timers due at or before `now`.
+    /// Fire due `InkFastPath` post-lift `GL16` refine passes, due live
+    /// `LongPress` gestures, and all user timers due at or before `now`.
     pub fn poll_timers(&mut self, now: Instant) -> io::Result<Vec<DamagePlan>> {
+        let mut plans = Vec::new();
+
+        // 1. Due InkFastPath GL16 refine pass (bridged onto monotonic `Instant`).
+        if self.phase == LifecyclePhase::Active
+            && let Some((deadline, due_ms)) = self.ink_refine_at
+            && now >= deadline
+        {
+            self.ink_refine_at = None;
+            if let Some(ink) = self.ink_fast_path.as_mut() {
+                let refine_req = {
+                    let mut surface = self.runtime.backend_mut().surface_mut();
+                    ink.poll_refine(due_ms, &mut surface, self.ink_clean_snapshot.as_deref())
+                };
+                if let Some(req) = refine_req {
+                    let region = req.to_damage_region();
+                    self.runtime.backend_mut().present_direct_region(&region)?;
+                }
+            }
+        }
+
+        // 2. Due live timer-driven LongPress while finger is still held stationary.
+        if self.phase == LifecyclePhase::Active
+            && let Some(lp) = self.pending_long_press
+            && now >= lp.deadline
+        {
+            self.pending_long_press = None;
+            self.long_press_fired = true;
+            if let Some(plan) = self.runtime.handle_touch(TouchEvent::Up {
+                x: lp.last_x,
+                y: lp.last_y,
+                time_ms: lp.start_time_ms.saturating_add(LONG_PRESS_MS),
+            })? {
+                self.sync_runtime_side_effects(now);
+                if !plan.is_empty() {
+                    self.notify_ui_rendered_over_ink(&plan)?;
+                    plans.push(plan);
+                }
+            }
+            if self.runtime.should_quit() {
+                self.phase = LifecyclePhase::Exiting;
+                return Ok(plans);
+            }
+        }
+
+        // 3. Due application timers.
         let due = self.timers.drain_due(now);
-        let mut plans = Vec::with_capacity(due.len());
+        plans.reserve(due.len());
         for action in due {
             if self.phase != LifecyclePhase::Active {
                 break;
             }
             let plan = self.runtime.dispatch(action)?;
+            self.sync_runtime_side_effects(now);
             if !plan.is_empty() {
+                self.notify_ui_rendered_over_ink(&plan)?;
                 plans.push(plan);
             }
             if self.runtime.should_quit() {
@@ -943,14 +1747,25 @@ where
         }
         match msg.msg_type {
             IpcMsgType::HelloSnapshot => {
+                self.wait_display_ready = msg.wait_display();
+                if !self.wait_display_ready {
+                    self.display_ready_received = true;
+                }
                 if msg.has_snapshot() {
                     self.apply_snapshot_geometry(msg);
                 }
                 Ok(None)
             }
+            IpcMsgType::DisplayReady => {
+                self.display_ready_received = true;
+                Ok(None)
+            }
             IpcMsgType::SleepReq => {
                 self.phase = LifecyclePhase::Sleeping;
                 self.palm_rejection.reset();
+                self.pending_long_press = None;
+                self.long_press_fired = false;
+                self.ink_refine_at = None;
                 self.runtime.cancel_touch();
                 self.runtime.backend_mut().wait_for_complete()?;
                 let cover_presented = if msg.allow_cover()
@@ -979,12 +1794,15 @@ where
                 }
                 self.phase = LifecyclePhase::Active;
                 self.palm_rejection.reset();
+                self.pending_long_press = None;
+                self.long_press_fired = false;
+                self.ink_refine_at = None;
                 self.runtime.cancel_touch();
-                let _ = self.runtime.force_full_repaint()?;
+                let plan = self.runtime.force_full_repaint()?;
+                self.notify_ui_rendered_over_ink(&plan)?;
                 Ok(Some(IpcMessage::wake_ack(msg.generation, msg.cycle, true)))
             }
-            IpcMsgType::DisplayReady
-            | IpcMsgType::LifecycleReady
+            IpcMsgType::LifecycleReady
             | IpcMsgType::SleepAck
             | IpcMsgType::WakeAck
             | IpcMsgType::OrdinaryExit => Ok(None),
@@ -999,11 +1817,11 @@ where
     ) -> io::Result<Option<IpcMessage>> {
         match event {
             HardwareEvent::Touch(te) => {
-                let _ = self.handle_touch(te)?;
+                let _ = self.handle_touch_at(te, now)?;
                 Ok(None)
             }
             HardwareEvent::Stylus(se) => {
-                self.handle_stylus(se)?;
+                self.handle_stylus_at(se, now)?;
                 Ok(None)
             }
             HardwareEvent::WakePipeSignaled => {
@@ -1062,7 +1880,9 @@ mod linux_runner {
     use kindle_hw::input_discovery::{EventSnapshot, MetadataKind};
     use kindle_hw::profile::DeviceProfile;
     use kindle_hw::refresh_policy::RefreshPolicyConfig;
-    use kindle_hw::supervisor_sock::{IpcMessage, RecvOutcome, SupervisorSockEndpoint};
+    use kindle_hw::supervisor_sock::{
+        IpcMessage, ReceivedFds, RecvFdsOutcome, SupervisorSockEndpoint,
+    };
     use kindle_hw::wake_pipe::TouchPreemptGuard;
 
     use super::*;
@@ -1072,6 +1892,32 @@ mod linux_runner {
         ABS_DISTANCE, ABS_PRESSURE, ABS_TILT_X, ABS_TILT_Y, EvdevStylusDecoder, StylusCalibration,
         StylusEvent,
     };
+
+    const DISPLAY_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+    const INITIAL_HELLO_RECV_TIMEOUT: Duration = Duration::from_millis(500);
+
+    fn configure_evdev_fd(fd: RawFd) -> io::Result<()> {
+        // SAFETY: `fcntl(F_GETFL/F_SETFL)` and `F_GETFD/F_SETFD` on an open fd.
+        let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if fl < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fdfl = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fdfl < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, fdfl | libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn resolve_fd_path(fd: RawFd, fallback: &str) -> PathBuf {
+        std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap_or_else(|_| PathBuf::from(fallback))
+    }
 
     /// Linux `struct input_absinfo` returned by `EVIOCGABS(abs)`.
     #[repr(C)]
@@ -1161,6 +2007,33 @@ mod linux_runner {
                 device_path: path.to_path_buf(),
                 decoder: EvdevTouchDecoder::new(cal),
             })
+        }
+
+        /// Adopt a pre-opened touchscreen descriptor received via `KIPC` v2 `SCM_RIGHTS`.
+        pub fn from_fd(fd: OwnedFd, screen_w: u32, screen_h: u32) -> io::Result<Self> {
+            configure_evdev_fd(fd.as_raw_fd())?;
+            let device_path = resolve_fd_path(fd.as_raw_fd(), "<scm-rights-touch>");
+            let file = File::from(fd);
+            let cal = probe_calibration(file.as_raw_fd(), screen_w, screen_h);
+            Ok(Self {
+                file,
+                device_path,
+                decoder: EvdevTouchDecoder::new(cal),
+            })
+        }
+
+        /// Replace the underlying descriptor with a freshly re-probed `SCM_RIGHTS`
+        /// descriptor (e.g. delivered alongside `WakeReq`) and reset decoder state.
+        pub fn replace_fd(&mut self, fd: OwnedFd, screen_w: u32, screen_h: u32) -> io::Result<()> {
+            configure_evdev_fd(fd.as_raw_fd())?;
+            let device_path = resolve_fd_path(fd.as_raw_fd(), "<scm-rights-touch>");
+            let file = File::from(fd);
+            let cal = probe_calibration(file.as_raw_fd(), screen_w, screen_h);
+            self.file = file;
+            self.device_path = device_path;
+            self.decoder.set_calibration(cal);
+            self.decoder.reset();
+            Ok(())
         }
 
         #[inline]
@@ -1345,6 +2218,54 @@ mod linux_runner {
             })
         }
 
+        /// Adopt a pre-opened EMR stylus descriptor received via `KIPC` v2
+        /// `SCM_RIGHTS`, probing its `EVIOCGABS` bounds with fallback screen dimensions.
+        pub fn from_fd(fd: OwnedFd, fallback_fb_w: u32, fallback_fb_h: u32) -> io::Result<Self> {
+            configure_evdev_fd(fd.as_raw_fd())?;
+            let device_path = resolve_fd_path(fd.as_raw_fd(), "<scm-rights-stylus>");
+            let file = File::from(fd);
+            let cal = probe_stylus_calibration(file.as_raw_fd(), fallback_fb_w, fallback_fb_h);
+            Ok(Self {
+                file,
+                device_path,
+                decoder: EvdevStylusDecoder::new(cal),
+            })
+        }
+
+        /// Adopt a pre-opened EMR stylus descriptor with an explicit [`StylusCalibration`].
+        pub fn from_fd_with_calibration(
+            fd: OwnedFd,
+            calibration: StylusCalibration,
+        ) -> io::Result<Self> {
+            configure_evdev_fd(fd.as_raw_fd())?;
+            let device_path = resolve_fd_path(fd.as_raw_fd(), "<scm-rights-stylus>");
+            let file = File::from(fd);
+            Ok(Self {
+                file,
+                device_path,
+                decoder: EvdevStylusDecoder::new(calibration),
+            })
+        }
+
+        /// Replace the underlying stylus descriptor with a freshly re-probed
+        /// `SCM_RIGHTS` descriptor and reset decoder state.
+        pub fn replace_fd(
+            &mut self,
+            fd: OwnedFd,
+            fallback_fb_w: u32,
+            fallback_fb_h: u32,
+        ) -> io::Result<()> {
+            configure_evdev_fd(fd.as_raw_fd())?;
+            let device_path = resolve_fd_path(fd.as_raw_fd(), "<scm-rights-stylus>");
+            let file = File::from(fd);
+            let cal = probe_stylus_calibration(file.as_raw_fd(), fallback_fb_w, fallback_fb_h);
+            self.file = file;
+            self.device_path = device_path;
+            self.decoder.set_calibration(cal);
+            self.decoder.reset();
+            Ok(())
+        }
+
         #[inline]
         pub fn device_path(&self) -> &Path {
             &self.device_path
@@ -1438,6 +2359,104 @@ mod linux_runner {
         }
     }
 
+    /// Pre-opened hardware handles initialized via [`open_hardware_with_supervisor`].
+    pub struct KindleHardware {
+        pub backend: KindleFbBackend,
+        pub profile: DeviceProfile,
+        pub touch: Option<EvdevTouchReader>,
+        pub stylus: Option<EvdevStylusReader>,
+        pub supervisor: Option<SupervisorSockEndpoint>,
+        pub initial_hello: Option<IpcMessage>,
+    }
+
+    /// Connect to the supervisor `KIPC` v2 socket first, receive any initial
+    /// `HelloSnapshot` with `SCM_RIGHTS` pre-opened device FDs (`fb0`, `touch`,
+    /// `stylus`), adopt passed FDs via `from_fd` (falling back cleanly to
+    /// `open`/`discover` only for FDs not passed), and resolve the canonical
+    /// [`DeviceProfile`] via [`DeviceProfile::from_native_framebuffer`].
+    pub fn open_hardware_with_supervisor(config: &KindleRunConfig) -> io::Result<KindleHardware> {
+        let supervisor = SupervisorSockEndpoint::from_env()?;
+        let mut initial_hello: Option<IpcMessage> = None;
+        let mut received_fds = ReceivedFds::new();
+
+        if let Some(sup) = &supervisor
+            && let RecvFdsOutcome::Message { msg, fds } =
+                sup.recv_fds_timeout(Some(INITIAL_HELLO_RECV_TIMEOUT))?
+        {
+            if msg.has_fds()
+                && let Ok(typed) = ReceivedFds::from_slot_mask(msg.fd_mask(), fds)
+            {
+                received_fds = typed;
+            }
+            initial_hello = Some(msg);
+        }
+
+        let backend = match received_fds.take_fb0() {
+            Some(fb_fd) => KindleFbBackend::from_fd(fb_fd, config.scale_factor)
+                .or_else(|_| KindleFbBackend::open(config.scale_factor))?,
+            None => KindleFbBackend::open(config.scale_factor)?,
+        };
+        let obs = backend.observation();
+        let profile =
+            DeviceProfile::from_native_framebuffer(obs.xres, obs.yres).unwrap_or_else(|| {
+                if obs.xres.max(obs.yres) >= 2000 {
+                    DeviceProfile::Scribe
+                } else {
+                    DeviceProfile::Paperwhite6
+                }
+            });
+
+        let touch = match &config.touch_device_override {
+            Some(path) => Some(EvdevTouchReader::open_path(path, obs.xres, obs.yres)?),
+            None => match received_fds.take_touch() {
+                Some(fd) => Some(EvdevTouchReader::from_fd(fd, obs.xres, obs.yres)?),
+                None => EvdevTouchReader::discover(obs.xres, obs.yres)?,
+            },
+        };
+
+        let stylus = match &config.stylus_device_override {
+            Some(path) => Some(EvdevStylusReader::open_path(path, obs.xres, obs.yres)?),
+            None => match received_fds.take_stylus() {
+                Some(fd) => Some(EvdevStylusReader::from_fd(fd, obs.xres, obs.yres)?),
+                None => EvdevStylusReader::discover(obs.xres, obs.yres)?,
+            },
+        };
+
+        Ok(KindleHardware {
+            backend,
+            profile,
+            touch,
+            stylus,
+            supervisor,
+            initial_hello,
+        })
+    }
+
+    fn adopt_passed_input_fds(
+        msg: &IpcMessage,
+        raw_fds: Vec<OwnedFd>,
+        obs_w: u32,
+        obs_h: u32,
+        touch: &mut Option<&mut EvdevTouchReader>,
+        stylus: &mut Option<&mut EvdevStylusReader>,
+        preempt: &TouchPreemptGuard,
+    ) {
+        if !msg.has_fds() || raw_fds.is_empty() {
+            return;
+        }
+        let Ok(mut typed) = ReceivedFds::from_slot_mask(msg.fd_mask(), raw_fds) else {
+            return;
+        };
+        if let (Some(fd), Some(reader)) = (typed.take_touch(), touch.as_deref_mut())
+            && reader.replace_fd(fd, obs_w, obs_h).is_ok()
+        {
+            preempt.set_active_fd(Some(reader.as_raw_fd()));
+        }
+        if let (Some(fd), Some(reader)) = (typed.take_stylus(), stylus.as_deref_mut()) {
+            let _ = reader.replace_fd(fd, obs_w, obs_h);
+        }
+    }
+
     /// Drive an initialized [`EventLoopCore`] on native Kindle hardware using
     /// a single `poll(2)` loop over `WakePipe`, `evdev` touch, optional EMR
     /// stylus (auto-discovered via sysfs `capabilities/key` with zero opens on
@@ -1468,26 +2487,81 @@ mod linux_runner {
         App: EinkApp,
         App::Action: Send + 'static,
     {
+        let obs = core.runtime().backend().observation();
         let preempt = TouchPreemptGuard::new();
         preempt.set_active_fd(touch.as_deref().map(AsRawFd::as_raw_fd));
 
         if let Some(sup) = supervisor {
-            // Drain any initial `HelloSnapshot` before announcing lifecycle readiness.
-            if let RecvOutcome::Message(msg) = sup.recv_timeout(Some(Duration::ZERO))?
-                && let Some(reply) = core.handle_supervisor_message(&msg)?
-            {
-                sup.send(&reply)?;
+            // Drain any initial queued supervisor frames (`HelloSnapshot` / `DisplayReady`)
+            // while adopting any `SCM_RIGHTS` input FDs cleanly.
+            loop {
+                match sup.recv_fds_timeout(Some(Duration::ZERO))? {
+                    RecvFdsOutcome::Message { msg, fds } => {
+                        adopt_passed_input_fds(
+                            &msg,
+                            fds,
+                            obs.xres,
+                            obs.yres,
+                            &mut touch,
+                            &mut stylus,
+                            &preempt,
+                        );
+                        if let Some(reply) = core.handle_supervisor_message(&msg)? {
+                            sup.send(&reply)?;
+                        }
+                    }
+                    RecvFdsOutcome::PeerClosed => {
+                        core.request_quit();
+                        break;
+                    }
+                    RecvFdsOutcome::Timeout => break,
+                }
             }
-            sup.send(&IpcMessage::lifecycle_ready(
-                core.supervisor_generation(),
-                true,
-            ))?;
+
+            if !core.should_quit() {
+                // Announce lifecycle readiness to supervisor (app never sends DISPLAY_READY).
+                sup.send(&IpcMessage::lifecycle_ready(
+                    core.supervisor_generation(),
+                    true,
+                ))?;
+
+                // When `wait_display_ready` was signaled in `HelloSnapshot`, wait up to a
+                // bounded timeout for supervisor's `DISPLAY_READY` before first framebuffer flush.
+                if core.wait_display_ready() && !core.is_display_ready() {
+                    let deadline = Instant::now() + DISPLAY_READY_WAIT_TIMEOUT;
+                    while !core.is_display_ready() && !core.should_quit() {
+                        let rem = deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        match sup.recv_fds_timeout(Some(rem))? {
+                            RecvFdsOutcome::Message { msg, fds } => {
+                                adopt_passed_input_fds(
+                                    &msg,
+                                    fds,
+                                    obs.xres,
+                                    obs.yres,
+                                    &mut touch,
+                                    &mut stylus,
+                                    &preempt,
+                                );
+                                if let Some(reply) = core.handle_supervisor_message(&msg)? {
+                                    sup.send(&reply)?;
+                                }
+                            }
+                            RecvFdsOutcome::PeerClosed => {
+                                core.request_quit();
+                                break;
+                            }
+                            RecvFdsOutcome::Timeout => break,
+                        }
+                    }
+                }
+            }
         }
 
-        let _ = core.render_initial_frame()?;
-
-        if let Some(sup) = supervisor {
-            sup.send(&IpcMessage::display_ready(core.supervisor_generation()))?;
+        if !core.should_quit() {
+            let _ = core.render_initial_frame()?;
         }
 
         let mut touch_events: Vec<TouchEvent> = Vec::with_capacity(EVDEV_READ_BATCH);
@@ -1571,17 +2645,26 @@ mod linux_runner {
                 && pfds[slot].revents != 0
             {
                 loop {
-                    match sup.recv_timeout(Some(Duration::ZERO))? {
-                        RecvOutcome::Message(msg) => {
+                    match sup.recv_fds_timeout(Some(Duration::ZERO))? {
+                        RecvFdsOutcome::Message { msg, fds } => {
+                            adopt_passed_input_fds(
+                                &msg,
+                                fds,
+                                obs.xres,
+                                obs.yres,
+                                &mut touch,
+                                &mut stylus,
+                                &preempt,
+                            );
                             if let Some(reply) = core.handle_supervisor_message(&msg)? {
                                 sup.send(&reply)?;
                             }
                         }
-                        RecvOutcome::PeerClosed => {
+                        RecvFdsOutcome::PeerClosed => {
                             core.request_quit();
                             break;
                         }
-                        RecvOutcome::Timeout => break,
+                        RecvFdsOutcome::Timeout => break,
                     }
                 }
             }
@@ -1622,20 +2705,24 @@ mod linux_runner {
 
             if !core.should_quit() {
                 let _ = core.poll_timers(Instant::now())?;
+                let _ = core.frontlight_mut().poll_replies();
+                let _ = core.frontlight_mut().flush_pending();
             }
         }
 
         preempt.set_active_fd(None);
+        let _ = core.frontlight_mut().stop(Duration::from_millis(500));
         if let Some(sup) = supervisor {
             let _ = sup.send(&core.build_ordinary_exit());
         }
         Ok(())
     }
 
-    /// Convenience entrypoint opening `/dev/fb0`, discovering the touch and optional
-    /// EMR stylus devices, attaching to `KINDLE_SUP_IPC_FD` if launched under
-    /// `kindle_supervisor`, handing an [`AppProxy`] to `on_start`, and running
-    /// the native event loop.
+    /// Convenience entrypoint connecting to `KINDLE_SUP_IPC_FD` first to adopt
+    /// `SCM_RIGHTS` pre-opened `/dev/fb0`, touch, and stylus FDs (falling back
+    /// cleanly to direct open/discovery), attaching [`SysfsFrontlightBackend`]
+    /// when available, handing an [`AppProxy`] to `on_start`, and running the
+    /// native event loop.
     pub fn run_kindle_app<App>(
         app: App,
         config: KindleRunConfig,
@@ -1646,48 +2733,54 @@ mod linux_runner {
         App: EinkApp,
         App::Action: Send + 'static,
     {
-        let backend = KindleFbBackend::open(config.scale_factor)?;
-        let obs = backend.observation();
-        let profile = if obs.xres.max(obs.yres) >= 2000 {
-            DeviceProfile::Scribe
-        } else {
-            DeviceProfile::Paperwhite6
-        };
-        let landscape = matches!(
-            Rotation::from_fb_rotate(obs.rotation),
-            Rotation::Deg90 | Rotation::Deg270
-        );
-        let theme = ThemeMetrics::for_profile_oriented(profile, landscape, config.dark_surface);
-        let runtime = EinkRuntime::new(app, backend, theme)
+        let mut hw = open_hardware_with_supervisor(&config)?;
+        let obs = hw.backend.observation();
+        let initial_rotation = hw
+            .initial_hello
+            .as_ref()
+            .filter(|m| m.has_snapshot())
+            .map(|m| Rotation::from_fb_rotate(u32::from(m.fb_rotate())))
+            .unwrap_or_else(|| Rotation::from_fb_rotate(obs.rotation));
+        let landscape = matches!(initial_rotation, Rotation::Deg90 | Rotation::Deg270);
+        let theme =
+            ThemeMetrics::for_profile_oriented(hw.profile, landscape, config.dark_surface);
+        let runtime = EinkRuntime::new(app, hw.backend, theme)
             .with_fonts(fonts)
             .with_refresh_policy(config.refresh_policy);
 
         let mut core = EventLoopCore::new(runtime)?;
+        if hw.profile.has_frontlight()
+            && let Some(sysfs_fl) = SysfsFrontlightBackend::discover()
+        {
+            let sys_caps = sysfs_fl.capabilities();
+            let caps = LightCapabilities {
+                brightness: hw.profile.has_frontlight() && sys_caps.brightness,
+                warmth: hw.profile.has_warmth() && sys_caps.warmth,
+            };
+            if let Ok(mut fl) = FrontlightControl::with_worker(caps, Arc::new(sysfs_fl)) {
+                let _ = fl.request_query();
+                core = core.with_frontlight(fl);
+            }
+        }
+        if let Some(hello) = &hw.initial_hello {
+            let _ = core.handle_supervisor_message(hello)?;
+        }
         on_start(core.proxy());
-
-        let mut touch = match config.touch_device_override {
-            Some(path) => Some(EvdevTouchReader::open_path(path, obs.xres, obs.yres)?),
-            None => EvdevTouchReader::discover(obs.xres, obs.yres)?,
-        };
-        let mut stylus = match config.stylus_device_override {
-            Some(path) => Some(EvdevStylusReader::open_path(path, obs.xres, obs.yres)?),
-            None => EvdevStylusReader::discover(obs.xres, obs.yres)?,
-        };
-        let supervisor = SupervisorSockEndpoint::from_env()?;
 
         run_kindle_event_loop_with_stylus(
             &mut core,
-            touch.as_mut(),
-            stylus.as_mut(),
-            supervisor.as_ref(),
+            hw.touch.as_mut(),
+            hw.stylus.as_mut(),
+            hw.supervisor.as_ref(),
         )
     }
 }
 
 #[cfg(target_os = "linux")]
 pub use linux_runner::{
-    EvdevStylusReader, EvdevTouchReader, KindleRunConfig, libc_event_to_raw, run_kindle_app,
-    run_kindle_event_loop, run_kindle_event_loop_with_stylus,
+    EvdevStylusReader, EvdevTouchReader, KindleHardware, KindleRunConfig, libc_event_to_raw,
+    open_hardware_with_supervisor, run_kindle_app, run_kindle_event_loop,
+    run_kindle_event_loop_with_stylus,
 };
 
 #[cfg(test)]
@@ -1711,6 +2804,9 @@ mod tests {
     enum TestAction {
         SetText(String),
         PageTurn,
+        SetLight(Option<u8>, Option<u8>),
+        ScheduleDelayed(u64, u64),
+        CancelDelayed(u64),
         Quit,
     }
 
@@ -1735,6 +2831,19 @@ mod tests {
                     ctx.request_refresh(RefreshIntent::PageTurn {
                         swipe: Some(SwipeDirection::Left),
                     });
+                }
+                TestAction::SetLight(b, w) => {
+                    ctx.set_frontlight(b, w);
+                }
+                TestAction::ScheduleDelayed(id, delay_ms) => {
+                    ctx.schedule_timer(
+                        id,
+                        Duration::from_millis(delay_ms),
+                        TestAction::SetText(format!("Timer-{id}")),
+                    );
+                }
+                TestAction::CancelDelayed(id) => {
+                    ctx.cancel_timer(id);
                 }
                 TestAction::Quit => {
                     ctx.quit();
@@ -2020,7 +3129,7 @@ mod tests {
             assert_eq!((lx, ly), test_logical, "rotation mismatch for {rotation:?}");
         }
 
-        // Type-B multi-touch stream: slot 0 Down -> Move -> slot 1 ignored -> slot 0 Up.
+        // Type-B multi-touch stream: single-finger slot 0 Down -> Move -> Up.
         let geom0 = SurfaceGeometry {
             fb_width: 1860,
             fb_height: 2480,
@@ -2031,27 +3140,19 @@ mod tests {
         };
         let mut dec = EvdevTouchDecoder::new(cal);
         let mut out = Vec::new();
-        let mt_packets = [
+        let single_mt_packets = [
             RawEvdevEvent::new(10, EV_ABS, ABS_MT_SLOT, 0),
             RawEvdevEvent::new(10, EV_ABS, ABS_MT_TRACKING_ID, 42),
             RawEvdevEvent::new(10, EV_ABS, ABS_MT_POSITION_X, 200),
             RawEvdevEvent::new(10, EV_ABS, ABS_MT_POSITION_Y, 400),
             RawEvdevEvent::new(10, EV_SYN, SYN_REPORT, 0),
-            // Slot 1 touch should NOT disturb slot 0 coordinates.
-            RawEvdevEvent::new(20, EV_ABS, ABS_MT_SLOT, 1),
-            RawEvdevEvent::new(20, EV_ABS, ABS_MT_TRACKING_ID, 43),
-            RawEvdevEvent::new(20, EV_ABS, ABS_MT_POSITION_X, 1500),
-            RawEvdevEvent::new(20, EV_ABS, ABS_MT_POSITION_Y, 2000),
-            RawEvdevEvent::new(20, EV_SYN, SYN_REPORT, 0),
-            // Slot 0 moves then lifts.
-            RawEvdevEvent::new(30, EV_ABS, ABS_MT_SLOT, 0),
             RawEvdevEvent::new(30, EV_ABS, ABS_MT_POSITION_X, 260),
             RawEvdevEvent::new(30, EV_ABS, ABS_MT_POSITION_Y, 420),
             RawEvdevEvent::new(30, EV_SYN, SYN_REPORT, 0),
             RawEvdevEvent::new(60, EV_ABS, ABS_MT_TRACKING_ID, -1),
             RawEvdevEvent::new(60, EV_SYN, SYN_REPORT, 0),
         ];
-        for ev in mt_packets {
+        for ev in single_mt_packets {
             dec.feed(ev, geom0, &mut out);
         }
         assert_eq!(
@@ -2074,6 +3175,89 @@ mod tests {
                 },
             ]
         );
+
+        // Two-finger Type-B multi-touch stream across slots 0 and 1 synthesizes
+        // Pinch Start -> Update (2.0x) -> End and suppresses residual single-finger Up.
+        out.clear();
+        let pinch_packets = [
+            // Finger 0 at logical (200, 400) -> raw (400, 800)
+            RawEvdevEvent::new(100, EV_ABS, ABS_MT_SLOT, 0),
+            RawEvdevEvent::new(100, EV_ABS, ABS_MT_TRACKING_ID, 10),
+            RawEvdevEvent::new(100, EV_ABS, ABS_MT_POSITION_X, 400),
+            RawEvdevEvent::new(100, EV_ABS, ABS_MT_POSITION_Y, 800),
+            RawEvdevEvent::new(100, EV_SYN, SYN_REPORT, 0),
+            // Finger 1 at logical (400, 400) -> raw (800, 800): initial dist = 200, center = (300, 400)
+            RawEvdevEvent::new(110, EV_ABS, ABS_MT_SLOT, 1),
+            RawEvdevEvent::new(110, EV_ABS, ABS_MT_TRACKING_ID, 11),
+            RawEvdevEvent::new(110, EV_ABS, ABS_MT_POSITION_X, 800),
+            RawEvdevEvent::new(110, EV_ABS, ABS_MT_POSITION_Y, 800),
+            RawEvdevEvent::new(110, EV_SYN, SYN_REPORT, 0),
+            // Spread fingers apart to logical (100, 400) and (500, 400): dist = 400 -> scale 2.0
+            RawEvdevEvent::new(130, EV_ABS, ABS_MT_SLOT, 0),
+            RawEvdevEvent::new(130, EV_ABS, ABS_MT_POSITION_X, 200),
+            RawEvdevEvent::new(130, EV_ABS, ABS_MT_SLOT, 1),
+            RawEvdevEvent::new(130, EV_ABS, ABS_MT_POSITION_X, 1000),
+            RawEvdevEvent::new(130, EV_SYN, SYN_REPORT, 0),
+            // Lift finger 1 -> Pinch End
+            RawEvdevEvent::new(150, EV_ABS, ABS_MT_SLOT, 1),
+            RawEvdevEvent::new(150, EV_ABS, ABS_MT_TRACKING_ID, -1),
+            RawEvdevEvent::new(150, EV_SYN, SYN_REPORT, 0),
+            // Lift finger 0 -> suppressed (no spurious single-finger Up)
+            RawEvdevEvent::new(170, EV_ABS, ABS_MT_SLOT, 0),
+            RawEvdevEvent::new(170, EV_ABS, ABS_MT_TRACKING_ID, -1),
+            RawEvdevEvent::new(170, EV_SYN, SYN_REPORT, 0),
+        ];
+        for ev in pinch_packets {
+            dec.feed(ev, geom0, &mut out);
+        }
+        assert_eq!(out.len(), 4);
+        assert_eq!(
+            out[0],
+            TouchEvent::Down {
+                x: 200,
+                y: 400,
+                time_ms: 100
+            }
+        );
+        match out[1] {
+            TouchEvent::Pinch {
+                scale,
+                center_x,
+                center_y,
+                phase,
+                time_ms,
+            } => {
+                assert!((scale - 1.0).abs() < 1e-3);
+                assert_eq!((center_x, center_y, phase, time_ms), (300, 400, PinchPhase::Start, 110));
+            }
+            other => panic!("expected Pinch Start, got {other:?}"),
+        }
+        match out[2] {
+            TouchEvent::Pinch {
+                scale,
+                center_x,
+                center_y,
+                phase,
+                time_ms,
+            } => {
+                assert!((scale - 2.0).abs() < 0.02, "expected scale ~2.0, got {scale}");
+                assert_eq!((center_x, center_y, phase, time_ms), (300, 400, PinchPhase::Update, 130));
+            }
+            other => panic!("expected Pinch Update, got {other:?}"),
+        }
+        match out[3] {
+            TouchEvent::Pinch {
+                scale,
+                phase,
+                time_ms,
+                ..
+            } => {
+                assert!((scale - 2.0).abs() < 0.02);
+                assert_eq!((phase, time_ms), (PinchPhase::End, 150));
+            }
+            other => panic!("expected Pinch End, got {other:?}"),
+        }
+        assert_eq!(dec.active_slot_count(), 0);
 
         // Single-touch protocol fallback (`ABS_X`, `ABS_Y`, `BTN_TOUCH`) + `SYN_DROPPED`.
         let mut st_dec = EvdevTouchDecoder::new(TouchCalibration::new(0, 4095, 0, 4095));
@@ -2311,5 +3495,236 @@ mod tests {
         ));
         assert!(matches!(decoded[1], StylusEvent::Up(s) if s.pressure == 0));
         assert_eq!(decoded[2], StylusEvent::HoverEnd { time_ms: 130 });
+    }
+
+    #[test]
+    fn sysfs_frontlight_backend_discovers_scales_and_writes_channels() {
+        let root = std::env::temp_dir().join(format!(
+            "kindle-sysfs-fl-test-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let bl = root.join("bl");
+        let warm = root.join("warm");
+        std::fs::create_dir_all(&bl).unwrap();
+        std::fs::create_dir_all(&warm).unwrap();
+        std::fs::write(bl.join("brightness"), "128\n").unwrap();
+        std::fs::write(bl.join("max_brightness"), "255\n").unwrap();
+        std::fs::write(warm.join("brightness"), "6\n").unwrap();
+        std::fs::write(warm.join("max_brightness"), "24\n").unwrap();
+
+        let backend = SysfsFrontlightBackend::discover_in(&root).expect("discover sysfs fl");
+        assert!(backend.capabilities().brightness);
+        assert!(backend.capabilities().warmth);
+        assert_eq!(backend.query(LightKind::Brightness).unwrap(), 12);
+        assert_eq!(backend.query(LightKind::Warmth).unwrap(), 6);
+
+        backend.set(LightKind::Brightness, 24).unwrap();
+        backend.set(LightKind::Warmth, 18).unwrap();
+        assert_eq!(std::fs::read_to_string(bl.join("brightness")).unwrap().trim(), "255");
+        assert_eq!(std::fs::read_to_string(warm.join("brightness")).unwrap().trim(), "18");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn background_worker_fifo_wakes_proxy_and_cancels_previous_generation() {
+        use std::sync::Barrier;
+
+        let mut core = make_core(RefreshPolicyConfig::default());
+        core.render_initial_frame().unwrap();
+
+        let worker = BackgroundWorker::new(core.proxy(), 1, 8).unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let entered_worker = Arc::clone(&entered);
+        let gate = Arc::new(Barrier::new(2));
+        let gate_worker = Arc::clone(&gate);
+
+        // Job 1 holds the single worker thread until released, then gets cancelled before completing.
+        let tok1 = worker
+            .submit(move |tok| {
+                entered_worker.wait();
+                gate_worker.wait();
+                if tok.is_cancelled() {
+                    return None;
+                }
+                Some(TestAction::SetText("Stale1".to_owned()))
+            })
+            .unwrap();
+
+        // Wait until Job 1 is actively executing on the worker thread so it cannot be skipped
+        // before `gate.wait()`.
+        entered.wait();
+
+        // Job 2 is queued behind Job 1 under the same stale generation.
+        let tok2 = worker
+            .submit(move |_tok| Some(TestAction::SetText("Stale2".to_owned())))
+            .unwrap();
+
+        // Advance generation and submit replacement Job 3.
+        let tok3 = worker
+            .submit_cancelling_previous(move |_tok| Some(TestAction::SetText("Fresh3".to_owned())))
+            .unwrap();
+        assert!(tok1.is_cancelled());
+        assert!(tok2.is_cancelled());
+        assert!(!tok3.is_cancelled());
+        assert_eq!(tok3.generation(), 2);
+
+        // Unblock worker thread so Job 1 sees cancellation, Job 2 is skipped, Job 3 completes.
+        gate.wait();
+
+        let mut pfd = libc::pollfd {
+            fd: core.wake_read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, 2000) };
+        assert!(rc > 0);
+        let plans = core.drain_proxy_actions().unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(core.runtime().app().label, "Fresh3");
+
+        worker.shutdown();
+    }
+
+    #[test]
+    fn event_loop_core_display_ready_and_ink_fast_path_monotonic_refine_bridge() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        use crate::stylus::{StylusSample, StylusTool};
+
+        let overlay_hits = Rc::new(Cell::new(0usize));
+        let overlay_hits_cb = Rc::clone(&overlay_hits);
+
+        let mut core = make_core(RefreshPolicyConfig::default()).with_ink_overlay_hook(
+            move |_rt, ink, plan| {
+                if !plan.is_empty() && !ink.strokes().is_empty() {
+                    overlay_hits_cb.set(overlay_hits_cb.get() + 1);
+                }
+                Ok(())
+            },
+        );
+        core.enable_ink_fast_path(InkFastPathConfig::default());
+
+        // HelloSnapshot with wait_display = true keeps display_ready false until DisplayReady arrives.
+        let hello = IpcMessage::hello_snapshot(
+            3,
+            SnapshotEpdc::Y8,
+            SnapshotPortrait::Fixed,
+            0,
+            LaunchMode::Normal,
+            true,
+        );
+        core.handle_supervisor_message(&hello).unwrap();
+        assert!(core.wait_display_ready());
+        assert!(!core.is_display_ready());
+
+        core.handle_supervisor_message(&IpcMessage::display_ready(3))
+            .unwrap();
+        assert!(core.is_display_ready());
+        core.render_initial_frame().unwrap();
+
+        // Feed stylus stroke using realistic Linux Unix-epoch ms timestamps (far from Instant::now()).
+        let epoch_ms: u64 = 1_796_800_000_000;
+        let now = Instant::now();
+        let pt = |x, y, pressure, dt| StylusSample {
+            x,
+            y,
+            pressure,
+            max_pressure: 4095,
+            tool: StylusTool::Pen,
+            time_ms: epoch_ms + dt,
+            ..StylusSample::default()
+        };
+
+        core.handle_stylus_at(StylusEvent::Down(pt(120, 140, 2000, 0)), now)
+            .unwrap();
+        core.handle_stylus_at(StylusEvent::Move(pt(180, 160, 3000, 20)), now)
+            .unwrap();
+        core.handle_stylus_at(StylusEvent::Up(pt(220, 190, 0, 40)), now)
+            .unwrap();
+
+        // Refine deadline must be bridged cleanly to monotonic `now + 300ms`.
+        assert_eq!(core.next_timeout_at(now), Some(Duration::from_millis(300)));
+        core.poll_timers(now + Duration::from_millis(299)).unwrap();
+        assert_eq!(
+            core.next_timeout_at(now + Duration::from_millis(299)),
+            Some(Duration::from_millis(1))
+        );
+        core.poll_timers(now + Duration::from_millis(300)).unwrap();
+        assert_eq!(core.next_timeout_at(now + Duration::from_millis(300)), None);
+
+        // UI re-render over ink triggers the ink overlay coherence hook.
+        core.dispatch_action(TestAction::SetText("OverlayCheck".to_owned()))
+            .unwrap();
+        assert_eq!(overlay_hits.get(), 1);
+    }
+
+    #[test]
+    fn event_loop_core_live_timer_driven_long_press_suppresses_duplicate_up() {
+        let mut core = make_core(RefreshPolicyConfig::default());
+        core.render_initial_frame().unwrap();
+
+        let now = Instant::now();
+        core.handle_touch_at(
+            TouchEvent::Down {
+                x: 200,
+                y: 200,
+                time_ms: 1000,
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            core.next_timeout_at(now),
+            Some(Duration::from_millis(LONG_PRESS_MS))
+        );
+        assert_eq!(core.runtime().app().touch_count, 0);
+
+        // Holding past LONG_PRESS_MS fires LongPress via poll_timers while finger is still down.
+        let plans = core
+            .poll_timers(now + Duration::from_millis(LONG_PRESS_MS))
+            .unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(core.runtime().app().touch_count, 1);
+
+        // Releasing finger later must NOT trigger a second gesture.
+        let up = core
+            .handle_touch_at(
+                TouchEvent::Up {
+                    x: 200,
+                    y: 200,
+                    time_ms: 1700,
+                },
+                now + Duration::from_millis(700),
+            )
+            .unwrap();
+        assert!(up.is_none());
+        assert_eq!(core.runtime().app().touch_count, 1);
+    }
+
+    #[test]
+    fn event_loop_core_drains_frontlight_and_timer_commands_from_app_context() {
+        let mut core = make_core(RefreshPolicyConfig::default());
+        core.render_initial_frame().unwrap();
+
+        core.dispatch_action(TestAction::SetLight(Some(14), Some(9)))
+            .unwrap();
+        assert_eq!(core.frontlight().brightness(), 14);
+        assert_eq!(core.frontlight().warmth(), 9);
+
+        core.dispatch_action(TestAction::ScheduleDelayed(7, 50))
+            .unwrap();
+        core.dispatch_action(TestAction::ScheduleDelayed(8, 25))
+            .unwrap();
+        core.dispatch_action(TestAction::CancelDelayed(8)).unwrap();
+        assert_eq!(core.timers().len(), 1);
+
+        let plans = core
+            .poll_timers(Instant::now() + Duration::from_millis(60))
+            .unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(core.runtime().app().label, "Timer-7");
     }
 }

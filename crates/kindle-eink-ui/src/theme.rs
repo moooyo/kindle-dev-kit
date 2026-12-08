@@ -1,11 +1,11 @@
-//! Shared Kindle E-ink design tokens matching `@kindle-ui/base/theme.slint`
-//! across Kindle Scribe (KSC) and Kindle Paperwhite 6 (KPW6).
+//! Shared Kindle E-ink design tokens across Kindle Scribe (KSC) and
+//! Kindle Paperwhite 6 (KPW6).
 
 use kindle_hw::profile::DeviceProfile;
 
 use crate::types::Gray;
 
-/// High-contrast monochrome E-ink palette matching `KindleTheme` in `theme.slint`.
+/// High-contrast monochrome E-ink palette for Kindle Scribe and Paperwhite 6.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Palette {
     pub ink: Gray,

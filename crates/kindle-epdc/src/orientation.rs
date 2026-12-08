@@ -1,6 +1,9 @@
 //! Shared Kindle portrait orientation types and accelerometer pose decoding.
 
-use crate::input_discovery::{EventSnapshot, MetadataKind};
+use std::fs::{self, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+use std::path::Path;
 
 /// Portrait orientation reported by Kindle's dedicated accelerometer or winmgr.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -157,20 +160,91 @@ pub fn name_looks_like_accelerometer(name: &[u8]) -> bool {
         .any(|needle| lower.windows(needle.len()).any(|w| w == *needle))
 }
 
+fn invalid_sysfs_metadata() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "input discovery metadata is unavailable or inconsistent",
+    )
+}
+
+fn read_sysfs_bounded(path: &Path, maximum: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?
+        .take(maximum as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > maximum {
+        return Err(invalid_sysfs_metadata());
+    }
+    Ok(bytes)
+}
+
+fn parse_sysfs_dev_number(bytes: &[u8]) -> io::Result<(u64, u64)> {
+    let value = std::str::from_utf8(bytes)
+        .map_err(|_| invalid_sysfs_metadata())?
+        .trim_ascii();
+    let (major, minor) = value.split_once(':').ok_or_else(invalid_sysfs_metadata)?;
+    let parse = |part: &str| {
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(invalid_sysfs_metadata());
+        }
+        part.parse::<u64>().map_err(|_| invalid_sysfs_metadata())
+    };
+    Ok((parse(major)?, parse(minor)?))
+}
+
+fn char_device_identity(meta: &Metadata) -> io::Result<(u64, u64, u64)> {
+    if !meta.file_type().is_char_device() {
+        return Err(invalid_sysfs_metadata());
+    }
+    Ok((meta.dev(), meta.ino(), meta.rdev()))
+}
+
+fn capture_sysfs_event_names(max_event_index: usize) -> io::Result<Vec<(u64, u64, u64, Vec<u8>)>> {
+    let device_root = Path::new("/dev/input");
+    let sysfs_root = Path::new("/sys/class/input");
+    let mut entries = Vec::new();
+    for index in 0..=max_event_index {
+        let leaf = format!("event{index}");
+        let dev_path = device_root.join(&leaf);
+        let identity = match fs::symlink_metadata(&dev_path) {
+            Ok(meta) => char_device_identity(&meta)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let sysfs = sysfs_root.join(&leaf);
+        let (major, minor) = parse_sysfs_dev_number(&read_sysfs_bounded(&sysfs.join("dev"), 64)?)?;
+        if u64::try_from(libc::major(identity.2 as libc::dev_t)).ok() != Some(major)
+            || u64::try_from(libc::minor(identity.2 as libc::dev_t)).ok() != Some(minor)
+        {
+            return Err(invalid_sysfs_metadata());
+        }
+        let raw_name = read_sysfs_bounded(&sysfs.join("device/name"), 128)?;
+        let name = raw_name.strip_suffix(b"\n").unwrap_or(&raw_name);
+        if name.len() > 127 || name.iter().any(|byte| matches!(byte, 0 | b'\n' | b'\r')) {
+            return Err(invalid_sysfs_metadata());
+        }
+        entries.push((identity.0, identity.1, identity.2, name.to_vec()));
+    }
+    Ok(entries)
+}
+
 /// Fast sysfs-only check for whether any accelerometer node exists, avoiding
 /// opening `/dev/input/event0..31` on devices without an accelerometer (KPW6).
 /// Returns `Some(true)` if a candidate exists, `Some(false)` if a current sysfs
 /// snapshot confirms none exist, or `None` if sysfs metadata is unavailable.
 pub fn sysfs_accelerometer_present(max_event_index: usize) -> Option<bool> {
-    let snapshot = EventSnapshot::capture(MetadataKind::Name, max_event_index)?;
-    let has_hint = snapshot
-        .entries()
-        .filter_map(|c| c.name())
-        .any(name_looks_like_accelerometer);
-    if has_hint {
+    let first = capture_sysfs_event_names(max_event_index).ok()?;
+    if first
+        .iter()
+        .any(|(_, _, _, name)| name_looks_like_accelerometer(name))
+    {
         return Some(true);
     }
-    snapshot.is_current().then_some(false)
+    let second = capture_sysfs_event_names(max_event_index).ok()?;
+    (second == first).then_some(false)
 }
 
 /// Inspect `/proc/bus/input/devices` text for an accelerometer device with

@@ -12,12 +12,81 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::orientation::{NativeOutputMode, NativePortraitOrientation};
-use crate::powerd::{PrivateRecordDir, is_valid_hex_nonce, verify_launcher_ancestry};
+use kindle_epdc::orientation::{NativeOutputMode, NativePortraitOrientation};
+use kindle_storage::storage_io::PrivateRecordDir;
 use crate::supervisor_sock::{
     InitialHandshake, IpcMessage, ManagedSocketLifecycle, SocketLifecycleEvent,
     SupervisorSockEndpoint,
 };
+
+/// Validate a 32-character hexadecimal launcher session nonce/token.
+pub fn is_valid_hex_nonce(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn parse_proc_stat_ppid(bytes: &[u8]) -> Option<u32> {
+    let lparen = bytes.iter().position(|&b| b == b'(')?;
+    let rparen = bytes.iter().rposition(|&b| b == b')')?;
+    if lparen == 0 || rparen <= lparen {
+        return None;
+    }
+    let _pid = std::str::from_utf8(&bytes[..lparen])
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()?;
+    let rest = std::str::from_utf8(bytes.get(rparen + 1..)?).ok()?;
+    let mut fields = rest.split_ascii_whitespace();
+    let state_field = fields.next()?;
+    if state_field.len() != 1 {
+        return None;
+    }
+    let ppid = fields.next()?.parse::<i32>().ok()?;
+    let _pgrp = fields.next()?.parse::<i32>().ok()?;
+    let _session = fields.next()?.parse::<i32>().ok()?;
+    let _start_ticks = fields.nth(15)?.parse::<u64>().ok()?;
+    u32::try_from(ppid).ok()
+}
+
+/// Read the parent PID (`ppid`) of `pid` from `<proc_root>/<pid>/stat`.
+pub fn read_proc_parent_at(proc_root: &Path, pid: u32) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    let bytes = std::fs::read(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    parse_proc_stat_ppid(&bytes)
+}
+
+/// Read the parent PID (`ppid`) of `pid` from `/proc/<pid>/stat`.
+pub fn read_proc_parent(pid: u32) -> Option<u32> {
+    read_proc_parent_at(Path::new("/proc"), pid)
+}
+
+/// Verify that `app_pid` is owned by `expected_launcher_pid` either directly
+/// (`ppid == expected_launcher_pid`) or via one intermediate runner hop
+/// (`app_pid -> runner_pid -> expected_launcher_pid`), matching Kindle's
+/// `launcher -> runner -> app` supervision contract.
+pub fn verify_launcher_ancestry_at(
+    proc_root: &Path,
+    app_pid: u32,
+    expected_launcher_pid: u32,
+) -> bool {
+    if app_pid == 0 || expected_launcher_pid == 0 {
+        return false;
+    }
+    let Some(parent) = read_proc_parent_at(proc_root, app_pid) else {
+        return false;
+    };
+    if parent == expected_launcher_pid {
+        return true;
+    }
+    read_proc_parent_at(proc_root, parent) == Some(expected_launcher_pid)
+}
+
+/// Verify 1- or 2-hop launcher ancestry against `/proc`.
+pub fn verify_launcher_ancestry(app_pid: u32, expected_launcher_pid: u32) -> bool {
+    verify_launcher_ancestry_at(Path::new("/proc"), app_pid, expected_launcher_pid)
+}
 
 /* Canonical environment variables exported by `kindle_supervisor_run`. */
 pub const ENV_SUP_DIR: &str = "KINDLE_SUP_DIR";
@@ -413,11 +482,40 @@ mod tests {
     }
 
     #[test]
+    fn nonce_validation_and_launcher_ancestry_verification() {
+        assert!(is_valid_hex_nonce("0123456789abcdef0123456789abcdef"));
+        assert!(!is_valid_hex_nonce("short"));
+        assert!(!is_valid_hex_nonce("0123456789abcdef0123456789abcdeg"));
+
+        let proc_root = std::env::temp_dir().join(format!("kdk-ancestry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&proc_root);
+        std::fs::create_dir_all(proc_root.join("300")).unwrap();
+        std::fs::create_dir_all(proc_root.join("200")).unwrap();
+        std::fs::write(
+            proc_root.join("300/stat"),
+            b"300 (app name) S 200 200 100 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 555\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proc_root.join("200/stat"),
+            b"200 (runner) S 100 100 100 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 444\n",
+        )
+        .unwrap();
+        assert_eq!(read_proc_parent_at(&proc_root, 300), Some(200));
+        assert!(verify_launcher_ancestry_at(&proc_root, 300, 200));
+        assert!(verify_launcher_ancestry_at(&proc_root, 300, 100));
+        assert!(!verify_launcher_ancestry_at(&proc_root, 300, 999));
+        let _ = std::fs::remove_dir_all(&proc_root);
+    }
+
+    #[test]
     fn lock_identity_verifies_pid_and_nonce_only() {
         let dir = std::env::temp_dir().join(format!(
             "kindle-sup-id-{}-{}",
             std::process::id(),
-            crate::system::monotonic_nanos().unwrap_or(0)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
         ));
         fs::create_dir_all(&dir).unwrap();
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();

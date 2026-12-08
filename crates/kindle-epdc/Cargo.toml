@@ -1,0 +1,10 @@
+[package]
+name = "kindle-epdc"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Kindle E-ink EPDC framebuffer ABI, night mode, dithering, orientation, device profiles, frame cache, and refresh policies"
+
+[dependencies]
+kindle-storage = { path = "../kindle-storage" }
+libc = "0.2"

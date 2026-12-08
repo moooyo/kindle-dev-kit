@@ -90,6 +90,12 @@ impl NightModeState {
         self.hardware_enabled && self.observed.kernel_inverse()
     }
 
+    /// Return `true` iff the kernel framebuffer is currently in `Y8INV`
+    /// (`grayscale == 2`) mode based on the latest verified observation.
+    pub const fn observed_kernel_inverse(&self) -> bool {
+        self.observed.kernel_inverse()
+    }
+
     pub const fn software_inverse(&self, desired: bool) -> bool {
         desired ^ self.observed.kernel_inverse()
     }
@@ -169,6 +175,46 @@ impl NightModeState {
             self.observed = self.write_grayscale(io, before, self.original_grayscale)?;
         }
         self.applied_desired = None;
+        Ok(())
+    }
+}
+
+/// Direct Linux `/dev/fb0` [`ModeIo`] implementation operating on a borrowed
+/// raw framebuffer descriptor.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+pub struct LinuxFbModeIo {
+    fd: libc::c_int,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxFbModeIo {
+    pub const fn new(fd: libc::c_int) -> Self {
+        Self { fd }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ModeIo for LinuxFbModeIo {
+    fn read(&mut self) -> io::Result<ModeSnapshot> {
+        let mut variable = FbVarScreeninfo::default();
+        // SAFETY: Read-only GET ioctl into initialized ABI buffer.
+        if unsafe { libc::ioctl(self.fd, super::ffi::FBIOGET_VSCREENINFO as _, &mut variable as *mut _) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut fixed = FbFixScreeninfo::default();
+        // SAFETY: Read-only GET ioctl into initialized ABI buffer.
+        if unsafe { libc::ioctl(self.fd, super::ffi::FBIOGET_FSCREENINFO as _, &mut fixed as *mut _) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(ModeSnapshot { variable, fixed })
+    }
+
+    fn write(&mut self, variable: &FbVarScreeninfo) -> io::Result<()> {
+        // SAFETY: Valid `FbVarScreeninfo` buffer for `FBIOPUT_VSCREENINFO`.
+        if unsafe { libc::ioctl(self.fd, super::ffi::FBIOPUT_VSCREENINFO as _, variable as *const _) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(())
     }
 }

@@ -134,6 +134,18 @@ void kindle_neon_bayer4_threshold_gray8(uint8_t *out, const uint8_t *src,
 void kindle_neon_bayer4_threshold_rgb8(uint8_t *out, const uint8_t *src,
                                        size_t len, const uint8_t thresh4[4]);
 
+/* Native framebuffer row pre-encoding for 0-degree rotation with optional
+ * `Y8INV` bitwise polarity inversion (`invert_y8 != 0`).
+ */
+void kindle_neon_preencode_row_0(uint8_t *dst, const uint8_t *src,
+                                 size_t len, int invert_y8);
+
+/* Native framebuffer row pre-encoding for 180-degree rotation (horizontal
+ * reversal + optional `Y8INV` bitwise polarity inversion).
+ */
+void kindle_neon_preencode_row_180(uint8_t *dst, const uint8_t *src,
+                                   size_t len, int invert_y8);
+
 #ifdef __cplusplus
 }
 #endif

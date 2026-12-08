@@ -6,17 +6,19 @@ use std::sync::Arc;
 use kindle_text_layout::{LaidOutPage, LayoutConfig};
 
 use crate::icons::IconId;
+use crate::layout::LayoutScratch;
 use crate::theme::ThemeMetrics;
 use crate::types::{
-    BoxStyle, FontFamily, Gray, GrayImageRef, ImageFit, LayoutStyle, PressStyle, RectI32, Size,
-    TextStyle,
+    BoxStyle, FontFamily, Gray, GrayImageRef, ImageFit, InlineImageSlot, LayoutStyle, PressStyle,
+    RectI32, RichTextSpan, Size, TextStyle,
 };
 
 /// Opaque index of a node inside [`FrameArena`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct NodeId(pub u32);
 
-/// Payload for a pre-paginated [`kindle_text_layout::LaidOutPage`] node.
+/// Payload for a pre-paginated [`kindle_text_layout::LaidOutPage`] node,
+/// optionally carrying rich-text spans and inline illustration slots.
 #[derive(Clone, Debug)]
 pub struct TextPagePayload {
     pub source: Arc<str>,
@@ -25,6 +27,8 @@ pub struct TextPagePayload {
     pub font: FontFamily,
     pub color: Gray,
     pub bg: Option<Gray>,
+    pub spans: Arc<[RichTextSpan]>,
+    pub inline_images: Arc<[InlineImageSlot]>,
 }
 
 /// Interactive touch target computed after the layout arrange pass.
@@ -49,6 +53,10 @@ pub(crate) enum NodeKind {
         cols: u16,
         row_gap: u16,
         col_gap: u16,
+    },
+    Scroll {
+        offset_y: i32,
+        content_height: i32,
     },
     Panel(BoxStyle),
     Text {
@@ -104,8 +112,12 @@ pub struct FrameArena<A> {
     pub(crate) images: Vec<GrayImageRef>,
     pub(crate) text_pages: Vec<TextPagePayload>,
     pub(crate) touch_bindings: Vec<TouchBinding<A>>,
+    pub(crate) modal_barrier_nodes: Vec<(NodeId, usize)>,
+    pub(crate) resolved_modal_barriers: Vec<(RectI32, usize)>,
     pub(crate) measured: Vec<(i32, i32)>,
     pub(crate) rects: Vec<RectI32>,
+    pub(crate) clip_rects: Vec<RectI32>,
+    pub(crate) layout_scratch: LayoutScratch,
     pub hit_boxes: Vec<HitBox<A>>,
 }
 
@@ -124,8 +136,12 @@ impl<A> FrameArena<A> {
             images: Vec::with_capacity(16),
             text_pages: Vec::with_capacity(2),
             touch_bindings: Vec::with_capacity(32),
+            modal_barrier_nodes: Vec::with_capacity(4),
+            resolved_modal_barriers: Vec::with_capacity(4),
             measured: Vec::with_capacity(128),
             rects: Vec::with_capacity(128),
+            clip_rects: Vec::with_capacity(128),
+            layout_scratch: LayoutScratch::new(),
             hit_boxes: Vec::with_capacity(32),
         }
     }
@@ -138,8 +154,12 @@ impl<A> FrameArena<A> {
         self.images.clear();
         self.text_pages.clear();
         self.touch_bindings.clear();
+        self.modal_barrier_nodes.clear();
+        self.resolved_modal_barriers.clear();
         self.measured.clear();
         self.rects.clear();
+        self.clip_rects.clear();
+        self.layout_scratch.clear();
         self.hit_boxes.clear();
     }
 
@@ -331,6 +351,49 @@ impl<'a, A> Ui<'a, A> {
         self.container(NodeKind::Panel(box_style), layout, build)
     }
 
+    /// Clipped vertical scroll viewport shifting children upward by `offset_y`.
+    pub fn scroll_view(
+        &mut self,
+        offset_y: i32,
+        content_height: i32,
+        style: LayoutStyle,
+        build: impl FnOnce(&mut Ui<'_, A>),
+    ) -> NodeId {
+        self.container(
+            NodeKind::Scroll {
+                offset_y: offset_y.max(0),
+                content_height: content_height.max(0),
+            },
+            style,
+            build,
+        )
+    }
+
+    /// Modal event-capture barrier container: hit-testing and gesture dispatch
+    /// stop at this layer so taps and swipes never leak to background widgets
+    /// painted beneath it. Optionally dispatches `on_dismiss` when tapping the
+    /// backdrop outside child controls.
+    pub fn modal_barrier(
+        &mut self,
+        layout: LayoutStyle,
+        box_style: BoxStyle,
+        on_dismiss: Option<A>,
+        build: impl FnOnce(&mut Ui<'_, A>),
+    ) -> NodeId {
+        let watermark = self.arena.touch_bindings.len();
+        let id = self
+            .arena
+            .push_node(self.current_parent(), NodeKind::Panel(box_style), layout);
+        self.arena.modal_barrier_nodes.push((id, watermark));
+        if let Some(action) = on_dismiss {
+            self.on_touch(id, action, PressStyle::None);
+        }
+        self.parent_stack.push(id.0);
+        build(self);
+        self.parent_stack.pop();
+        id
+    }
+
     pub fn text(&mut self, content: &str, style: TextStyle) -> NodeId {
         self.text_with_layout(content, style, LayoutStyle::default())
     }
@@ -387,6 +450,34 @@ impl<'a, A> Ui<'a, A> {
         bg: Option<Gray>,
         layout: LayoutStyle,
     ) -> NodeId {
+        self.rich_text_page(
+            source,
+            page,
+            config,
+            font,
+            color,
+            bg,
+            Arc::from([]),
+            Arc::from([]),
+            layout,
+        )
+    }
+
+    /// Pre-paginated text page with rich-text span decorations (bold, underline,
+    /// dashed underline, highlight band) and inline image slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rich_text_page(
+        &mut self,
+        source: Arc<str>,
+        page: LaidOutPage,
+        config: LayoutConfig,
+        font: FontFamily,
+        color: Gray,
+        bg: Option<Gray>,
+        spans: Arc<[RichTextSpan]>,
+        inline_images: Arc<[InlineImageSlot]>,
+        layout: LayoutStyle,
+    ) -> NodeId {
         let payload_idx = self.arena.text_pages.len() as u32;
         self.arena.text_pages.push(TextPagePayload {
             source,
@@ -395,6 +486,8 @@ impl<'a, A> Ui<'a, A> {
             font,
             color,
             bg,
+            spans,
+            inline_images,
         });
         self.arena.push_node(
             self.current_parent(),

@@ -120,6 +120,70 @@ impl SharedAssetStore {
         self.min_free_bytes
     }
 
+    /// Look up an already-installed versioned asset matching
+    /// `<root>/<subdir>/<sanitized_stem>.<16hex>.<ext>` without hashing,
+    /// repacking, or writing to disk.
+    ///
+    /// Returns the newest matching non-empty regular non-symlink file path, or
+    /// `Ok(None)` when the directory or matching asset does not exist.
+    pub fn find_existing(
+        &self,
+        subdir: &str,
+        stem: &str,
+        ext: &str,
+    ) -> io::Result<Option<PathBuf>> {
+        validate_root_path(&self.root)?;
+        validate_segment(subdir, "subdir")?;
+        let sanitized_stem = sanitize_stem(stem)?;
+        validate_extension(ext)?;
+
+        reject_symlinks_in_existing_path(&self.root)?;
+        let subdir_path = self.root.join(subdir);
+        match fs::symlink_metadata(&subdir_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "shared store subdirectory must be a real directory: {}",
+                            subdir_path.display()
+                        ),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        }
+
+        let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+        for entry_res in fs::read_dir(&subdir_path)? {
+            let entry = entry_res?;
+            let os_name = entry.file_name();
+            let Some(file_name) = os_name.to_str() else {
+                continue;
+            };
+            if !is_versioned_asset_name(file_name, &sanitized_stem, ext) {
+                continue;
+            }
+            let entry_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&entry_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let is_newer = match &best {
+                None => true,
+                Some((best_t, best_p)) => (mtime, &entry_path) > (*best_t, best_p),
+            };
+            if is_newer {
+                best = Some((mtime, entry_path));
+            }
+        }
+        Ok(best.map(|(_, path)| path))
+    }
+
     /// Ensure a font is installed under `<root>/fonts/<sanitized_stem>.<hash16>.otf`.
     ///
     /// When `raw_bytes` starts with `b"OTTO"`, the font is repacked via

@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kindle_hw::refresh::PhysicalRect;
 use kindle_hw::refresh_policy::{
@@ -16,10 +16,35 @@ use crate::diff::{DamagePlan, DamageRegion, TileDiffer, rects_overlap};
 use crate::display_list::DisplayList;
 use crate::font::FontRegistry;
 use crate::input::{Gesture, GestureRecognizer, TouchEvent};
-use crate::layout::{compute_layout, hit_test};
+use crate::layout::{compute_layout, hit_test, is_blocked_by_modal};
 use crate::surface::{PhysicalSurface, Rotation, SurfaceGeometry};
 use crate::theme::ThemeMetrics;
 use crate::types::{PressStyle, RefreshIntent};
+
+/// Timer scheduling command emitted by [`AppContext`] and drained by the host
+/// event loop (`EventLoopCore`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TimerCommand<A> {
+    Schedule {
+        id: u64,
+        delay: Duration,
+        action: A,
+    },
+    Cancel {
+        id: u64,
+    },
+}
+
+enum RuntimeCommand<A> {
+    SetDarkMode(bool),
+    SetRefreshPolicy(RefreshPolicyConfig),
+    SetFonts(FontRegistry),
+    SetFrontlight {
+        brightness: Option<u8>,
+        warmth: Option<u8>,
+    },
+    Timer(TimerCommand<A>),
+}
 
 /// Context passed into [`EinkApp::update`] and [`EinkApp::on_gesture`].
 pub struct AppContext<A> {
@@ -27,6 +52,7 @@ pub struct AppContext<A> {
     refresh_intent: RefreshIntent,
     should_quit: bool,
     queued_actions: VecDeque<A>,
+    commands: Vec<RuntimeCommand<A>>,
 }
 
 impl<A> AppContext<A> {
@@ -36,6 +62,7 @@ impl<A> AppContext<A> {
             refresh_intent: RefreshIntent::Auto,
             should_quit: false,
             queued_actions: VecDeque::new(),
+            commands: Vec::new(),
         }
     }
 
@@ -68,6 +95,49 @@ impl<A> AppContext<A> {
     #[inline]
     pub fn dispatch(&mut self, action: A) {
         self.queued_actions.push_back(action);
+    }
+
+    /// Toggle dark surface mode and hardware EPDC night mode (applied before
+    /// the frame rendered for this turn).
+    pub fn set_dark_mode(&mut self, enabled: bool) {
+        self.theme =
+            ThemeMetrics::for_profile_oriented(self.theme.profile, self.theme.landscape, enabled);
+        self.commands.push(RuntimeCommand::SetDarkMode(enabled));
+    }
+
+    /// Update the runtime's E-ink [`RefreshPolicyConfig`].
+    pub fn set_refresh_policy(&mut self, policy: RefreshPolicyConfig) {
+        self.commands.push(RuntimeCommand::SetRefreshPolicy(policy));
+    }
+
+    /// Swap the runtime's active [`FontRegistry`].
+    pub fn set_fonts(&mut self, fonts: FontRegistry) {
+        self.commands.push(RuntimeCommand::SetFonts(fonts));
+    }
+
+    /// Request a frontlight brightness (`0..=24`) and/or warmth (`0..=24`) update
+    /// for the host event loop to forward asynchronously to `FrontlightControl`.
+    pub fn set_frontlight(&mut self, brightness: Option<u8>, warmth: Option<u8>) {
+        self.commands.push(RuntimeCommand::SetFrontlight {
+            brightness,
+            warmth,
+        });
+    }
+
+    /// Schedule (or reschedule) a named one-shot timer firing `action` after `delay`.
+    pub fn schedule_timer(&mut self, id: u64, delay: Duration, action: A) {
+        self.commands
+            .push(RuntimeCommand::Timer(TimerCommand::Schedule {
+                id,
+                delay,
+                action,
+            }));
+    }
+
+    /// Cancel a previously scheduled named timer by `id`.
+    pub fn cancel_timer(&mut self, id: u64) {
+        self.commands
+            .push(RuntimeCommand::Timer(TimerCommand::Cancel { id }));
     }
 
     #[inline]
@@ -107,6 +177,10 @@ pub trait DisplayBackend {
     fn set_rotation(&mut self, _rotation: Rotation) {}
     /// Update hardware grayscale polarity (`Y8` vs `Y8INV`) when signaled by supervisor.
     fn set_inverted_gray8(&mut self, _inverted: bool) {}
+    /// Toggle hardware EPDC night mode (`Y8` <-> `Y8INV` + night-mode waveforms).
+    fn set_hardware_night_mode(&mut self, _enabled: bool) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Fixed capacity of concurrent in-flight EPDC updates tracked by [`InFlightTracker`].
@@ -268,6 +342,8 @@ pub struct EinkRuntime<App: EinkApp, B: DisplayBackend> {
     frame_count: u64,
     active_press_node: Option<u32>,
     should_quit: bool,
+    pending_frontlight: Vec<(Option<u8>, Option<u8>)>,
+    pending_timers: Vec<TimerCommand<App::Action>>,
 }
 
 impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
@@ -288,6 +364,8 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
             frame_count: 0,
             active_press_node: None,
             should_quit: false,
+            pending_frontlight: Vec::new(),
+            pending_timers: Vec::new(),
         }
     }
 
@@ -341,6 +419,35 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
         self.differ.reset();
     }
 
+    /// Toggle dark mode while preserving active device profile and orientation,
+    /// forwarding hardware night-mode transition to the backend and invalidating
+    /// the tile diff baseline.
+    pub fn set_dark_mode(&mut self, dark: bool) {
+        self.theme =
+            ThemeMetrics::for_profile_oriented(self.theme.profile, self.theme.landscape, dark);
+        let _ = self.backend.set_hardware_night_mode(dark);
+        self.differ.reset();
+    }
+
+    /// Replace the active [`FontRegistry`] and invalidate the tile cache so
+    /// subsequent frames repaint with the new faces.
+    pub fn set_fonts(&mut self, fonts: FontRegistry) {
+        self.fonts = fonts;
+        self.differ.reset();
+    }
+
+    /// Drain buffered frontlight `(brightness, warmth)` requests emitted by
+    /// [`AppContext::set_frontlight`].
+    pub fn take_frontlight_requests(&mut self) -> Vec<(Option<u8>, Option<u8>)> {
+        std::mem::take(&mut self.pending_frontlight)
+    }
+
+    /// Drain buffered [`TimerCommand`]s emitted by [`AppContext::schedule_timer`]
+    /// and [`AppContext::cancel_timer`].
+    pub fn take_timer_commands(&mut self) -> Vec<TimerCommand<App::Action>> {
+        std::mem::take(&mut self.pending_timers)
+    }
+
     #[inline]
     pub fn refresh_scheduler(&self) -> &RefreshScheduler {
         &self.refresh_scheduler
@@ -351,8 +458,24 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
         &mut self.refresh_scheduler
     }
 
-    pub fn set_refresh_policy(&mut self, config: RefreshPolicyConfig) {
-        self.refresh_scheduler = RefreshScheduler::new(config);
+    pub fn set_refresh_policy(&mut self, policy: RefreshPolicyConfig) {
+        self.refresh_scheduler = RefreshScheduler::new(policy);
+    }
+
+    fn apply_context_commands(&mut self, ctx: &mut AppContext<App::Action>) {
+        for cmd in ctx.commands.drain(..) {
+            match cmd {
+                RuntimeCommand::SetDarkMode(dark) => self.set_dark_mode(dark),
+                RuntimeCommand::SetRefreshPolicy(policy) => self.set_refresh_policy(policy),
+                RuntimeCommand::SetFonts(fonts) => self.set_fonts(fonts),
+                RuntimeCommand::SetFrontlight { brightness, warmth } => {
+                    self.pending_frontlight.push((brightness, warmth));
+                }
+                RuntimeCommand::Timer(tc) => {
+                    self.pending_timers.push(tc);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -480,6 +603,7 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
         while let Some(queued) = ctx.queued_actions.pop_front() {
             self.app.update(queued, &mut ctx);
         }
+        self.apply_context_commands(&mut ctx);
         if ctx.should_quit {
             self.should_quit = true;
         }
@@ -519,17 +643,52 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
                 if let Some((_, hb)) = hit_test(&self.arena, x, y) {
                     let action = hb.action.clone();
                     self.app.update(action, &mut ctx);
-                } else {
+                } else if !is_blocked_by_modal(&self.arena, x, y) {
                     self.app.on_gesture(gesture, &mut ctx);
                 }
             }
-            Gesture::LongPress { .. } | Gesture::Swipe { .. } => {
-                self.app.on_gesture(gesture, &mut ctx);
+            Gesture::LongPress { x, y } => {
+                if !is_blocked_by_modal(&self.arena, x, y) {
+                    self.app.on_gesture(gesture, &mut ctx);
+                }
+            }
+            Gesture::Swipe {
+                start_x, start_y, ..
+            } => {
+                if !is_blocked_by_modal(&self.arena, start_x, start_y) {
+                    self.app.on_gesture(gesture, &mut ctx);
+                }
+            }
+            Gesture::DragStart { x, y } => {
+                if !is_blocked_by_modal(&self.arena, x, y) {
+                    self.app.on_gesture(gesture, &mut ctx);
+                }
+            }
+            Gesture::DragMove {
+                start: (start_x, start_y),
+                ..
+            }
+            | Gesture::DragEnd {
+                start: (start_x, start_y),
+                ..
+            } => {
+                if !is_blocked_by_modal(&self.arena, start_x, start_y) {
+                    self.app.on_gesture(gesture, &mut ctx);
+                }
+            }
+            Gesture::Pinch {
+                center: (center_x, center_y),
+                ..
+            } => {
+                if !is_blocked_by_modal(&self.arena, center_x, center_y) {
+                    self.app.on_gesture(gesture, &mut ctx);
+                }
             }
         }
         while let Some(queued) = ctx.queued_actions.pop_front() {
             self.app.update(queued, &mut ctx);
         }
+        self.apply_context_commands(&mut ctx);
         if ctx.should_quit {
             self.should_quit = true;
         }
@@ -557,7 +716,7 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
 #[cfg(target_os = "linux")]
 mod linux_fb {
     use std::fs::{File, OpenOptions};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt;
     use std::ptr;
 
@@ -568,8 +727,10 @@ mod linux_fb {
         UPDATE_MODE_FULL, UPDATE_MODE_PARTIAL, UpdateMarkerData, UpdateRect, UpdateRequest,
         UpdateRequestMtk, UpdateRequestRex, UpdateRequestZelda, WAVEFORM_MODE_AUTO,
     };
+    use kindle_hw::epdc::night_mode::{LinuxFbModeIo, ModeIo, NightModeConfig, NightModeState};
     use kindle_hw::epdc::{
-        EpdcAbi, NativeFramebufferObservation, UpdateMarkers, probe_native_framebuffer,
+        EpdcAbi, NativeFramebufferObservation, UpdateMarkers, all_binary_bytes, encode_native_gray,
+        probe_native_framebuffer_fd,
     };
     use kindle_hw::refresh::RefreshWaveform;
 
@@ -587,6 +748,7 @@ mod linux_fb {
         scale_factor: u32,
         abi: Option<EpdcAbi>,
         night_mode_hw: bool,
+        night_mode_state: Option<NightModeState>,
         markers: UpdateMarkers,
         in_flight: InFlightTracker,
     }
@@ -595,18 +757,31 @@ mod linux_fb {
         /// Open `/dev/fb0`, verify framebuffer layout stability, and mmap the
         /// visible scanout buffer.
         pub fn open(scale_factor: u32) -> io::Result<Self> {
-            let obs = probe_native_framebuffer()?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open("/dev/fb0")?;
+            Self::init_from_file(file, scale_factor)
+        }
+
+        /// Adopt a pre-opened `/dev/fb0` descriptor (e.g. passed via `SCM_RIGHTS`
+        /// over `KIPC` v2), verify framebuffer layout stability, and mmap the
+        /// visible scanout buffer.
+        pub fn from_fd(fd: OwnedFd, scale_factor: u32) -> io::Result<Self> {
+            let file = File::from(fd);
+            Self::init_from_file(file, scale_factor)
+        }
+
+        fn init_from_file(file: File, scale_factor: u32) -> io::Result<Self> {
+            let fd = file.as_raw_fd();
+            let obs = probe_native_framebuffer_fd(fd)?;
             if obs.bits_per_pixel != 8 {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "KindleFbBackend requires an 8-bit grayscale framebuffer",
                 ));
             }
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-                .open("/dev/fb0")?;
 
             let map_len = (obs.line_length as usize)
                 .checked_mul(obs.yres as usize)
@@ -619,7 +794,7 @@ mod linux_fb {
                     map_len,
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_SHARED,
-                    file.as_raw_fd(),
+                    fd,
                     0,
                 )
             };
@@ -627,16 +802,25 @@ mod linux_fb {
                 return Err(io::Error::last_os_error());
             }
 
+            // Initialize shadow buffer to white paper (`0xFF` on Y8, `0x00` on Y8INV)
+            // so partial frame-0 renders never leak black bars onto the panel.
+            let white_byte = encode_native_gray(0xFF, obs.inverted_gray8);
+            let night_mode_state = LinuxFbModeIo::new(fd)
+                .read()
+                .ok()
+                .map(|snap| NightModeState::new(snap, NightModeConfig::HardwareIfSupported));
+
             Ok(Self {
                 file,
                 ptr: mapped.cast::<u8>(),
                 map_len,
-                shadow: vec![0u8; map_len],
+                shadow: vec![white_byte; map_len],
                 obs,
                 rotation: Rotation::from_fb_rotate(obs.rotation),
                 scale_factor: scale_factor.max(1),
                 abi: None,
                 night_mode_hw: false,
+                night_mode_state,
                 markers: UpdateMarkers::default(),
                 in_flight: InFlightTracker::new(),
             })
@@ -650,8 +834,47 @@ mod linux_fb {
             self.night_mode_hw = enabled;
         }
 
+        /// Toggle hardware EPDC night mode using [`NightModeState`] (automatically
+        /// restoring the pre-launch stock kernel grayscale mode on [`Drop`]).
+        pub fn set_hardware_night_mode(&mut self, enabled: bool) -> io::Result<()> {
+            if let Some(state) = self.night_mode_state.as_mut() {
+                let mut mode_io = LinuxFbModeIo::new(self.file.as_raw_fd());
+                let _ = state.apply(&mut mode_io, enabled)?;
+                let new_inverted = state.observed_kernel_inverse();
+                if self.obs.inverted_gray8 != new_inverted {
+                    for b in &mut self.shadow {
+                        *b = !*b;
+                    }
+                    self.obs.inverted_gray8 = new_inverted;
+                }
+                self.night_mode_hw = state.hardware_inverse();
+            } else {
+                self.night_mode_hw = enabled;
+            }
+            Ok(())
+        }
+
         pub fn set_rotation(&mut self, rotation: Rotation) {
             self.rotation = rotation;
+        }
+
+        fn is_fb_rect_binary(&self, fb_rect: PhysicalRect) -> bool {
+            let stride = self.obs.line_length as usize;
+            let fx0 = fb_rect.x.max(0) as usize;
+            let fy0 = fb_rect.y.max(0) as usize;
+            let fw = fb_rect.width as usize;
+            let fh = fb_rect.height as usize;
+            if fx0 == 0 && fw == stride && (fy0 + fh) * stride <= self.map_len {
+                return all_binary_bytes(&self.shadow[fy0 * stride..(fy0 + fh) * stride]);
+            }
+            for row in fy0..(fy0 + fh) {
+                let off = row * stride + fx0;
+                let end = off + fw;
+                if end <= self.map_len && !all_binary_bytes(&self.shadow[off..end]) {
+                    return false;
+                }
+            }
+            true
         }
 
         fn wait_marker_ioctl(fd: libc::c_int, marker: u32) -> io::Result<()> {
@@ -698,13 +921,31 @@ mod linux_fb {
             }
         }
 
-        fn present_region(&mut self, region: &DamageRegion) -> io::Result<()> {
+        fn present_region(
+            &mut self,
+            region: &DamageRegion,
+            force_monochrome: bool,
+        ) -> io::Result<()> {
             let fb_rect = {
                 let surface = self.surface_mut();
                 surface.map_rect_to_fb(region.rect)
             };
             if fb_rect.width == 0 || fb_rect.height == 0 {
                 return Ok(());
+            }
+
+            // Hardware binary-DU safety guard: non-`force_monochrome` `DU`
+            // updates containing grayscale pixels are upgraded to `GL16` so
+            // anti-aliased UI/covers never suffer binary thresholding artifacts.
+            let mut effective = *region;
+            if effective.waveform == RefreshWaveform::Du
+                && !force_monochrome
+                && !self.is_fb_rect_binary(fb_rect)
+            {
+                effective.waveform = RefreshWaveform::Gl16;
+                if effective.class == SurfaceClass::Binary {
+                    effective.class = SurfaceClass::UiGray;
+                }
             }
 
             let fd = self.file.as_raw_fd();
@@ -726,7 +967,7 @@ mod linux_fb {
                     rotation,
                     night_mode_hw,
                     fb_rect,
-                    region,
+                    &effective,
                     marker,
                 )
             })?;
@@ -912,8 +1153,12 @@ mod linux_fb {
 
     impl Drop for KindleFbBackend {
         fn drop(&mut self) {
+            if let Some(state) = self.night_mode_state.as_mut() {
+                let mut mode_io = LinuxFbModeIo::new(self.file.as_raw_fd());
+                let _ = state.restore_original(&mut mode_io);
+            }
             if !self.ptr.is_null() && self.map_len > 0 {
-                // SAFETY: Paired with `libc::mmap` in `KindleFbBackend::open`.
+                // SAFETY: Paired with `libc::mmap` in `KindleFbBackend::init_from_file`.
                 unsafe {
                     let _ = libc::munmap(self.ptr.cast(), self.map_len);
                 }
@@ -945,14 +1190,14 @@ mod linux_fb {
         }
 
         fn present(&mut self, plan: &DamagePlan) -> io::Result<()> {
-            for region in plan.active_regions() {
-                self.present_region(region)?;
+            for (idx, region) in plan.active_regions().iter().enumerate() {
+                self.present_region(region, plan.region_force_monochrome(idx))?;
             }
             Ok(())
         }
 
         fn present_direct_region(&mut self, region: &DamageRegion) -> io::Result<()> {
-            self.present_region(region)
+            self.present_region(region, false)
         }
 
         fn wait_for_complete(&mut self) -> io::Result<()> {
@@ -966,7 +1211,16 @@ mod linux_fb {
         }
 
         fn set_inverted_gray8(&mut self, inverted: bool) {
-            self.obs.inverted_gray8 = inverted;
+            if self.obs.inverted_gray8 != inverted {
+                for b in &mut self.shadow {
+                    *b = !*b;
+                }
+                self.obs.inverted_gray8 = inverted;
+            }
+        }
+
+        fn set_hardware_night_mode(&mut self, enabled: bool) -> io::Result<()> {
+            KindleFbBackend::set_hardware_night_mode(self, enabled)
         }
     }
 }
@@ -1125,5 +1379,74 @@ mod tests {
 
         tracker.clear();
         assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn app_context_runtime_commands_apply_dark_mode_policy_fonts_and_buffer_loop_cmds() {
+        use crate::headless::HeadlessBackend;
+        use crate::types::{BoxStyle, LayoutStyle};
+        use kindle_hw::profile::DeviceProfile;
+
+        #[derive(Clone, Debug, Eq, PartialEq)]
+        enum Act {
+            ApplyAll,
+            TimerFired,
+        }
+
+        struct CmdApp {
+            gestures: usize,
+        }
+
+        impl EinkApp for CmdApp {
+            type Action = Act;
+            fn update(&mut self, action: Act, ctx: &mut AppContext<Act>) {
+                if action == Act::ApplyAll {
+                    ctx.set_dark_mode(true);
+                    assert!(ctx.theme().dark_surface);
+                    let mut policy = RefreshPolicyConfig::default();
+                    policy.preset = RefreshPreset::Fast;
+                    ctx.set_refresh_policy(policy);
+                    ctx.set_fonts(FontRegistry::new_fallback());
+                    ctx.set_frontlight(Some(14), Some(8));
+                    ctx.schedule_timer(7, Duration::from_secs(3), Act::TimerFired);
+                    ctx.cancel_timer(99);
+                }
+            }
+            fn view(&self, ui: &mut Ui<'_, Act>) {
+                let t = *ui.theme();
+                ui.modal_barrier(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), None, |_| {});
+            }
+            fn on_gesture(&mut self, _gesture: Gesture, _ctx: &mut AppContext<Act>) {
+                self.gestures += 1;
+            }
+        }
+
+        let backend = HeadlessBackend::new_kpw6();
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
+        let mut rt = EinkRuntime::new(CmdApp { gestures: 0 }, backend, theme);
+        let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+        assert!(!rt.theme().dark_surface);
+
+        let _ = rt.dispatch(Act::ApplyAll).unwrap();
+        assert!(rt.theme().dark_surface);
+        assert_eq!(rt.refresh_scheduler().config().preset, RefreshPreset::Fast);
+        assert_eq!(rt.take_frontlight_requests(), vec![(Some(14), Some(8))]);
+        assert!(rt.take_frontlight_requests().is_empty());
+        assert_eq!(
+            rt.take_timer_commands(),
+            vec![
+                TimerCommand::Schedule {
+                    id: 7,
+                    delay: Duration::from_secs(3),
+                    action: Act::TimerFired,
+                },
+                TimerCommand::Cancel { id: 99 },
+            ]
+        );
+        assert!(rt.take_timer_commands().is_empty());
+
+        // Modal barrier swallows background tap gesture (must not invoke `on_gesture`).
+        let _ = rt.tap(100, 100).unwrap();
+        assert_eq!(rt.app().gestures, 0);
     }
 }

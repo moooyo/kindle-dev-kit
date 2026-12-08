@@ -57,6 +57,16 @@ int main(int argc, char **argv) {
             cfg.touch_dev_path = argv[++i];
         } else if (strcmp(argv[i], "--stylus-path") == 0 && i + 1 < argc) {
             cfg.stylus_dev_path = argv[++i];
+        } else if (strcmp(argv[i], "--dev-input-root") == 0 && i + 1 < argc) {
+            cfg.dev_input_root = argv[++i];
+        } else if (strcmp(argv[i], "--sysfs-input-root") == 0 && i + 1 < argc) {
+            cfg.sysfs_input_root = argv[++i];
+        } else if (strcmp(argv[i], "--log-fifo") == 0 && i + 1 < argc) {
+            cfg.log_fifo_path = argv[++i];
+        } else if (strcmp(argv[i], "--log-file") == 0 && i + 1 < argc) {
+            cfg.log_file_path = argv[++i];
+        } else if (strcmp(argv[i], "--log-max-bytes") == 0 && i + 1 < argc) {
+            cfg.log_max_bytes = (size_t)strtoull(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--") == 0) {
             for (int j = i + 1; j < argc && app_argc + 1 < 16; ++j) {
                 app_argv_buf[app_argc++] = argv[j];

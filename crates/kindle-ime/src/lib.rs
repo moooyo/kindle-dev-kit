@@ -6,12 +6,19 @@
 //! decompressed from `.tsv.gz`) so startup page faults stay zero until the user
 //! actually types ASCII Pinyin letters.
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::Path;
 
 pub const DEFAULT_PAGE_SIZE: usize = 8;
 pub const MAX_COMPOSITION: usize = 64;
 pub const MAX_CANDIDATES: usize = 128;
+pub const DEFAULT_SHARED_DICTIONARY_PATH: &str = "/var/local/kindle-shared/pinyin/dictionary.tsv";
+/// Maximum dictionary file size loaded by [`Dictionary::from_file`] (32 MiB).
+pub const MAX_DICTIONARY_FILE_BYTES: usize = 32 * 1024 * 1024;
 const BEAM_WIDTH: usize = 12;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -73,56 +80,271 @@ pub struct Candidate {
     pub spelling: String,
 }
 
-#[derive(Clone, Copy)]
+/// Error returned when parsing a raw byte buffer into a [`Dictionary`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DictionaryError {
+    InvalidUtf8(std::str::Utf8Error),
+    TooLarge,
+}
+
+impl fmt::Display for DictionaryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidUtf8(err) => write!(f, "dictionary payload is not valid UTF-8: {err}"),
+            Self::TooLarge => f.write_str("dictionary payload exceeds maximum supported byte size"),
+        }
+    }
+}
+
+impl std::error::Error for DictionaryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidUtf8(err) => Some(err),
+            Self::TooLarge => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct Entry {
-    text: &'static str,
+    text_start: u32,
+    text_len: u32,
     rank: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct KeyGroup {
+    key_start: u32,
+    key_len: u32,
+    entry_start: u32,
+    entry_len: u32,
+}
+
 /// Offline TSV Pinyin dictionary (`pinyin\ttext\trank` per line).
+///
+/// Backed by a single [`Cow<'static, str>`] buffer and flat offset tables so
+/// dictionaries can be borrowed statically with zero copies or loaded
+/// dynamically from shared disk paths without `Box::leak` or per-entry heap
+/// allocations.
+#[derive(Clone, Debug)]
 pub struct Dictionary {
-    exact: HashMap<&'static str, Vec<Entry>>,
-    keys: Vec<&'static str>,
+    backing: Cow<'static, str>,
+    groups: Vec<KeyGroup>,
+    entries: Vec<Entry>,
     max_key_length: usize,
 }
 
+impl Default for Dictionary {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
 impl Dictionary {
-    /// Parse a static UTF-8 TSV dictionary (`key\ttext\trank`).
-    /// Invalid or non-ASCII-lowercase lines are skipped safely.
-    pub fn from_tsv(tsv: &'static str) -> Self {
-        let mut exact: HashMap<&'static str, Vec<Entry>> = HashMap::new();
-        let mut max_key_length = 1;
-        for line in tsv.lines() {
-            let mut fields = line.split('\t');
-            let (Some(key), Some(text), Some(rank)) = (fields.next(), fields.next(), fields.next())
-            else {
-                continue;
-            };
-            if key.is_empty() || text.is_empty() || !key.bytes().all(|c| c.is_ascii_lowercase()) {
-                continue;
-            }
-            let Ok(rank) = rank.parse::<u32>() else {
-                continue;
-            };
-            max_key_length = max_key_length.max(key.len());
-            exact.entry(key).or_default().push(Entry { text, rank });
-        }
-        for entries in exact.values_mut() {
-            entries.sort_by_key(|entry| entry.rank);
-            entries.dedup_by_key(|entry| entry.text);
-        }
-        let mut keys: Vec<_> = exact.keys().copied().collect();
-        keys.sort_unstable();
+    /// Construct an empty dictionary containing zero entries.
+    pub const fn empty() -> Self {
         Self {
-            exact,
-            keys,
+            backing: Cow::Borrowed(""),
+            groups: Vec::new(),
+            entries: Vec::new(),
+            max_key_length: 1,
+        }
+    }
+
+    /// Parse a UTF-8 TSV dictionary (`key\ttext\trank`) from either a static
+    /// string or a dynamically loaded buffer without leaking memory.
+    /// Invalid or non-ASCII-lowercase lines are skipped safely.
+    pub fn from_tsv(tsv: &str) -> Self {
+        Self::from_cow(Cow::Owned(tsv.to_owned()))
+    }
+
+    /// Parse a `'static` UTF-8 TSV dictionary without copying the backing text.
+    pub fn from_static_tsv(tsv: &'static str) -> Self {
+        Self::from_cow(Cow::Borrowed(tsv))
+    }
+
+    /// Parse a UTF-8 TSV dictionary backed by an owned or static [`Cow`].
+    pub fn from_cow(tsv: Cow<'static, str>) -> Self {
+        if tsv.len() > u32::MAX as usize {
+            return Self::empty();
+        }
+        let (groups, entries, max_key_length) = {
+            let raw = tsv.as_ref();
+            let bytes = raw.as_bytes();
+            let mut cursor = if raw.starts_with('\u{feff}') {
+                '\u{feff}'.len_utf8()
+            } else {
+                0
+            };
+            let mut rows: Vec<(u32, u32, Entry)> = Vec::new();
+            let mut max_key_length = 1usize;
+
+            while cursor < bytes.len() {
+                let line_start = cursor;
+                while cursor < bytes.len() && bytes[cursor] != b'\n' {
+                    cursor += 1;
+                }
+                let mut line_end = cursor;
+                if line_end > line_start && bytes[line_end - 1] == b'\r' {
+                    line_end -= 1;
+                }
+                if cursor < bytes.len() && bytes[cursor] == b'\n' {
+                    cursor += 1;
+                }
+                let line = &raw[line_start..line_end];
+                let Some(tab1) = line.find('\t') else {
+                    continue;
+                };
+                let rest1 = &line[tab1 + 1..];
+                let Some(tab2) = rest1.find('\t') else {
+                    continue;
+                };
+                let key_start = line_start;
+                let key_len = tab1;
+                let text_start = line_start + tab1 + 1;
+                let text_len = tab2;
+                let rank_field = rest1[tab2 + 1..].split('\t').next().unwrap_or("");
+                let key = &raw[key_start..key_start + key_len];
+                let text = &raw[text_start..text_start + text_len];
+                if key.is_empty()
+                    || text.is_empty()
+                    || !key.bytes().all(|c| c.is_ascii_lowercase())
+                {
+                    continue;
+                }
+                let Ok(rank) = rank_field.parse::<u32>() else {
+                    continue;
+                };
+                max_key_length = max_key_length.max(key_len);
+                rows.push((
+                    key_start as u32,
+                    key_len as u32,
+                    Entry {
+                        text_start: text_start as u32,
+                        text_len: text_len as u32,
+                        rank,
+                    },
+                ));
+            }
+
+            rows.sort_by(|left, right| {
+                let l_key = &raw[left.0 as usize..left.0 as usize + left.1 as usize];
+                let r_key = &raw[right.0 as usize..right.0 as usize + right.1 as usize];
+                l_key.cmp(r_key).then_with(|| left.2.rank.cmp(&right.2.rank))
+            });
+
+            let mut groups: Vec<KeyGroup> = Vec::new();
+            let mut entries: Vec<Entry> = Vec::with_capacity(rows.len());
+            let mut seen_texts: HashSet<&str> = HashSet::new();
+            let mut idx = 0usize;
+            while idx < rows.len() {
+                let (key_start, key_len, _) = rows[idx];
+                let key = &raw[key_start as usize..key_start as usize + key_len as usize];
+                let entry_start = entries.len() as u32;
+                seen_texts.clear();
+                while idx < rows.len() {
+                    let (cur_start, cur_len, entry) = rows[idx];
+                    let cur_key = &raw[cur_start as usize..cur_start as usize + cur_len as usize];
+                    if cur_key != key {
+                        break;
+                    }
+                    let text = &raw[entry.text_start as usize
+                        ..entry.text_start as usize + entry.text_len as usize];
+                    if seen_texts.insert(text) {
+                        entries.push(entry);
+                    }
+                    idx += 1;
+                }
+                let entry_len = (entries.len() as u32) - entry_start;
+                groups.push(KeyGroup {
+                    key_start,
+                    key_len,
+                    entry_start,
+                    entry_len,
+                });
+            }
+            (groups, entries, max_key_length)
+        };
+
+        Self {
+            backing: tsv,
+            groups,
+            entries,
             max_key_length,
         }
     }
 
+    /// Parse a UTF-8 TSV dictionary from raw bytes without leaking memory.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, DictionaryError> {
+        if bytes.len() > u32::MAX as usize {
+            return Err(DictionaryError::TooLarge);
+        }
+        let text = std::str::from_utf8(bytes).map_err(DictionaryError::InvalidUtf8)?;
+        Ok(Self::from_tsv(text))
+    }
+
+    /// Load a UTF-8 TSV dictionary from disk (capped at [`MAX_DICTIONARY_FILE_BYTES`]).
+    pub fn from_file(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let mut buf = Vec::new();
+        file.take((MAX_DICTIONARY_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_DICTIONARY_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dictionary file exceeds MAX_DICTIONARY_FILE_BYTES",
+            ));
+        }
+        let text = String::from_utf8(buf).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("dictionary file is not valid UTF-8: {err}"),
+            )
+        })?;
+        Ok(Self::from_cow(Cow::Owned(text)))
+    }
+
+    /// Load the first readable, non-empty shared dictionary from `shared_paths`
+    /// (for example `/var/local/kindle-shared/pinyin/dictionary.tsv`), falling
+    /// back to `fallback_tsv` or an empty dictionary if none are available.
+    pub fn load_shared_or_embedded(shared_paths: &[&Path], fallback_tsv: Option<&str>) -> Self {
+        for path in shared_paths {
+            if let Ok(dict) = Self::from_file(path)
+                && !dict.is_empty()
+            {
+                return dict;
+            }
+        }
+        fallback_tsv.map(Self::from_tsv).unwrap_or_else(Self::empty)
+    }
+
     /// Number of distinct Pinyin keys loaded in this dictionary.
     pub fn key_count(&self) -> usize {
-        self.exact.len()
+        self.groups.len()
+    }
+
+    /// Returns `true` when this dictionary contains no Pinyin keys.
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
+
+    #[inline]
+    fn slice(&self, start: u32, len: u32) -> &str {
+        let s = start as usize;
+        let e = s + (len as usize);
+        &self.backing[s..e]
+    }
+
+    #[inline]
+    fn exact_entries(&self, key: &str) -> Option<&[Entry]> {
+        let idx = self
+            .groups
+            .binary_search_by(|group| self.slice(group.key_start, group.key_len).cmp(key))
+            .ok()?;
+        let group = self.groups[idx];
+        let start = group.entry_start as usize;
+        let end = start + (group.entry_len as usize);
+        Some(&self.entries[start..end])
     }
 
     /// Compute ranked offline candidates using exact lookup, 12-wide beam-search
@@ -138,10 +360,10 @@ impl Dictionary {
             return Vec::new();
         }
         let mut results: Vec<RankedCandidate> = Vec::new();
-        if let Some(entries) = self.exact.get(normalized.as_str()) {
+        if let Some(entries) = self.exact_entries(normalized.as_str()) {
             for entry in entries.iter().take(MAX_CANDIDATES) {
                 results.push(RankedCandidate::new(
-                    entry.text.to_owned(),
+                    self.slice(entry.text_start, entry.text_len).to_owned(),
                     normalized.len(),
                     0,
                     u64::from(entry.rank),
@@ -162,7 +384,7 @@ impl Dictionary {
             }
             let previous = beams[start].clone();
             for end in start + 1..=(start + self.max_key_length).min(normalized.len()) {
-                let Some(entries) = self.exact.get(&normalized[start..end]) else {
+                let Some(entries) = self.exact_entries(&normalized[start..end]) else {
                     continue;
                 };
                 for prefix in &previous {
@@ -173,7 +395,7 @@ impl Dictionary {
                         let score =
                             prefix.score + ((entry.rank as f64 + 1.0).log2() * 100.0) as u64 + 800;
                         let mut text = prefix.text.clone();
-                        text.push_str(entry.text);
+                        text.push_str(self.slice(entry.text_start, entry.text_len));
                         beams[end].push(Segment {
                             text,
                             score,
@@ -194,24 +416,30 @@ impl Dictionary {
         }
 
         // Prefix completion handles an unfinished final syllable offline.
-        let first = self.keys.partition_point(|key| *key < normalized.as_str());
-        let mut completions: Vec<(&str, Entry)> = self
-            .keys
+        let first = self
+            .groups
+            .partition_point(|group| self.slice(group.key_start, group.key_len) < normalized.as_str());
+        let mut completions: Vec<(&str, Entry)> = self.groups[first..]
             .iter()
-            .skip(first)
-            .take_while(|key| key.starts_with(&normalized))
-            .flat_map(|key| {
-                self.exact[*key]
+            .take_while(|group| {
+                self.slice(group.key_start, group.key_len)
+                    .starts_with(normalized.as_str())
+            })
+            .flat_map(|group| {
+                let key = self.slice(group.key_start, group.key_len);
+                let start = group.entry_start as usize;
+                let end = start + (group.entry_len as usize);
+                self.entries[start..end]
                     .iter()
                     .take(3)
-                    .map(move |entry| (*key, *entry))
+                    .map(move |entry| (key, *entry))
             })
             .collect();
         completions.sort_by_key(|(_, entry)| entry.rank);
         for (key, entry) in completions.into_iter().take(24) {
             if key != normalized {
                 results.push(RankedCandidate::new(
-                    entry.text.to_owned(),
+                    self.slice(entry.text_start, entry.text_len).to_owned(),
                     normalized.len(),
                     1,
                     u64::from(entry.rank) + 10_000,
@@ -221,10 +449,10 @@ impl Dictionary {
 
         // Leading words can be committed while the unconverted suffix stays editable.
         for end in (1..normalized.len()).rev() {
-            if let Some(entries) = self.exact.get(&normalized[..end]) {
+            if let Some(entries) = self.exact_entries(&normalized[..end]) {
                 for entry in entries.iter().take(8) {
                     results.push(RankedCandidate::new(
-                        entry.text.to_owned(),
+                        self.slice(entry.text_start, entry.text_len).to_owned(),
                         end,
                         2,
                         ((normalized.len() - end) as u64) * 100_000 + u64::from(entry.rank),
@@ -1145,5 +1373,78 @@ shujia\t书架\t2
         assert_eq!(ctrl.mode_str(), "numbers");
         ctrl.close();
         assert!(!ctrl.is_open());
+    }
+
+    #[test]
+    fn dictionary_loads_non_static_tsv_and_bytes_without_leaking() {
+        let dynamic = format!("\u{feff}ni\t你\t1\r\nni\t你\t5\r\nhao\t好\t2\r\nBAD\t忽略\t1\r\n");
+        let from_str = Dictionary::from_tsv(&dynamic);
+        assert_eq!(from_str.key_count(), 2);
+        assert!(!from_str.is_empty());
+        let candidates = from_str.suggestions("ni");
+        assert_eq!(candidates[0].text, "你");
+        assert_eq!(
+            candidates.iter().filter(|c| c.text == "你").count(),
+            1,
+            "duplicate entries per key must be deduplicated"
+        );
+
+        let from_bytes = Dictionary::from_bytes(dynamic.as_bytes()).expect("valid UTF-8 bytes");
+        assert_eq!(from_bytes.key_count(), 2);
+        assert_eq!(from_bytes.suggestions("hao")[0].text, "好");
+
+        let from_static = Dictionary::from_static_tsv(SAMPLE_TSV);
+        assert_eq!(from_static.key_count(), dict().key_count());
+        assert_eq!(
+            from_static.suggestions("zhongguo")[0].text,
+            dict().suggestions("zhongguo")[0].text
+        );
+
+        let bad_utf8 = Dictionary::from_bytes(&[0xff, 0xfe, 0x00]);
+        assert!(matches!(bad_utf8, Err(DictionaryError::InvalidUtf8(_))));
+    }
+
+    #[test]
+    fn dictionary_from_file_and_shared_fallback_work() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("kindle-ime-test-{}-{stamp}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let shared_path = dir.join("dictionary.tsv");
+        let empty_path = dir.join("empty.tsv");
+        let missing_path = dir.join("missing.tsv");
+        std::fs::write(&shared_path, "shujia\t书架\t1\n").expect("write shared dict");
+        std::fs::write(&empty_path, "invalid-line-without-tabs\n").expect("write empty dict");
+
+        let loaded = Dictionary::from_file(&shared_path).expect("load dict file");
+        assert_eq!(loaded.key_count(), 1);
+        assert_eq!(loaded.suggestions("shujia")[0].text, "书架");
+
+        // Shared path wins when readable and non-empty (skips missing and empty files).
+        let picked = Dictionary::load_shared_or_embedded(
+            &[missing_path.as_path(), empty_path.as_path(), shared_path.as_path()],
+            Some("fallback\t回退\t1\n"),
+        );
+        assert_eq!(picked.key_count(), 1);
+        assert_eq!(picked.suggestions("shujia")[0].text, "书架");
+
+        // Falls back to embedded TSV when all shared paths fail or are empty.
+        let fallback = Dictionary::load_shared_or_embedded(
+            &[missing_path.as_path(), empty_path.as_path()],
+            Some("shu\t书\t1\n"),
+        );
+        assert_eq!(fallback.key_count(), 1);
+        assert_eq!(fallback.suggestions("shu")[0].text, "书");
+
+        // Empty fallback produces an empty dictionary safely.
+        let none = Dictionary::load_shared_or_embedded(&[missing_path.as_path()], None);
+        assert!(none.is_empty());
+        assert_eq!(none.key_count(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

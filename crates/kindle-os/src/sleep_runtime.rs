@@ -1,106 +1,13 @@
-//! Unified sleep-cover presentation runtime and cooperative managed-sleep
-//! cycle coordinator shared across Kindle apps (`aidokuForKindle`,
-//! `bilicomics`, `weread`, and `legado-kindle`).
+//! Cooperative managed-sleep cycle coordinator shared across Kindle apps
+//! (`aidokuForKindle`, `bilicomics`, `weread`, and `legado-kindle`).
 //!
 //! Keeps all timeout, token-identity, and phase-transition invariants testable
-//! without opening `/dev/fb0`, signals, or launcher pipes.
+//! without opening `/dev/fb0`, signals, or supervisor sockets.
 
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_COVER_PRESENTATION_TIMEOUT: Duration = Duration::from_secs(5);
 pub const DEFAULT_SUSPEND_TIMEOUT: Duration = Duration::from_secs(7);
 pub const DEFAULT_RESUME_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CoverProgress {
-    /// Fall back to stock screensaver (no request, cancelled, or timed out).
-    Stock,
-    /// Cover frame was submitted or is still waiting on EPDC completion.
-    Pending,
-    /// Cover frame for this exact request completed after the given elapsed time.
-    Presented(Duration),
-}
-
-struct PendingCover<Request> {
-    request: Request,
-    token: u64,
-    started: Instant,
-}
-
-/// Token-bound yield-before-checkpoint state machine for sleep-cover frames.
-///
-/// Only a completion for the exact current `request` authorizes checkpoint
-/// acknowledgement; timeouts, absent requests, and renderer errors always
-/// clear pending state and return cleanly without claiming cover success.
-pub struct SleepCoverRuntime<Request> {
-    pending: Option<PendingCover<Request>>,
-    timeout: Duration,
-}
-
-impl<Request> Default for SleepCoverRuntime<Request> {
-    fn default() -> Self {
-        Self::with_timeout(DEFAULT_COVER_PRESENTATION_TIMEOUT)
-    }
-}
-
-impl<Request> SleepCoverRuntime<Request> {
-    pub const fn with_timeout(timeout: Duration) -> Self {
-        Self {
-            pending: None,
-            timeout,
-        }
-    }
-
-    pub fn cancel(&mut self) {
-        self.pending = None;
-    }
-
-    pub fn is_pending(&self) -> bool {
-        self.pending.is_some()
-    }
-}
-
-impl<Request: Eq> SleepCoverRuntime<Request> {
-    pub fn poll<E>(
-        &mut self,
-        request: Option<Request>,
-        now: Instant,
-        present: impl FnOnce() -> Result<u64, E>,
-        completed: impl FnOnce(u64) -> Result<bool, E>,
-    ) -> Result<CoverProgress, E> {
-        let Some(request) = request else {
-            self.cancel();
-            return Ok(CoverProgress::Stock);
-        };
-        if let Some(pending) = self.pending.as_ref().filter(|p| p.request == request) {
-            let elapsed = now.saturating_duration_since(pending.started);
-            if elapsed >= self.timeout {
-                self.cancel();
-                return Ok(CoverProgress::Stock);
-            }
-            match completed(pending.token) {
-                Ok(false) => Ok(CoverProgress::Pending),
-                Ok(true) => {
-                    self.cancel();
-                    Ok(CoverProgress::Presented(elapsed))
-                }
-                Err(err) => {
-                    self.cancel();
-                    Err(err)
-                }
-            }
-        } else {
-            self.cancel();
-            let token = present()?;
-            self.pending = Some(PendingCover {
-                request,
-                token,
-                started: now,
-            });
-            Ok(CoverProgress::Pending)
-        }
-    }
-}
 
 /// Cooperative launcher–app managed sleep phase.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -323,79 +230,6 @@ impl ManagedSleepCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
-
-    #[test]
-    fn sleep_cover_runtime_yields_checks_token_and_rejects_stale_or_timed_out() {
-        let mut rt = SleepCoverRuntime::default();
-        let t0 = Instant::now();
-        let checks = Cell::new(0);
-
-        let p1 = rt
-            .poll::<&str>(
-                Some(4),
-                t0,
-                || Ok(37),
-                |_| {
-                    checks.set(checks.get() + 1);
-                    Ok(true)
-                },
-            )
-            .unwrap();
-        assert_eq!(p1, CoverProgress::Pending);
-        assert_eq!(checks.get(), 0);
-
-        let p2 = rt
-            .poll::<&str>(
-                Some(4),
-                t0 + Duration::from_millis(80),
-                || panic!("must not re-present same request"),
-                |tok| {
-                    assert_eq!(tok, 37);
-                    Ok(false)
-                },
-            )
-            .unwrap();
-        assert_eq!(p2, CoverProgress::Pending);
-
-        let p3 = rt
-            .poll::<&str>(
-                Some(4),
-                t0 + Duration::from_millis(160),
-                || panic!("must not re-present"),
-                |tok| {
-                    assert_eq!(tok, 37);
-                    Ok(true)
-                },
-            )
-            .unwrap();
-        assert_eq!(p3, CoverProgress::Presented(Duration::from_millis(160)));
-        assert!(!rt.is_pending());
-
-        // Timeout clears pending state and falls back to Stock.
-        rt.poll::<&str>(Some(5), t0, || Ok(99), |_| unreachable!())
-            .unwrap();
-        assert_eq!(
-            rt.poll::<&str>(
-                Some(5),
-                t0 + DEFAULT_COVER_PRESENTATION_TIMEOUT,
-                || unreachable!(),
-                |_| unreachable!()
-            )
-            .unwrap(),
-            CoverProgress::Stock
-        );
-        assert!(!rt.is_pending());
-
-        // Error clears pending state.
-        rt.poll::<&str>(Some(6), t0, || Ok(100), |_| unreachable!())
-            .unwrap();
-        assert!(
-            rt.poll(Some(6), t0, || unreachable!(), |_| Err("epdc fail"))
-                .is_err()
-        );
-        assert!(!rt.is_pending());
-    }
 
     #[test]
     fn managed_sleep_coordinator_enforces_monotonic_cycles_wake_and_timeouts() {

@@ -96,6 +96,26 @@ echo "==> C unified supervisor_runner host + mock D-Bus integration tests"
 KINDLE_SUP_RUNNER_TEST_CLI="$TMP_BIN/test_supervisor_runner_cli" \
     python3 -m unittest "$ROOT/c/launcher/tests/test_supervisor_runner.py" -v
 
+echo "==> Starter app template C launcher host compile + POSIX launch.sh check"
+"$CC_BIN" "${CFLAGS[@]}" \
+    -I "$ROOT/c/launcher" \
+    "$ROOT/c/hot_pages/kindle_hot_pages.c" \
+    "$ROOT/c/dbus_lipc/kindle_dbus.c" \
+    "$ROOT/c/dbus_lipc/kindle_upstart_dbus.c" \
+    "$ROOT/c/dbus_lipc/kindle_power_observer.c" \
+    "$ROOT/c/native_query/kindle_evdev_probe.c" \
+    "$ROOT/c/native_query/kindle_native_query.c" \
+    "$ROOT/c/native_query/kindle_startup_snapshot.c" \
+    "$ROOT/c/launcher/kindle_launcher.c" \
+    "$ROOT/c/launcher/kindle_ipc_sock.c" \
+    "$ROOT/c/launcher/kindle_display_ctl.c" \
+    "$ROOT/c/launcher/kindle_cover_sleep.c" \
+    "$ROOT/c/launcher/kindle_supervisor.c" \
+    "$ROOT/c/launcher/kindle_supervisor_runner.c" \
+    "$ROOT/templates/new-kindle-app/packaging/kindle/app_launcher.c" \
+    -o "$TMP_BIN/starter_app_launcher"
+sh -n "$ROOT/templates/new-kindle-app/packaging/kindle/launch.sh"
+
 echo "==> POSIX shell launcher library tests"
 sh "$ROOT/sh/tests/test_launcher_lib.sh"
 
@@ -165,6 +185,27 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-imaging --featur
 echo "==> Rust kindle-eink-ui zero-skrifa feature check"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-eink-ui --no-default-features --manifest-path "$ROOT/Cargo.toml"
 
+echo "==> Rust starter app template cargo check"
+STARTER_TMP="$TMP_BIN/starter-app-check"
+mkdir -p "$STARTER_TMP/src"
+cp "$ROOT/templates/new-kindle-app/src/main.rs" "$STARTER_TMP/src/main.rs"
+python3 - "$ROOT" "$STARTER_TMP/Cargo.toml" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1]).resolve()
+out_manifest = Path(sys.argv[2])
+raw = (root / "templates/new-kindle-app/Cargo.toml.example").read_text(encoding="utf-8")
+rewritten = raw.replace("third_party/kindle-dev-kit/", f"{root}/")
+out_manifest.write_text(rewritten, encoding="utf-8")
+PY
+if [ -f "$ROOT/Cargo.lock" ]; then
+    cp "$ROOT/Cargo.lock" "$STARTER_TMP/Cargo.lock"
+fi
+CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}" \
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" \
+    cargo check --manifest-path "$STARTER_TMP/Cargo.toml"
+
 if command -v zig >/dev/null 2>&1; then
     echo "==> ARMv7 musl static cross-compile check (C libraries)"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
@@ -227,6 +268,21 @@ if command -v zig >/dev/null 2>&1; then
         -o "$TMP_BIN/test_supervisor_runner_cli.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/test_supervisor_runner_cli.arm"
     echo "ARMv7 musl static supervisor_runner link + ELF check OK: $(ls -lh "$TMP_BIN/test_supervisor_runner_cli.arm" | awk '{print $5}')"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -I "$ROOT/c/launcher" \
+        "$TMP_BIN/kindle_hot_pages.arm.o" \
+        "$TMP_BIN/kindle_dbus.arm.o" "$TMP_BIN/kindle_upstart_dbus.arm.o" \
+        "$TMP_BIN/kindle_power_observer.arm.o" \
+        "$TMP_BIN/kindle_evdev_probe.arm.o" "$TMP_BIN/kindle_native_query.arm.o" \
+        "$TMP_BIN/kindle_startup_snapshot.arm.o" \
+        "$TMP_BIN/kindle_launcher.arm.o" "$TMP_BIN/kindle_ipc_sock.arm.o" \
+        "$TMP_BIN/kindle_display_ctl.arm.o" \
+        "$TMP_BIN/kindle_cover_sleep.arm.o" "$TMP_BIN/kindle_supervisor.arm.o" \
+        "$TMP_BIN/kindle_supervisor_runner.arm.o" \
+        "$ROOT/templates/new-kindle-app/packaging/kindle/app_launcher.c" \
+        -o "$TMP_BIN/starter_app_launcher.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/starter_app_launcher.arm"
+    echo "ARMv7 musl static starter app_launcher link + ELF check OK: $(ls -lh "$TMP_BIN/starter_app_launcher.arm" | awk '{print $5}')"
     zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
         "${CFLAGS[@]}" -fPIE -pie \
         '-DKINDLE_CATALOG_DOCUMENT_PATH="/mnt/us/documents/Sample.sh"' \

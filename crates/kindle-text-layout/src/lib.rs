@@ -18,6 +18,7 @@
 pub mod kinsoku;
 pub mod metrics;
 pub mod paginate;
+pub mod rich;
 pub mod typography;
 
 pub use kinsoku::{
@@ -30,6 +31,10 @@ pub use metrics::{CachedGlyphMeasurer, EstimateMeasurer, FnMeasurer, GlyphMeasur
 pub use paginate::{
     DocumentPages, LaidOutLine, LaidOutPage, LayoutConfig, Paginator, extra_gap_per_break,
     extra_gap_per_break_capped, paginate, paginate_paragraphs,
+};
+pub use rich::{
+    LineSpan, RichBlock, RichDocumentPages, RichLaidOutPage, RichPageItem, SpanStyle, StyledSpan,
+    heading_font_size, paginate_rich_blocks,
 };
 pub use typography::{
     CJK_LATIN_MAX_EM, CJK_LATIN_MIN_EM, CJK_LATIN_NOMINAL_EM, MAX_HANGING_EM, PositionedGlyph,

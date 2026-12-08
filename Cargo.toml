@@ -2,14 +2,20 @@
 resolver = "3"
 members = [
     "crates/kindle-bench",
+    "crates/kindle-book-kit",
+    "crates/kindle-comic-kit",
     "crates/kindle-diag",
     "crates/kindle-eink-ui",
+    "crates/kindle-epdc",
     "crates/kindle-fonts",
     "crates/kindle-hot-pages",
     "crates/kindle-hw",
     "crates/kindle-imaging",
     "crates/kindle-ime",
+    "crates/kindle-ipc",
     "crates/kindle-local-import",
+    "crates/kindle-os",
+    "crates/kindle-storage",
     "crates/kindle-text-layout",
 ]
 exclude = [

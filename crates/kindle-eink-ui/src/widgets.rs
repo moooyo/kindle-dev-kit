@@ -1809,6 +1809,114 @@ pub fn empty_state<A>(
     )
 }
 
+/// Computed visible item slice for [`virtual_list`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VirtualListWindow {
+    /// First item index to build (inclusive).
+    pub first: usize,
+    /// Last item index to build (exclusive).
+    pub end: usize,
+    /// Local scroll offset in logical pixels relative to `first`'s top edge.
+    pub local_offset_y: i32,
+    /// Total logical height of all `total_items` rows plus inter-row gaps.
+    pub total_content_height: i32,
+}
+
+/// Compute the visible item window for a fixed-height virtualized list so only
+/// on-screen (plus `overscan`) rows are built into [`crate::arena::FrameArena`].
+pub fn virtual_list_range(
+    total_items: usize,
+    item_height: u16,
+    gap: u16,
+    scroll_offset_y: i32,
+    viewport_height: i32,
+    overscan: usize,
+) -> VirtualListWindow {
+    if total_items == 0 || item_height == 0 {
+        return VirtualListWindow {
+            first: 0,
+            end: 0,
+            local_offset_y: 0,
+            total_content_height: 0,
+        };
+    }
+    let ih = i64::from(item_height);
+    let g = i64::from(gap);
+    let stride = ih + g;
+    let total_h = (total_items as i64) * ih + (total_items.saturating_sub(1) as i64) * g;
+    let total_content_height = total_h.clamp(0, i64::from(i32::MAX)) as i32;
+
+    let vh = i64::from(viewport_height.max(0));
+    let max_scroll = (total_h - vh).max(0);
+    let clamped_scroll = i64::from(scroll_offset_y.max(0)).min(max_scroll);
+
+    let raw_first = (clamped_scroll / stride) as usize;
+    let first = raw_first.saturating_sub(overscan).min(total_items);
+    let bottom = clamped_scroll + vh;
+    let raw_end = ((bottom + stride - 1) / stride) as usize;
+    let end = raw_end.saturating_add(overscan).min(total_items);
+
+    let first_y = (first as i64) * stride;
+    let local_offset_y = (clamped_scroll - first_y).clamp(0, i64::from(i32::MAX)) as i32;
+
+    VirtualListWindow {
+        first,
+        end,
+        local_offset_y,
+        total_content_height,
+    }
+}
+
+/// Virtualized fixed-height scrolling list building only visible rows (plus 1
+/// overscan row on each side) inside a clipped [`Ui::scroll_view`].
+#[allow(clippy::too_many_arguments)]
+pub fn virtual_list<A>(
+    ui: &mut Ui<'_, A>,
+    total_items: usize,
+    item_height: u16,
+    gap: u16,
+    scroll_offset_y: i32,
+    viewport_height: i32,
+    layout: LayoutStyle,
+    mut build_item: impl FnMut(&mut Ui<'_, A>, usize),
+) -> NodeId {
+    let win = virtual_list_range(
+        total_items,
+        item_height,
+        gap,
+        scroll_offset_y,
+        viewport_height,
+        1,
+    );
+    ui.scroll_view(
+        win.local_offset_y,
+        win.total_content_height,
+        layout.with_gap(gap),
+        |ui| {
+            for idx in win.first..win.end {
+                build_item(ui, idx);
+            }
+        },
+    )
+}
+
+/// Full-viewport centered modal event-capture backdrop blocking taps and swipes
+/// from leaking to underlying views.
+pub fn modal_backdrop<A>(
+    ui: &mut Ui<'_, A>,
+    on_dismiss: Option<A>,
+    build: impl FnOnce(&mut Ui<'_, A>),
+) -> NodeId {
+    ui.modal_barrier(
+        LayoutStyle::fill()
+            .with_align(Align::Center)
+            .with_justify(Justify::Center),
+        BoxStyle::default(),
+        on_dismiss,
+        build,
+    )
+}
+
 /// Static non-animated E-ink waiting badge (strictly zero spinner animation).
 pub fn waiting_indicator<A>(
     ui: &mut Ui<'_, A>,
@@ -2146,5 +2254,33 @@ shu\t书\t1
             }
             rt.backend().assert_du_updates_strictly_binary();
         }
+    }
+
+    #[test]
+    fn virtual_list_builds_only_visible_window_for_ten_thousand_items() {
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Scribe, false);
+        let mut arena: FrameArena<usize> = FrameArena::new();
+        let mut built: Vec<usize> = Vec::new();
+        {
+            let mut ui = arena.begin(&theme);
+            virtual_list(
+                &mut ui,
+                10_000,
+                60,
+                4,
+                640 * 5, // scrolled to item 50
+                640,     // 10 items visible
+                LayoutStyle::fixed(900, 640),
+                |ui, idx| {
+                    built.push(idx);
+                    let row = ui.spacer(Size::Flex(1), Size::Fixed(60));
+                    ui.on_touch(row, idx, PressStyle::InvertBinary);
+                },
+            );
+        }
+        assert!(built.len() <= 14, "expected only visible + overscan items, got {}", built.len());
+        assert_eq!(built.first().copied(), Some(49));
+        assert!(built.contains(&50));
+        assert!(built.contains(&59));
     }
 }

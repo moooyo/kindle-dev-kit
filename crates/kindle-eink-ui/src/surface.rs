@@ -5,14 +5,16 @@
 
 use kindle_hw::epdc::{encode_native_gray, encode_native_gray_span};
 use kindle_hw::refresh::PhysicalRect;
-use kindle_imaging::blend_gray8_pixel;
+use kindle_imaging::{SourceRect, blend_gray8_pixel, resize_gray_triangle_q15};
 use kindle_text_layout::typography::{PositionedGlyph, position_line_glyphs_with};
 use kindle_text_layout::{GlyphMeasurer, LaidOutPage, LayoutConfig};
 
 use crate::display_list::{DisplayList, PaintCmd};
 use crate::font::{FontRegistry, GlyphBitmap};
 use crate::icons::draw_icon;
-use crate::types::{FontFamily, Gray, GrayImageRef, RectI32, TextAlign, TextStyle};
+use crate::types::{
+    FontFamily, Gray, GrayImageRef, RectI32, RichTextSpan, TextAlign, TextSpanStyle, TextStyle,
+};
 
 /// Quarter-turn physical framebuffer rotation (clockwise from app canvas to
 /// raw framebuffer scanout).
@@ -554,8 +556,20 @@ impl<'a> PhysicalSurface<'a> {
         let line_h = ((style.line_height_px() as u32) * scale.max(1)) as i32;
         let max_w = rect.w as f32;
 
+        let has_bold_face = fonts.has_bold_face(style.font);
+        let synthetic_bold = style.bold && !has_bold_face;
+
         // Split into visual lines respecting `max_lines`.
-        let lines = wrap_display_lines(text, style.font, px, max_w, style.max_lines, style.ellipsis, fonts);
+        let lines = wrap_display_lines(
+            text,
+            style.font,
+            style.bold,
+            px,
+            max_w,
+            style.max_lines,
+            style.ellipsis,
+            fonts,
+        );
         let total_text_h = (lines.len() as i32) * line_h;
         let start_y = if lines.len() == 1 && rect.h > total_text_h {
             rect.y + (rect.h - total_text_h) / 2
@@ -569,20 +583,20 @@ impl<'a> PhysicalSurface<'a> {
             let mut pen_x = match style.align {
                 TextAlign::Left => rect.x as f32,
                 TextAlign::Center => {
-                    let line_w = fonts.measure_text(style.font, px, line);
+                    let line_w = fonts.measure_text_styled(style.font, style.bold, px, line);
                     rect.x as f32 + ((max_w - line_w) * 0.5).max(0.0)
                 }
                 TextAlign::Right => {
-                    let line_w = fonts.measure_text(style.font, px, line);
+                    let line_w = fonts.measure_text_styled(style.font, style.bold, px, line);
                     rect.x as f32 + (max_w - line_w).max(0.0)
                 }
             };
 
             for ch in line.chars() {
-                if let Some(glyph) = fonts.glyph(style.font, px, ch) {
+                if let Some(glyph) = fonts.glyph_styled(style.font, style.bold, px, ch) {
                     let ix = pen_x.round() as i32;
                     self.blit_glyph(ix, baseline_y, vis, &glyph, style.color, binary_only);
-                    if style.bold {
+                    if synthetic_bold {
                         self.blit_glyph(ix + 1, baseline_y, vis, &glyph, style.color, binary_only);
                     }
                     pen_x += glyph.advance_x;
@@ -675,8 +689,73 @@ impl<'a> PhysicalSurface<'a> {
             return;
         }
 
+        // Antialiased Q15 Triangle downscale fast path for covers/thumbnails
+        // (avoids nearest-neighbor E-ink moire when images are not pre-scaled).
+        let is_downscale = dst.w < src_crop.w || dst.h < src_crop.h;
+        if is_downscale
+            && image.preencoded_spec.is_none()
+            && src_crop.x >= 0
+            && src_crop.y >= 0
+            && src_crop.x.saturating_add(src_crop.w) <= image.width as i32
+            && src_crop.y.saturating_add(src_crop.h) <= image.height as i32
+            && (dst.w as u64).saturating_mul(dst.h as u64) <= 512 * 512
+        {
+            let crop = SourceRect {
+                x: src_crop.x as u32,
+                y: src_crop.y as u32,
+                width: src_crop.w as u32,
+                height: src_crop.h as u32,
+            };
+            if let Ok(resized) = resize_gray_triangle_q15(
+                &image.pixels,
+                image.width,
+                image.height,
+                crop,
+                dst.w as u32,
+                dst.h as u32,
+            ) {
+                let rw = dst.w as usize;
+                let rx0 = (vis.x - dst.x) as usize;
+                let ry0 = (vis.y - dst.y) as usize;
+                let vis_w = vis.w as usize;
+                let vis_h = vis.h as usize;
+                if self.rotation == Rotation::Deg0 {
+                    let dx0 = vis.x as usize;
+                    for dy in 0..vis_h {
+                        let src_off = (ry0 + dy) * rw + rx0;
+                        let dst_off = ((vis.y as usize) + dy) * self.stride + dx0;
+                        encode_native_gray_span(
+                            &mut self.buf[dst_off..dst_off + vis_w],
+                            &resized[src_off..src_off + vis_w],
+                            self.inverted_gray8,
+                        );
+                    }
+                } else {
+                    let (mut row_idx, col_step, row_step) = self.start_and_steps(vis.x, vis.y);
+                    for dy in 0..vis_h {
+                        let src_row = &resized[(ry0 + dy) * rw + rx0..][..vis_w];
+                        let mut dst_idx = row_idx;
+                        if !self.inverted_gray8 {
+                            for &px in src_row {
+                                self.buf[dst_idx as usize] = px;
+                                dst_idx += col_step;
+                            }
+                        } else {
+                            for &px in src_row {
+                                self.buf[dst_idx as usize] = !px;
+                                dst_idx += col_step;
+                            }
+                        }
+                        row_idx += row_step;
+                    }
+                }
+                return;
+            }
+        }
+
         // General rotated and/or scaled blit using 16.16 fixed-point stepping
-        // and rotation-hoisted strides (eliminates per-pixel 64-bit division).
+        // and rotation-hoisted strides. Uses bilinear filtering when scaling
+        // non-preencoded images and exact 1:1 sampling when unscaled.
         let img_w_max = (image.width as i32 - 1).max(0);
         let img_h_max = (image.height as i32 - 1).max(0);
         let img_stride = image.width as usize;
@@ -687,6 +766,7 @@ impl<'a> PhysicalSurface<'a> {
             0x00
         };
 
+        let is_scaled = dst.w != src_crop.w || dst.h != src_crop.h;
         let step_x_fp = ((i64::from(src_crop.w) << 16) / i64::from(dst.w.max(1))) as i64;
         let step_y_fp = ((i64::from(src_crop.h) << 16) / i64::from(dst.h.max(1))) as i64;
         let mut sy_fp = (i64::from(src_crop.y) << 16) + i64::from(vis.y - dst.y) * step_y_fp;
@@ -695,6 +775,34 @@ impl<'a> PhysicalSurface<'a> {
         let (mut row_idx, col_step, row_step) = self.start_and_steps(vis.x, vis.y);
         let vis_w = vis.w as usize;
         let vis_h = vis.h as usize;
+
+        if is_scaled && image.preencoded_spec.is_none() {
+            for _ in 0..vis_h {
+                let sy0 = ((sy_fp >> 16) as i32).clamp(0, img_h_max) as usize;
+                let sy1 = (sy0 + 1).min(img_h_max as usize);
+                let fy = ((sy_fp >> 8) & 0xFF) as u32;
+                let ify = 256 - fy;
+                let row0 = &image.pixels[sy0 * img_stride..][..img_stride];
+                let row1 = &image.pixels[sy1 * img_stride..][..img_stride];
+                let mut sx_fp = sx_fp_start;
+                let mut dst_idx = row_idx;
+                for _ in 0..vis_w {
+                    let sx0 = ((sx_fp >> 16) as i32).clamp(0, img_w_max) as usize;
+                    let sx1 = (sx0 + 1).min(img_w_max as usize);
+                    let fx = ((sx_fp >> 8) & 0xFF) as u32;
+                    let ifx = 256 - fx;
+                    let top = u32::from(row0[sx0]) * ifx + u32::from(row0[sx1]) * fx;
+                    let bot = u32::from(row1[sx0]) * ifx + u32::from(row1[sx1]) * fx;
+                    let luma = ((top * ify + bot * fy + (1 << 15)) >> 16) as u8;
+                    self.buf[dst_idx as usize] = luma ^ xor_mask;
+                    sx_fp += step_x_fp;
+                    dst_idx += col_step;
+                }
+                sy_fp += step_y_fp;
+                row_idx += row_step;
+            }
+            return;
+        }
 
         for _ in 0..vis_h {
             let sy = ((sy_fp >> 16) as i32).clamp(0, img_h_max) as usize;
@@ -737,6 +845,37 @@ impl<'a> PhysicalSurface<'a> {
         fonts: &mut FontRegistry,
         scale: u32,
     ) {
+        self.draw_text_page_styled(
+            rect,
+            clip,
+            source,
+            page,
+            config,
+            font,
+            color,
+            &[],
+            fonts,
+            scale,
+        );
+    }
+
+    /// Render a [`kindle_text_layout::LaidOutPage`] with optional rich-text
+    /// [`RichTextSpan`] decorations (bold weight or synthetic bold, highlight
+    /// background bands, solid/dashed underlines, and foreground ink overrides).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_page_styled(
+        &mut self,
+        rect: RectI32,
+        clip: RectI32,
+        source: &str,
+        page: &LaidOutPage,
+        config: &LayoutConfig,
+        font: FontFamily,
+        color: Gray,
+        spans: &[RichTextSpan],
+        fonts: &mut FontRegistry,
+        scale: u32,
+    ) {
         let vis = rect.intersect(clip).intersect(self.bounds());
         if vis.is_empty() {
             return;
@@ -770,6 +909,10 @@ impl<'a> PhysicalSurface<'a> {
         let mut line_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(64);
         let descent_px = metrics.descent.ceil() as i32;
         let ascent_px = metrics.ascent.ceil() as i32;
+        let has_bold_face = fonts.has_bold_face(font);
+        let underline_h = scale.max(1) as i32;
+        let dash_l = (4 * scale.max(1)) as i32;
+        let dash_period = dash_l + (3 * scale.max(1)) as i32;
 
         for line in &page.lines {
             let line_text = line.text(source);
@@ -799,10 +942,77 @@ impl<'a> PhysicalSurface<'a> {
             }
 
             let origin_x = rect.x as f32;
+            let line_has_spans = !spans.is_empty()
+                && spans
+                    .iter()
+                    .any(|sp| sp.byte_start < line.byte_end && sp.byte_end > line.byte_start);
+
+            if !line_has_spans {
+                for g in &line_glyphs {
+                    if let Some(glyph) = fonts.glyph(font, px, g.ch) {
+                        let pen_x = (origin_x + g.x * s).round() as i32;
+                        self.blit_glyph(pen_x, baseline_y, glyph_clip, &glyph, color, false);
+                    }
+                }
+                continue;
+            }
+
+            // Pass 1: paint highlight background bands behind glyphs.
             for g in &line_glyphs {
-                if let Some(glyph) = fonts.glyph(font, px, g.ch) {
+                let st = resolve_span_style(spans, line.byte_start + g.byte_index);
+                if let Some(hl_bg) = st.highlight_bg {
                     let pen_x = (origin_x + g.x * s).round() as i32;
-                    self.blit_glyph(pen_x, baseline_y, glyph_clip, &glyph, color, false);
+                    let adv_px = (g.advance * s).ceil().max(1.0) as i32;
+                    let band = RectI32::new(
+                        pen_x,
+                        baseline_y - ascent_px,
+                        adv_px,
+                        (ascent_px + descent_px).max(1),
+                    );
+                    self.fill_rect(band, glyph_clip, hl_bg, 0);
+                }
+            }
+
+            // Pass 2: render styled glyphs and underlines.
+            let underline_y = baseline_y + (descent_px / 2).max(underline_h);
+            for g in &line_glyphs {
+                let st = resolve_span_style(spans, line.byte_start + g.byte_index);
+                let fg = st.fg_override.unwrap_or(color);
+                let pen_x = (origin_x + g.x * s).round() as i32;
+                let adv_px = (g.advance * s).ceil().max(1.0) as i32;
+
+                if let Some(glyph) = fonts.glyph_styled(font, st.bold, px, g.ch) {
+                    self.blit_glyph(pen_x, baseline_y, glyph_clip, &glyph, fg, false);
+                    if st.bold && !has_bold_face {
+                        self.blit_glyph(pen_x + 1, baseline_y, glyph_clip, &glyph, fg, false);
+                    }
+                }
+
+                if st.underline {
+                    self.fill_rect(
+                        RectI32::new(pen_x, underline_y, adv_px, underline_h),
+                        glyph_clip,
+                        fg,
+                        0,
+                    );
+                } else if st.dashed_underline {
+                    let mut x = pen_x;
+                    let end_x = pen_x + adv_px;
+                    while x < end_x {
+                        let phase = (x - rect.x).rem_euclid(dash_period);
+                        if phase < dash_l {
+                            let seg_w = (dash_l - phase).min(end_x - x);
+                            self.fill_rect(
+                                RectI32::new(x, underline_y, seg_w, underline_h),
+                                glyph_clip,
+                                fg,
+                                0,
+                            );
+                            x += seg_w;
+                        } else {
+                            x += dash_period - phase;
+                        }
+                    }
                 }
             }
         }
@@ -904,9 +1114,11 @@ impl<'a> PhysicalSurface<'a> {
                         config,
                         font,
                         color,
+                        spans,
                     } => {
-                        self.draw_text_page(
-                            *rect, cmd_clip, source, page, config, *font, *color, fonts, scale,
+                        self.draw_text_page_styled(
+                            *rect, cmd_clip, source, page, config, *font, *color, spans, fonts,
+                            scale,
                         );
                     }
                 }
@@ -965,9 +1177,30 @@ fn point_in_rounded_rect(x: i32, y: i32, rect: RectI32, r: i32, r_sq: f32) -> bo
     dx * dx + dy * dy <= r_sq
 }
 
+#[inline]
+fn resolve_span_style(spans: &[RichTextSpan], byte_offset: usize) -> TextSpanStyle {
+    let mut acc = TextSpanStyle::default();
+    for sp in spans {
+        if sp.contains_byte(byte_offset) {
+            acc.bold |= sp.style.bold;
+            acc.underline |= sp.style.underline;
+            acc.dashed_underline |= sp.style.dashed_underline;
+            if sp.style.highlight_bg.is_some() {
+                acc.highlight_bg = sp.style.highlight_bg;
+            }
+            if sp.style.fg_override.is_some() {
+                acc.fg_override = sp.style.fg_override;
+            }
+        }
+    }
+    acc
+}
+
+#[allow(clippy::too_many_arguments)]
 fn wrap_display_lines(
     text: &str,
     font: FontFamily,
+    bold: bool,
     px: f32,
     max_w: f32,
     max_lines: u16,
@@ -994,7 +1227,7 @@ fn wrap_display_lines(
             }
             continue;
         }
-        let adv = fonts.advance(font, px, ch);
+        let adv = fonts.advance_styled(font, bold, px, ch);
         if !cur.is_empty() && max_w > 0.0 && cur_w + adv > max_w {
             if lines.len() + 1 >= limit {
                 truncated = true;
@@ -1016,8 +1249,8 @@ fn wrap_display_lines(
     }
     if truncated && ellipsis && let Some(last) = lines.last_mut() {
         let ell = "...";
-        let ell_w = fonts.measure_text(font, px, ell);
-        while !last.is_empty() && fonts.measure_text(font, px, last) + ell_w > max_w {
+        let ell_w = fonts.measure_text_styled(font, bold, px, ell);
+        while !last.is_empty() && fonts.measure_text_styled(font, bold, px, last) + ell_w > max_w {
             last.pop();
         }
         last.push_str(ell);
@@ -1389,5 +1622,100 @@ mod tests {
             rx_kern < rx_nokern - 3,
             "expected kerning to tighten AV: kern={rx_kern} nokern={rx_nokern}"
         );
+    }
+
+    #[test]
+    fn downscale_blit_uses_triangle_filter_instead_of_nearest_neighbor_aliasing() {
+        // 1px black/white checkerboard downscaled 2x should average to ~128 gray,
+        // NOT drop all black or all white rows like nearest-neighbor sampling.
+        let src_w = 64u32;
+        let src_h = 64u32;
+        let mut pixels = vec![0u8; (src_w * src_h) as usize];
+        for y in 0..src_h {
+            for x in 0..src_w {
+                pixels[(y * src_w + x) as usize] = if (x + y) % 2 == 0 { 0 } else { 255 };
+            }
+        }
+        let img = GrayImageRef::from_vec(pixels, src_w, src_h, 1, SurfaceClass::PhotoRaw);
+
+        let mut fb = vec![255u8; 32 * 32];
+        let mut surf = PhysicalSurface::new(&mut fb, 32, 32, 32, Rotation::Deg0, false);
+        let dst = RectI32::new(0, 0, 32, 32);
+        let crop = RectI32::new(0, 0, 64, 64);
+        surf.blit_image(dst, crop, dst, &img);
+
+        let center = surf.get_luma(16, 16).unwrap();
+        assert!(
+            (96..=160).contains(&center),
+            "expected filtered mid-gray (~128) on 2x checkerboard downscale, got {center}"
+        );
+    }
+
+    #[test]
+    fn rich_text_page_renders_highlight_band_and_underline_decorations() {
+        use crate::font::FallbackFont;
+        use kindle_text_layout::paginate;
+
+        let mut fonts = FontRegistry::new_fallback();
+        let text = "Hello World";
+        let cfg = LayoutConfig {
+            width: 240.0,
+            height: 80.0,
+            font_size: 20.0,
+            first_line_indent_em: 0.0,
+            justify: false,
+            ..LayoutConfig::default()
+        };
+        let doc = paginate(text, &cfg, &FallbackFont);
+        let spans = [RichTextSpan::new(
+            0,
+            5,
+            TextSpanStyle {
+                bold: true,
+                underline: true,
+                dashed_underline: false,
+                highlight_bg: Some(Gray(0xD0)),
+                fg_override: None,
+            },
+        )];
+
+        let mut fb = vec![0u8; 260 * 100];
+        let mut surf = PhysicalSurface::new(&mut fb, 260, 100, 260, Rotation::Deg0, false);
+        surf.clear(Gray::WHITE);
+        let rect = RectI32::new(10, 10, 240, 80);
+        surf.draw_text_page_styled(
+            rect,
+            surf.bounds(),
+            text,
+            &doc.pages[0],
+            &cfg,
+            FontFamily::Sans,
+            Gray::BLACK,
+            &spans,
+            &mut fonts,
+            1,
+        );
+
+        // Highlight background (`0xD0`) must appear inside "Hello" band (x=10..60).
+        let mut has_highlight = false;
+        let mut has_underline = false;
+        let metrics = fonts.metrics(FontFamily::Sans, 20.0);
+        let baseline_y = rect.y + (doc.pages[0].lines[0].y).round() as i32 + metrics.ascent.round() as i32;
+        let underline_y = baseline_y + (metrics.descent.ceil() as i32 / 2).max(1);
+
+        for y in rect.y..(rect.y + 30) {
+            for x in rect.x..(rect.x + 50) {
+                if surf.get_luma(x, y) == Some(0xD0) {
+                    has_highlight = true;
+                }
+            }
+        }
+        for x in rect.x..(rect.x + 40) {
+            if surf.get_luma(x, underline_y) == Some(0x00) {
+                has_underline = true;
+            }
+        }
+        assert!(has_highlight, "expected highlight band behind styled span");
+        assert!(has_underline, "expected solid underline beneath styled span");
     }
 }

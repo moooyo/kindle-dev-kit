@@ -1,0 +1,11 @@
+[package]
+name = "kindle-ipc"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Kindle KIPC v2 supervisor wire protocol, SCM_RIGHTS socket lifecycle, prepared handoff, and wake primitives"
+
+[dependencies]
+kindle-epdc = { path = "../kindle-epdc" }
+kindle-storage = { path = "../kindle-storage" }
+libc = "0.2"

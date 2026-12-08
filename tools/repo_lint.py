@@ -36,11 +36,26 @@ CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
     "kindle-text-layout": (set(), set()),
     "kindle-fonts": ({"libc"}, set()),
     "kindle-hot-pages": ({"libc"}, set()),
-    "kindle-hw": ({"libc", "log"}, set()),
+    "kindle-storage": ({"libc"}, set()),
+    "kindle-epdc": ({"kindle-storage", "libc"}, set()),
+    "kindle-ipc": ({"kindle-epdc", "kindle-storage", "libc"}, set()),
+    "kindle-os": ({"kindle-ipc", "kindle-storage", "libc", "log"}, set()),
+    "kindle-hw": (
+        {"kindle-epdc", "kindle-ipc", "kindle-os", "kindle-storage"},
+        set(),
+    ),
     "kindle-imaging": (set(), {"image-webp", "png", "zune-core", "zune-jpeg"}),
     "kindle-eink-ui": (
-        {"kindle-hw", "kindle-imaging", "kindle-ime", "kindle-text-layout", "libc"},
+        {"kindle-fonts", "kindle-hw", "kindle-imaging", "kindle-ime", "kindle-text-layout", "libc"},
         {"skrifa"},
+    ),
+    "kindle-book-kit": (
+        {"kindle-eink-ui", "kindle-hw", "kindle-text-layout"},
+        set(),
+    ),
+    "kindle-comic-kit": (
+        {"kindle-eink-ui", "kindle-hw", "kindle-imaging"},
+        set(),
     ),
     "kindle-bench": (
         {
@@ -54,6 +69,22 @@ CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
         {"image-webp", "png"},
     ),
 }
+
+MAX_APP_LAUNCH_SH_LINES = 300
+MAX_STAGED_APP_FONT_BYTES = 2 * 1024 * 1024
+_APP_SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", "target", "third_party", "vendor", "node_modules"}
+)
+_APP_STAGING_FONT_DIRS: frozenset[str] = frozenset({"packaging", "dist", "release"})
+_FONT_EXTS: frozenset[str] = frozenset({".otf", ".ttf", ".ttc"})
+_CLAP_REF_RE = re.compile(r"\bclap::|\buse\s+clap\b")
+_HOT_PAGES_REF_RE = re.compile(r"\b(?:kindle_hot_pages|record_hot_pages)\b")
+_LOCAL_FONT_FP_RE = re.compile(r"\bfn\s+compute_font_fingerprint\b")
+_LOCAL_KTHM_RE = re.compile(
+    r'b"KTHM"|\bconst\s+KTHM_MAGIC\b|\bfn\s+(?:encode_kthm|decode_kthm)\b|\bstruct\s+CoverThumbStore\b'
+)
+_SHARED_FONT_STAGE_RE = re.compile(r"\b(?:NotoSansSC|NotoSerifSC)\b")
+_FONT_STAGE_VERB_RE = re.compile(r"\b(?:gunzip|gzip\s+-d|zcat|cp|install|unzip)\b")
 
 _SECTION_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
 _KV_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\s*=\s*(.+?)\s*$")
@@ -323,6 +354,209 @@ def check_posix_shell_scripts(root: Path) -> list[str]:
     return errors
 
 
+def _strip_rust_comments(text: str) -> str:
+    """Strip `//` and `/* ... */` comments while preserving string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    block_depth = 0
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if block_depth > 0:
+            if ch == "/" and nxt == "*":
+                block_depth += 1
+                i += 2
+            elif ch == "*" and nxt == "/":
+                block_depth -= 1
+                i += 2
+            else:
+                if ch == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == "/" and nxt == "/":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            block_depth = 1
+            i += 2
+            continue
+        if ch == '"':
+            in_string = True
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _iter_app_rust_sources(app_root: Path) -> list[Path]:
+    files: list[Path] = []
+    src_dir = app_root / "src"
+    if src_dir.is_dir():
+        files.extend(sorted(src_dir.rglob("*.rs")))
+    crates_dir = app_root / "crates"
+    if crates_dir.is_dir():
+        for crate_src in sorted(crates_dir.glob("*/src")):
+            if crate_src.is_dir():
+                files.extend(sorted(crate_src.rglob("*.rs")))
+    return files
+
+
+def _iter_app_manifests(app_root: Path) -> list[Path]:
+    manifests: list[Path] = []
+    root_manifest = app_root / "Cargo.toml"
+    if root_manifest.is_file():
+        manifests.append(root_manifest)
+    crates_dir = app_root / "crates"
+    if crates_dir.is_dir():
+        manifests.extend(sorted(crates_dir.glob("*/Cargo.toml")))
+    return manifests
+
+
+def _is_dep_section(sec_name: str) -> bool:
+    return sec_name in ("dependencies", "build-dependencies", "dev-dependencies") or sec_name.endswith(
+        (".dependencies", ".build-dependencies", ".dev-dependencies")
+    )
+
+
+def _is_runtime_dep_section(sec_name: str) -> bool:
+    return sec_name == "dependencies" or sec_name.endswith(".dependencies")
+
+
+def check_app(app_root: Path) -> list[str]:
+    """Audit a Kindle application repository against Stage 5 architectural invariants.
+
+    Checks:
+      1. Zero Slint dependencies in `Cargo.toml` (and workspace member manifests).
+      2. No unused `clap` in `[dependencies]` (fails when declared but never
+         referenced in `src/`).
+      3. Lean `launch.sh` (`<= 300` lines).
+      4. `hot-pages` recording wired (`kindle_hot_pages` / `record_hot_pages` in `src/`).
+      5. No copy-pasted `compute_font_fingerprint` or `KTHM` thumbnail codec in `src/`.
+      6. No raw >2 MiB font files directly staged into per-app release ZIPs in
+         `scripts/build-kindle.sh` (or `packaging/`/`dist/`/`release/`).
+    """
+    errors: list[str] = []
+    root = app_root.resolve()
+    if not root.is_dir():
+        return [f"app directory does not exist: {app_root}"]
+
+    manifests = _iter_app_manifests(root)
+    if not manifests:
+        errors.append(f"{root.name}: missing Cargo.toml")
+
+    rust_files = _iter_app_rust_sources(root)
+    stripped_sources: list[tuple[Path, str]] = [
+        (rs, _strip_rust_comments(rs.read_text(encoding="utf-8"))) for rs in rust_files
+    ]
+    combined_rust = "\n".join(src for _, src in stripped_sources)
+
+    # 1. Zero Slint dependencies + 2. No unused clap in [dependencies].
+    clap_declared_in: list[Path] = []
+    for manifest in manifests:
+        rel = manifest.relative_to(root)
+        sections = _parse_simple_toml(manifest.read_text(encoding="utf-8"))
+        for sec_name, deps in sorted(sections.items()):
+            if _is_dep_section(sec_name):
+                for pkg in FORBIDDEN_SLINT_DEPS:
+                    if pkg in deps:
+                        errors.append(f"{rel}: [{sec_name}] forbidden Slint dependency {pkg!r}")
+            if _is_runtime_dep_section(sec_name) and "clap" in deps:
+                clap_declared_in.append(manifest)
+
+    if clap_declared_in and not _CLAP_REF_RE.search(combined_rust):
+        for manifest in clap_declared_in:
+            errors.append(
+                f"{manifest.relative_to(root)}: unused 'clap' dependency in [dependencies] "
+                "(no `clap::` reference found in src/)"
+            )
+
+    # 3. Lean launch.sh (<= 300 lines).
+    for launch_sh in sorted(root.rglob("launch.sh")):
+        rel = launch_sh.relative_to(root)
+        if any(part in _APP_SKIP_DIRS for part in rel.parts):
+            continue
+        if launch_sh.is_symlink() or not launch_sh.is_file():
+            continue
+        line_count = len(launch_sh.read_text(encoding="utf-8").splitlines())
+        if line_count > MAX_APP_LAUNCH_SH_LINES:
+            errors.append(
+                f"{rel}: launch.sh is {line_count} lines (max {MAX_APP_LAUNCH_SH_LINES}; "
+                "delegate supervision to kindle_supervisor_run / kindle-launcher-lib.sh)"
+            )
+
+    # 4. hot-pages recording wired in src/.
+    if not rust_files or not _HOT_PAGES_REF_RE.search(combined_rust):
+        errors.append(
+            "src/: missing hot-pages recording hook "
+            "(expected `kindle_hot_pages` or `record_hot_pages` reference in startup/exit path)"
+        )
+
+    # 5. No copy-pasted compute_font_fingerprint or KTHM thumbnail codec inside src/.
+    for rs_path, stripped in stripped_sources:
+        rel = rs_path.relative_to(root)
+        if _LOCAL_FONT_FP_RE.search(stripped):
+            errors.append(
+                f"{rel}: local `compute_font_fingerprint` definition detected "
+                "(use `kindle_eink_ui::compute_font_fingerprint`)"
+            )
+        if _LOCAL_KTHM_RE.search(stripped):
+            errors.append(
+                f"{rel}: local `KTHM` thumbnail codec / CoverThumbStore detected "
+                "(use `kindle_comic_kit::CoverThumbStore`)"
+            )
+
+    # 6. No raw >2 MiB fonts staged into per-app release ZIPs in scripts/build-kindle.sh.
+    build_script = root / "scripts" / "build-kindle.sh"
+    if build_script.is_file() and not build_script.is_symlink():
+        rel_script = build_script.relative_to(root)
+        for lineno, raw_line in enumerate(
+            build_script.read_text(encoding="utf-8").splitlines(), start=1
+        ):
+            code_line = raw_line.split("#", 1)[0]
+            if not code_line.strip():
+                continue
+            if (
+                _SHARED_FONT_STAGE_RE.search(code_line)
+                and _FONT_STAGE_VERB_RE.search(code_line)
+                and "/var/local/kindle-shared" not in code_line
+            ):
+                errors.append(
+                    f"{rel_script}:{lineno}: stages shared Noto CJK font directly into app dist "
+                    "(use /var/local/kindle-shared instead of per-app release ZIP)"
+                )
+
+    for stage_dir_name in sorted(_APP_STAGING_FONT_DIRS):
+        stage_dir = root / stage_dir_name
+        if not stage_dir.is_dir() or stage_dir.is_symlink():
+            continue
+        for candidate in sorted(stage_dir.rglob("*")):
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            if candidate.suffix.lower() not in _FONT_EXTS:
+                continue
+            size = candidate.stat().st_size
+            if size > MAX_STAGED_APP_FONT_BYTES:
+                errors.append(
+                    f"{candidate.relative_to(root)}: raw staged font is {size} bytes "
+                    f"(> {MAX_STAGED_APP_FONT_BYTES}; install via /var/local/kindle-shared)"
+                )
+
+    return errors
+
+
 def run_all_checks(root: Path, *, check_doc_links: bool = True) -> list[str]:
     errors: list[str] = []
     errors.extend(check_crate_dependency_budgets(root))
@@ -349,8 +583,17 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip verifying relative markdown links in project-owned docs",
     )
+    parser.add_argument(
+        "--check-app",
+        type=Path,
+        default=None,
+        help="Audit a Kindle app repository against Stage 5 architectural invariants",
+    )
     args = parser.parse_args(argv)
-    errors = run_all_checks(args.root.resolve(), check_doc_links=not args.skip_doc_links)
+    if args.check_app is not None:
+        errors = check_app(args.check_app)
+    else:
+        errors = run_all_checks(args.root.resolve(), check_doc_links=not args.skip_doc_links)
     if errors:
         for err in errors:
             print(f"repo_lint: {err}", file=sys.stderr)

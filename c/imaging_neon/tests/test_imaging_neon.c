@@ -247,6 +247,35 @@ int main(void) {
         }
     }
 
+    /* 12. Native Gray8/Y8INV row pre-encoding parity (0 deg and 180 deg). */
+    {
+        const size_t lengths[] = {0, 1, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65};
+        uint8_t src_p[65];
+        uint8_t dst_p[65];
+        for (size_t i = 0; i < 65; ++i) {
+            src_p[i] = (uint8_t)((i * 37u + 13u) & 0xffu);
+        }
+        for (size_t li = 0; li < sizeof(lengths) / sizeof(lengths[0]); ++li) {
+            size_t len = lengths[li];
+            for (int inv = 0; inv <= 1; ++inv) {
+                memset(dst_p, 0xA5, sizeof(dst_p));
+                kindle_neon_preencode_row_0(dst_p, src_p, len, inv);
+                for (size_t i = 0; i < len; ++i) {
+                    uint8_t expect = inv ? (uint8_t)(~src_p[i]) : src_p[i];
+                    assert(dst_p[i] == expect);
+                }
+
+                memset(dst_p, 0xA5, sizeof(dst_p));
+                kindle_neon_preencode_row_180(dst_p, src_p, len, inv);
+                for (size_t i = 0; i < len; ++i) {
+                    uint8_t raw = src_p[len - 1 - i];
+                    uint8_t expect = inv ? (uint8_t)(~raw) : raw;
+                    assert(dst_p[i] == expect);
+                }
+            }
+        }
+    }
+
     printf("test_imaging_neon: PASS\n");
     return 0;
 }

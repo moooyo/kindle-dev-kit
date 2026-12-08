@@ -1,0 +1,12 @@
+[package]
+name = "kindle-comic-kit"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Shared Kindle E-ink comic and manga domain kit (KTHM cover thumbnails, prioritized prefetch pipeline, multi-mode reader viewport)"
+
+[dependencies]
+kindle-eink-ui = { path = "../kindle-eink-ui" }
+kindle-hw = { path = "../kindle-hw" }
+kindle-imaging = { path = "../kindle-imaging" }

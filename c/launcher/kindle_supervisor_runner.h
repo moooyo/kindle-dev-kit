@@ -142,6 +142,12 @@ struct kindle_supervisor_config {
     const char *touch_dev_path;
     const char *stylus_dev_path;
 
+    /* Optional built-in non-blocking FIFO log sink with bounded rotation
+     * (zero-initialized / NULL disables the log sink). */
+    const char *log_fifo_path;
+    const char *log_file_path;
+    size_t log_max_bytes; /* 0 defaults to 256 KiB when log_fifo_path & log_file_path are set */
+
     /* Optional overrides for host/offline integration tests (NULL/-1 use hardware defaults). */
     const char *dbus_socket;
     const char *proc_root;
@@ -182,6 +188,11 @@ struct kindle_supervisor_ctx {
     bool app_sigstopped;
     bool app_framebuffer8_cap;
     int ipc_fd;
+    int log_fifo_fd;
+    int log_file_fd;
+    size_t log_file_bytes;
+    bool log_fifo_created;
+    enum kindle_power_event pending_power_event;
     bool ipc_peer_ready;
     bool ipc_ordinary_exit;
     bool cover_sleep_supported;

@@ -4,9 +4,10 @@
 # Pass 1 links with an empty symbol ordering file and --Map to record exact
 # post-LTO mangled symbol names (keeping crate metadata hashes identical).
 # Pass 2 generates the chronological startup hot-symbol order via
-# `generate_symbol_order.py` + Slint's generated `app.rs`, touches `src/main.rs`,
-# and relinks with `--symbol-ordering-file` so cold-startup functions pack
-# contiguously at the front of `.text`.
+# `generate_symbol_order.py`, invalidates only the linked binary artifacts
+# (without mutating tracked source mtimes), and relinks with
+# `--symbol-ordering-file` so cold-startup functions pack contiguously at
+# the front of `.text`.
 #
 # Environment configuration:
 #   KINDLE_WORK_DIR        Repository root (default: $1 or current directory)
@@ -116,31 +117,41 @@ export RUSTFLAGS="-C target-feature=+neon -C linker=rust-lld -C linker-flavor=ld
 
 run_cargo_zigbuild
 
-APP_RS="$(find "${PROFILE_DIR}/build" -path '*/out/app.rs' 2>/dev/null | head -n 1 || true)"
-
 set -- "${ORDER_SCRIPT}" --map "${MAP_FILE}" --output "${ORDER_FILE}"
 if [ -n "${ORDER_PROFILE}" ]; then
     set -- "$@" --profile "${ORDER_PROFILE}"
-    if [ -n "${APP_RS}" ]; then
-        set -- "$@" --slint-app-rs "${APP_RS}"
-    fi
+fi
+if [ "${ORDER_SCRIPT}" = "${SCRIPT_DIR}/generate_symbol_order.py" ]; then
     set -- "$@" --summary
-elif [ "${ORDER_SCRIPT}" = "${SCRIPT_DIR}/generate_symbol_order.py" ]; then
-    if [ -n "${APP_RS}" ]; then
-        set -- "$@" --slint-app-rs "${APP_RS}"
-    fi
-    set -- "$@" --summary
-else
-    if [ -z "${APP_RS}" ]; then
-        echo "error: could not locate generated app.rs" >&2
-        exit 1
-    fi
-    set -- "$@" --app-rs "${APP_RS}"
 fi
 if [ -n "${TRACE_SYMBOLS}" ] && [ -f "${TRACE_SYMBOLS}" ]; then
     set -- "$@" --trace-symbols "${TRACE_SYMBOLS}"
 fi
 python3 "$@"
 
-touch "${WORK_DIR}/src/main.rs"
+if [ ! -s "${ORDER_FILE}" ]; then
+    exit 0
+fi
+
+# Invalidate only the final linked binary artifacts so Cargo relinks with the
+# generated symbol ordering file without mutating tracked source file mtimes.
+RELINK_TRIGGERED=0
+for dep_file in "${PROFILE_DIR}"/*.d; do
+    [ -f "${dep_file}" ] || continue
+    bin_path="${dep_file%.d}"
+    if [ -f "${bin_path}" ] && [ -x "${bin_path}" ]; then
+        bin_name="$(basename "${bin_path}")"
+        rm -f "${bin_path}"
+        for dep_bin in "${PROFILE_DIR}/deps/${bin_name}"-*; do
+            if [ -f "${dep_bin}" ] && [ -x "${dep_bin}" ]; then
+                rm -f "${dep_bin}"
+            fi
+        done
+        RELINK_TRIGGERED=1
+    fi
+done
+if [ "${RELINK_TRIGGERED}" = "0" ] && [ -f "${WORK_DIR}/src/main.rs" ]; then
+    touch "${WORK_DIR}/src/main.rs"
+fi
+
 run_cargo_zigbuild

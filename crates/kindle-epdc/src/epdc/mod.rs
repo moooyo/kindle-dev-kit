@@ -253,6 +253,12 @@ pub fn probe_native_framebuffer() -> io::Result<NativeFramebufferObservation> {
     probe_native_framebuffer_checked(None)
 }
 
+/// Read-only probe of an already-open framebuffer file descriptor (e.g. passed
+/// via `SCM_RIGHTS` over `KIPC` v2), confirming layout stability across two reads.
+pub fn probe_native_framebuffer_fd(fd: libc::c_int) -> io::Result<NativeFramebufferObservation> {
+    read_native_framebuffer(fd)
+}
+
 /// Read-only probe of `/dev/fb0` optionally verifying that the observed
 /// `(xres, yres)` matches an expected device profile geometry (in either
 /// portrait or rotated orientation).

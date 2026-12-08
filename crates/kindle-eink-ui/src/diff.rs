@@ -70,6 +70,10 @@ pub struct DamagePlan {
     pub waveform: RefreshWaveform,
     pub flashing: bool,
     pub animation: Option<SwipeDirection>,
+    /// Bitmask (`1 << idx`) marking regions intentionally scheduled with
+    /// hardware `EPDC_FLAG_FORCE_MONOCHROME` (e.g. `FastFirstScreen { fast_text: true }`
+    /// routing `UiGray` text bands to fast `DU`).
+    pub force_monochrome_mask: u8,
 }
 
 impl DamagePlan {
@@ -83,12 +87,23 @@ impl DamagePlan {
             waveform: RefreshWaveform::Auto,
             flashing: false,
             animation: None,
+            force_monochrome_mask: 0,
         }
     }
 
     /// Construct a [`DamagePlan`] from up to [`MAX_DAMAGE_RECTS`] disjoint
     /// [`DamageRegion`]s, keeping summary fields synchronized as mirrors.
     pub fn from_regions(input: &[DamageRegion]) -> Self {
+        Self::from_regions_with_force_mono(input, 0)
+    }
+
+    /// Construct a [`DamagePlan`] with an explicit per-region
+    /// `force_monochrome_mask` (`1 << idx` for intentional `EPDC_FLAG_FORCE_MONOCHROME`
+    /// regions such as `FastFirstScreen { fast_text: true }`).
+    pub fn from_regions_with_force_mono(
+        input: &[DamageRegion],
+        force_monochrome_mask: u8,
+    ) -> Self {
         let count = input.len().min(MAX_DAMAGE_RECTS);
         if count == 0 {
             return Self::empty();
@@ -113,6 +128,7 @@ impl DamagePlan {
             }
         }
 
+        let valid_bits = if count >= 8 { 0xFF } else { (1u8 << count) - 1 };
         Self {
             rects,
             rect_count: count,
@@ -122,7 +138,15 @@ impl DamagePlan {
             waveform,
             flashing,
             animation,
+            force_monochrome_mask: force_monochrome_mask & valid_bits,
         }
+    }
+
+    /// Return `true` iff region `idx` is explicitly marked for hardware
+    /// `EPDC_FLAG_FORCE_MONOCHROME` (`FastFirstScreen { fast_text: true }`).
+    #[inline]
+    pub const fn region_force_monochrome(&self, idx: usize) -> bool {
+        idx < self.region_count && (self.force_monochrome_mask & (1u8 << idx)) != 0
     }
 
     #[inline]
@@ -357,7 +381,15 @@ impl TileDiffer {
                     self.height,
                     MAX_DAMAGE_RECTS,
                 );
-                return DamagePlan::from_regions(&bands);
+                let mut force_mask = 0u8;
+                if matches!(intent, RefreshIntent::FastFirstScreen { fast_text: true }) {
+                    for (idx, r) in bands.iter().take(MAX_DAMAGE_RECTS).enumerate() {
+                        if r.waveform == RefreshWaveform::Du && r.class == SurfaceClass::UiGray {
+                            force_mask |= 1u8 << idx;
+                        }
+                    }
+                }
+                return DamagePlan::from_regions_with_force_mono(&bands, force_mask);
             }
 
             let max_class = self
@@ -966,6 +998,7 @@ fn hash_command(dl: &DisplayList, cmd: &PaintCmd, clip: RectI32, class: SurfaceC
             config,
             font,
             color,
+            spans,
         } => {
             h = fnv_mix_u64(h, 6);
             h = fnv_mix_rect(h, *rect);
@@ -976,7 +1009,21 @@ fn hash_command(dl: &DisplayList, cmd: &PaintCmd, clip: RectI32, class: SurfaceC
             h = fnv_mix_u64(h, page.lines.len() as u64);
             h = fnv_mix_u64(h, u64::from(config.font_size.to_bits()));
             h = fnv_mix_u64(h, *font as u64);
-            fnv_mix_u64(h, u64::from(color.luma()))
+            h = fnv_mix_u64(h, u64::from(color.luma()));
+            h = fnv_mix_u64(h, spans.len() as u64);
+            for sp in spans.iter() {
+                h = fnv_mix_u64(h, sp.byte_start as u64);
+                h = fnv_mix_u64(h, sp.byte_end as u64);
+                let style_bits = u64::from(sp.style.bold)
+                    | (u64::from(sp.style.underline) << 1)
+                    | (u64::from(sp.style.dashed_underline) << 2)
+                    | (u64::from(sp.style.highlight_bg.map_or(0x100u16, |g| u16::from(g.luma())))
+                        << 8)
+                    | (u64::from(sp.style.fg_override.map_or(0x100u16, |g| u16::from(g.luma())))
+                        << 20);
+                h = fnv_mix_u64(h, style_bits);
+            }
+            h
         }
     }
 }

@@ -97,6 +97,128 @@ class RepoLintTests(unittest.TestCase):
             self.assertEqual(len(link_errors), 1)
             self.assertIn("docs/does-not-exist.md", link_errors[0])
 
+    def _make_clean_app(self, root: Path) -> None:
+        (root / "src").mkdir(parents=True)
+        (root / "packaging/kindle").mkdir(parents=True)
+        (root / "scripts").mkdir(parents=True)
+        (root / "Cargo.toml").write_text(
+            '[package]\nname = "sample-app"\nversion = "0.1.0"\n'
+            "[dependencies]\n"
+            'kindle-eink-ui = { path = "third_party/kindle-dev-kit/crates/kindle-eink-ui" }\n'
+            'kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }\n',
+            encoding="utf-8",
+        )
+        (root / "src/main.rs").write_text(
+            "use kindle_eink_ui::compute_font_fingerprint;\n"
+            "use kindle_hot_pages::{RecordConfig, record_current_exe};\n"
+            "fn main() {\n"
+            "    let _ = compute_font_fingerprint(&[]);\n"
+            '    let _ = record_current_exe(std::path::Path::new("hot-pages.v1"), None, &RecordConfig::default());\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        (root / "packaging/kindle/launch.sh").write_text(
+            "#!/bin/sh\nset -eu\nexec /mnt/us/sample-app/app/sample-app-launcher \"$@\"\n",
+            encoding="utf-8",
+        )
+        (root / "scripts/build-kindle.sh").write_text(
+            "#!/usr/bin/env bash\nset -euo pipefail\necho 'using /var/local/kindle-shared'\n",
+            encoding="utf-8",
+        )
+
+    def test_check_app_passes_clean_app_and_starter_template(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp) / "clean-app"
+            self._make_clean_app(app_root)
+            self.assertEqual(repo_lint.check_app(app_root), [])
+            self.assertEqual(repo_lint.main(["--check-app", str(app_root)]), 0)
+
+            # Copy templates/new-kindle-app into a temp app root with Cargo.toml.
+            tpl_copy = Path(tmp) / "starter-copy"
+            tpl_src = REPO_ROOT / "templates/new-kindle-app"
+            (tpl_copy / "src").mkdir(parents=True)
+            (tpl_copy / "packaging/kindle").mkdir(parents=True)
+            (tpl_copy / "Cargo.toml").write_text(
+                (tpl_src / "Cargo.toml.example").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (tpl_copy / "src/main.rs").write_text(
+                (tpl_src / "src/main.rs").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (tpl_copy / "packaging/kindle/launch.sh").write_text(
+                (tpl_src / "packaging/kindle/launch.sh").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            self.assertEqual(repo_lint.check_app(tpl_copy), [])
+
+    def test_check_app_detects_slint_and_unused_clap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp) / "bad-deps"
+            self._make_clean_app(app_root)
+            (app_root / "Cargo.toml").write_text(
+                '[package]\nname = "bad-deps"\n'
+                "[dependencies]\n"
+                'slint = "1.17"\n'
+                'clap = "4"\n',
+                encoding="utf-8",
+            )
+            errors = repo_lint.check_app(app_root)
+            self.assertTrue(any("Slint" in e for e in errors), errors)
+            self.assertTrue(any("unused 'clap'" in e for e in errors), errors)
+
+            # If clap IS genuinely referenced via clap::, unused-clap error clears.
+            (app_root / "src/main.rs").write_text(
+                "fn main() {\n"
+                "    let _ = clap::Command::new(\"x\");\n"
+                "    let _ = kindle_hot_pages::RecordConfig::default();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            errors_with_clap = repo_lint.check_app(app_root)
+            self.assertFalse(any("unused 'clap'" in e for e in errors_with_clap), errors_with_clap)
+            self.assertTrue(any("Slint" in e for e in errors_with_clap), errors_with_clap)
+
+    def test_check_app_detects_bloated_launch_sh_and_missing_hot_pages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp) / "legacy-app"
+            self._make_clean_app(app_root)
+            (app_root / "packaging/kindle/launch.sh").write_text(
+                "#!/bin/sh\n" + ("echo legacy\n" * 350),
+                encoding="utf-8",
+            )
+            (app_root / "src/main.rs").write_text(
+                "// kindle_hot_pages mentioned only in a comment\nfn main() {}\n",
+                encoding="utf-8",
+            )
+            errors = repo_lint.check_app(app_root)
+            self.assertTrue(any("launch.sh" in e for e in errors), errors)
+            self.assertTrue(any("hot-pages" in e for e in errors), errors)
+
+    def test_check_app_detects_duplicated_fingerprint_kthm_and_staged_fonts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp) / "dup-app"
+            self._make_clean_app(app_root)
+            (app_root / "src/util.rs").write_text(
+                "pub fn compute_font_fingerprint() -> u64 { 0 }\n"
+                'pub const KTHM_MAGIC: &[u8; 4] = b"KTHM";\n',
+                encoding="utf-8",
+            )
+            (app_root / "scripts/build-kindle.sh").write_text(
+                "#!/usr/bin/env bash\n"
+                "gunzip -c assets/NotoSansSC-Regular.otf.gz > dist/fonts/NotoSansSC-Regular.otf\n",
+                encoding="utf-8",
+            )
+            oversized = app_root / "packaging/kindle/NotoSerifSC-Regular.otf"
+            oversized.write_bytes(b"0" * (repo_lint.MAX_STAGED_APP_FONT_BYTES + 1))
+
+            errors = repo_lint.check_app(app_root)
+            self.assertTrue(any("compute_font_fingerprint" in e for e in errors), errors)
+            self.assertTrue(any("KTHM" in e for e in errors), errors)
+            self.assertTrue(any("build-kindle.sh" in e for e in errors), errors)
+            self.assertTrue(any("raw staged font" in e for e in errors), errors)
+            self.assertEqual(repo_lint.main(["--check-app", str(app_root)]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,7 +3,7 @@
 
 Reads `protocol/kipc_v2.json` and generates:
   - `c/launcher/kindle_ipc_wire.h` (with C11 `_Static_assert` checks)
-  - `crates/kindle-hw/src/kipc_wire.rs` (with Rust `const _: () = assert!(...)` checks)
+  - `crates/kindle-ipc/src/kipc_wire.rs` (with Rust `const _: () = assert!(...)` checks)
 
 Python 3.9+ stdlib only.
 """
@@ -421,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--rs-out",
         type=Path,
-        default=repo_root / "crates/kindle-hw/src/kipc_wire.rs",
+        default=repo_root / "crates/kindle-ipc/src/kipc_wire.rs",
         help="Output path for generated Rust module",
     )
     mode = parser.add_mutually_exclusive_group(required=True)

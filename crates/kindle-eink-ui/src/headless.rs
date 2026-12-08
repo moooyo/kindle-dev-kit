@@ -130,29 +130,32 @@ impl HeadlessBackend {
         (out, cw, ch)
     }
 
-    /// E-ink protocol audit: panic if any recorded `DU` or `A2` region
-    /// contained non-binary (`!= 0x00 && != 0xFF`) pixels or a non-binary
-    /// surface class.
+    /// E-ink protocol audit: panic if any recorded non-`force_monochrome`
+    /// `DU` or `A2` region contained non-binary (`!= 0x00 && != 0xFF`) pixels
+    /// or a non-binary surface class.
+    ///
+    /// Intentional `RefreshIntent::FastFirstScreen { fast_text: true }` regions
+    /// marked with `plan.region_force_monochrome(idx)` use hardware
+    /// `EPDC_FLAG_FORCE_MONOCHROME` thresholding and are explicitly permitted.
     pub fn assert_du_updates_strictly_binary(&self) {
         for frame in &self.history {
-            let has_binary_waveform = frame
-                .plan
-                .active_regions()
-                .iter()
-                .any(|r| matches!(r.waveform, RefreshWaveform::Du | RefreshWaveform::A2));
-            if has_binary_waveform {
-                for region in frame.plan.active_regions() {
-                    if matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2) {
-                        assert_eq!(
-                            region.class,
-                            SurfaceClass::Binary,
-                            "E-ink protocol violation on frame {}: {:?} region had non-binary class {:?}",
-                            frame.frame_index,
-                            region.waveform,
-                            region.class
-                        );
-                    }
+            let mut has_strict_binary_waveform = false;
+            for (idx, region) in frame.plan.active_regions().iter().enumerate() {
+                if matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2)
+                    && !frame.plan.region_force_monochrome(idx)
+                {
+                    has_strict_binary_waveform = true;
+                    assert_eq!(
+                        region.class,
+                        SurfaceClass::Binary,
+                        "E-ink protocol violation on frame {}: {:?} region had non-binary class {:?}",
+                        frame.frame_index,
+                        region.waveform,
+                        region.class
+                    );
                 }
+            }
+            if has_strict_binary_waveform {
                 assert!(
                     frame.dirty_pixels_strictly_binary,
                     "E-ink protocol violation on frame {}: DU/A2 region contained non-binary grayscale pixels",
@@ -294,9 +297,9 @@ impl HeadlessBackend {
     fn verify_dirty_binary(&self, plan: &DamagePlan) -> bool {
         let geom = self.geometry();
         let (cw, ch) = geom.canvas_size();
-        for region in plan.active_regions() {
-            if region.class != SurfaceClass::Binary
-                || !matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2)
+        for (idx, region) in plan.active_regions().iter().enumerate() {
+            if !matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2)
+                || plan.region_force_monochrome(idx)
             {
                 continue;
             }
@@ -885,6 +888,64 @@ mod tests {
         backend.present_direct_region(&ink_region).unwrap();
         assert_eq!(backend.history().len(), 2);
         assert_eq!(backend.last_frame().unwrap().plan.active_regions(), &[ink_region]);
+        backend.assert_du_updates_strictly_binary();
+    }
+
+    #[test]
+    fn fast_first_screen_force_monochrome_text_passes_binary_audit() {
+        struct TextFirstScreenApp;
+        impl EinkApp for TextFirstScreenApp {
+            type Action = ();
+            fn update(&mut self, _: (), _: &mut AppContext<()>) {}
+            fn view(&self, ui: &mut Ui<'_, ()>) {
+                let t = *ui.theme();
+                ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
+                    ui.text(
+                        "Fast First Screen",
+                        crate::types::TextStyle::new(t.title_size, t.palette.ink),
+                    );
+                });
+            }
+        }
+
+        let backend = HeadlessBackend::new_kpw6();
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
+        let mut rt = EinkRuntime::new(TextFirstScreenApp, backend, theme);
+        let plan = rt
+            .render_frame(RefreshIntent::FastFirstScreen { fast_text: true })
+            .unwrap();
+        assert_eq!(plan.region_count, 1);
+        assert_eq!(plan.active_regions()[0].waveform, RefreshWaveform::Du);
+        assert_eq!(plan.active_regions()[0].class, SurfaceClass::UiGray);
+        assert!(plan.region_force_monochrome(0));
+        rt.backend().assert_du_updates_strictly_binary();
+    }
+
+    #[test]
+    #[should_panic(expected = "E-ink protocol violation")]
+    fn accidental_non_force_monochrome_uigrays_on_du_fails_audit() {
+        use kindle_hw::refresh::PhysicalRect;
+
+        let mut backend = HeadlessBackend::new_kpw6();
+        let r = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 128,
+            height: 128,
+        };
+        {
+            let mut surf = backend.surface_mut();
+            let r_i32 = crate::types::RectI32::from_physical_rect(r);
+            surf.fill_rect(r_i32, r_i32, Gray(128), 0);
+        }
+        let plan = DamagePlan::from_regions(&[DamageRegion {
+            rect: r,
+            class: SurfaceClass::UiGray,
+            waveform: RefreshWaveform::Du,
+            flashing: false,
+            animation: None,
+        }]);
+        backend.present(&plan).unwrap();
         backend.assert_du_updates_strictly_binary();
     }
 }

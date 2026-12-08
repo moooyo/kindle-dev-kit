@@ -9,7 +9,8 @@ use kindle_text_layout::{LaidOutPage, LayoutConfig};
 use crate::arena::{FrameArena, NodeKind};
 use crate::icons::IconId;
 use crate::types::{
-    FontFamily, Gray, GrayImageRef, ImageFit, PressStyle, RectI32, SurfaceClass, TextStyle,
+    FontFamily, Gray, GrayImageRef, ImageFit, PressStyle, RectI32, RichTextSpan, SurfaceClass,
+    TextStyle,
 };
 
 /// Individual clipped paint operation in physical canvas coordinates.
@@ -55,6 +56,7 @@ pub enum PaintCmd {
         config: LayoutConfig,
         font: FontFamily,
         color: Gray,
+        spans: Arc<[RichTextSpan]>,
     },
 }
 
@@ -183,7 +185,11 @@ fn emit_node<A>(
     }
 
     match &arena.nodes[node_idx as usize].kind {
-        NodeKind::VStack | NodeKind::HStack | NodeKind::ZStack | NodeKind::Grid { .. } => {
+        NodeKind::VStack
+        | NodeKind::HStack
+        | NodeKind::ZStack
+        | NodeKind::Grid { .. }
+        | NodeKind::Scroll { .. } => {
             for child in arena.iter_children(node_idx) {
                 emit_node(arena, child, scale, node_clip, invert_node, binary_invert, out);
             }
@@ -367,11 +373,66 @@ fn emit_node<A>(
                     config: payload.config,
                     font: payload.font,
                     color: payload.color,
+                    spans: Arc::clone(&payload.spans),
                 },
                 bounds: phys_rect,
                 clip: node_clip,
                 class: SurfaceClass::UiGray,
             });
+            for slot in payload.inline_images.iter() {
+                if !slot.image.is_valid() || slot.rect.is_empty() {
+                    continue;
+                }
+                let slot_phys = RectI32::new(
+                    phys_rect.x + slot.rect.x.saturating_mul(scale as i32),
+                    phys_rect.y + slot.rect.y.saturating_mul(scale as i32),
+                    slot.rect.w.saturating_mul(scale as i32),
+                    slot.rect.h.saturating_mul(scale as i32),
+                );
+                let slot_clip = node_clip.intersect(slot_phys);
+                if slot_clip.is_empty() {
+                    continue;
+                }
+                let fit_mode = match slot.fit {
+                    ImageFit::Contain => FitMode::Contain,
+                    ImageFit::Cover => FitMode::Cover,
+                    ImageFit::Stretch => FitMode::Stretch,
+                    ImageFit::Original => FitMode::Original,
+                };
+                if let Some(plan) = plan_image_fit(
+                    slot.image.width,
+                    slot.image.height,
+                    slot_phys.w as u32,
+                    slot_phys.h as u32,
+                    fit_mode,
+                    FitOptions {
+                        allow_upscale: true,
+                    },
+                ) {
+                    let dst = RectI32::new(
+                        slot_phys.x + plan.dst_x,
+                        slot_phys.y + plan.dst_y,
+                        plan.dst_width as i32,
+                        plan.dst_height as i32,
+                    );
+                    let src_crop = RectI32::new(
+                        plan.src_crop.x as i32,
+                        plan.src_crop.y as i32,
+                        plan.src_crop.width as i32,
+                        plan.src_crop.height as i32,
+                    );
+                    out.push(TaggedCmd {
+                        cmd: PaintCmd::DrawImage {
+                            dst,
+                            src_crop,
+                            image: slot.image.clone(),
+                        },
+                        bounds: dst.intersect(slot_phys),
+                        clip: slot_clip,
+                        class: slot.image.class,
+                    });
+                }
+            }
         }
         NodeKind::ProgressBar {
             ratio_milli,

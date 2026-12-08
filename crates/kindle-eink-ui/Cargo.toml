@@ -11,6 +11,7 @@ default = ["skrifa-font"]
 skrifa-font = ["dep:skrifa"]
 
 [dependencies]
+kindle-fonts = { path = "../kindle-fonts" }
 kindle-hw = { path = "../kindle-hw" }
 kindle-imaging = { path = "../kindle-imaging" }
 kindle-ime = { path = "../kindle-ime" }

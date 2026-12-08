@@ -1,0 +1,9 @@
+[package]
+name = "kindle-storage"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Kindle bounded storage, atomic file I/O, private record directories, archive guards, SQLite pragmas, disk cache, and weighted LRU primitives"
+
+[dependencies]
+libc = "0.2"

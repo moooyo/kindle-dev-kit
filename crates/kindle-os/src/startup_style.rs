@@ -11,7 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::storage_io::write_file_atomic;
+use kindle_storage::storage_io::write_file_atomic;
 
 pub const DEFAULT_SIDECAR_FILENAME: &str = "startup-style";
 const MAX_SIDECAR_BYTES: usize = 128;

@@ -21,6 +21,7 @@ pub mod icons;
 pub mod input;
 pub mod kindle_loop;
 pub mod layout;
+pub mod preview;
 pub mod raster;
 pub mod runtime;
 pub mod stylus;
@@ -38,7 +39,8 @@ pub use diff::{
 pub use display_list::{DisplayList, PaintCmd, TaggedCmd};
 pub use font::{
     DEFAULT_ATLAS_BUDGET_BYTES, FallbackFont, FontError, FontFaceEngine, FontId, FontMetrics,
-    FontRegistry, GlyphAtlas, GlyphBitmap, GlyphKey, quantize_px_q4,
+    FontRegistry, GlyphAtlas, GlyphBitmap, GlyphKey, SharedFontBundle, SharedGlyphMeasurer,
+    compute_font_fingerprint, quantize_px_q4,
 };
 #[cfg(feature = "skrifa-font")]
 pub use font::{MmapFont, SkrifaFace};
@@ -47,19 +49,25 @@ pub use headless::{
 };
 pub use icons::{IconId, draw_icon};
 pub use input::{
-    Gesture, GestureOutcome, GestureRecognizer, LONG_PRESS_MS, MAX_SWIPE_MS, SWIPE_DISTANCE_PX,
-    TouchEvent,
+    DRAG_SLOP_PX, Gesture, GestureOutcome, GestureRecognizer, LONG_PRESS_MS, MAX_SWIPE_MS,
+    PinchPhase, SWIPE_DISTANCE_PX, TouchEvent,
 };
 #[cfg(target_os = "linux")]
 pub use kindle_loop::{
-    EvdevStylusReader, EvdevTouchReader, KindleRunConfig, libc_event_to_raw, run_kindle_app,
-    run_kindle_event_loop, run_kindle_event_loop_with_stylus,
+    EvdevStylusReader, EvdevTouchReader, KindleHardware, KindleRunConfig, SysfsFrontlightBackend,
+    libc_event_to_raw, open_hardware_with_supervisor, run_kindle_app, run_kindle_event_loop,
+    run_kindle_event_loop_with_stylus,
 };
 pub use kindle_loop::{
-    AppProxy, EVDEV_READ_BATCH, EvdevTouchDecoder, EventLoopCore, FrontlightControl, HardwareEvent,
-    LifecyclePhase, RawEvdevEvent, TimerQueue, TouchCalibration,
+    AppProxy, BackgroundWorker, CancellationToken, EVDEV_READ_BATCH, EvdevTouchDecoder,
+    EventLoopCore, FrontlightControl, HardwareEvent, LifecyclePhase, MAX_MT_SLOTS, RawEvdevEvent,
+    TimerQueue, TouchCalibration,
 };
-pub use layout::{compute_layout, hit_node_id, hit_test};
+pub use layout::{
+    LayoutScratch, compute_layout, compute_layout_with_scratch, hit_node_id, hit_test,
+    is_blocked_by_modal,
+};
+pub use preview::{PreviewConfig, PreviewResponse, PreviewSession, serve_preview};
 pub use raster::{
     BoundedRasterizer, FLATNESS_PX, MAX_EDGE, MAX_SEGMENTS, MAX_SUBDIV_DEPTH, RasterError,
     RasterizedMask, StemDarkeningProfile, eink_gamma_lut, eink_gamma_lut_for,
@@ -69,26 +77,27 @@ pub use raster::{
 pub use runtime::KindleFbBackend;
 pub use runtime::{
     AppContext, DisplayBackend, EinkApp, EinkRuntime, InFlightTracker, InFlightUpdate,
-    MAX_IN_FLIGHT_UPDATES,
+    MAX_IN_FLIGHT_UPDATES, TimerCommand,
 };
 pub use stylus::{
     DEFAULT_INK_FLUSH_INTERVAL_MS, DEFAULT_INK_REFINE_DELAY_MS, DEFAULT_PALM_COOLDOWN_MS,
-    EvdevStylusDecoder, InkConfig, InkFastPath, InkFlushRequest, PalmRejectionGate,
-    StylusCalibration, StylusEvent, StylusPoint, StylusSample, StylusStroke, StylusTool,
-    align_rect_4px, catmull_rom,
+    EvdevStylusDecoder, InkConfig, InkFastPath, InkFastPathConfig, InkFlushRequest,
+    PalmRejectionGate, StylusCalibration, StylusEvent, StylusPoint, StylusSample, StylusStroke,
+    StylusTool, align_rect_4px, catmull_rom,
 };
 pub use surface::{PhysicalSurface, Rotation, SurfaceGeometry};
 pub use text_input::{AdmissionPolicy, AdmissionRejectReason, TextInputState, text_input};
 pub use theme::{Palette, ThemeMetrics};
 pub use types::{
-    Align, BoxStyle, Edges, FontFamily, Gray, GrayImageRef, ImageFit, Justify, LayoutStyle,
-    PointI32, PressStyle, RectI32, RefreshIntent, Size, SurfaceClass, TextAlign, TextStyle,
+    Align, BoxStyle, Edges, FontFamily, Gray, GrayImageRef, ImageFit, InlineImageSlot, Justify,
+    LayoutStyle, PointI32, PressStyle, RectI32, RefreshIntent, RichTextSpan, Size, SurfaceClass,
+    TextAlign, TextSpanStyle, TextStyle, render_qr_image_gray8,
 };
 pub use widgets::{
     CatalogEntry, DEFAULT_FRONTLIGHT_PRESETS, FrontlightPreset, KeyboardAction, KeyboardOutcome,
-    PopoverItem, action_button, apply_keyboard_action, bottom_nav, catalog_shell, cover_card,
-    empty_state, filter_chip, frontlight_panel, icon_button, modal_dialog, page_bar, page_header,
-    popover_menu, radio_row, reader_header, reader_toolbar, refresh_policy_panel,
-    segmented_control, sleep_screen, slider, tab_strip, toast, toggle_row, touch_keyboard,
-    waiting_indicator,
+    PopoverItem, VirtualListWindow, action_button, apply_keyboard_action, bottom_nav,
+    catalog_shell, cover_card, empty_state, filter_chip, frontlight_panel, icon_button,
+    modal_backdrop, modal_dialog, page_bar, page_header, popover_menu, radio_row, reader_header,
+    reader_toolbar, refresh_policy_panel, segmented_control, sleep_screen, slider, tab_strip,
+    toast, toggle_row, touch_keyboard, virtual_list, virtual_list_range, waiting_indicator,
 };

@@ -172,7 +172,7 @@ kindle_cc_musl_static() {
     shift
     "$_kcb_zig" cc \
         -target arm-linux-musleabihf \
-        -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
+        -mcpu=cortex_a7 \
         -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong \
         -static -s "$@"
 }

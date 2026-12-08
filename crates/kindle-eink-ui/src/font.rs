@@ -1,11 +1,18 @@
-//! Font engines (`SkrifaFace` + read-only `MmapFont`, plus zero-asset
-//! `FallbackFont`) and an 8 MiB bounded LRU [`GlyphAtlas`].
+//! Font engines (`SkrifaFace` + single-mmap `MmapSharedAsset` / `MmapFont`,
+//! ordered multi-font fallback chains, zero-asset `FallbackFont`), an 8 MiB
+//! bounded LRU [`GlyphAtlas`] with scoped invalidation & atomic `KGLC` warm
+//! cache, and the unified [`SharedFontBundle`] loader.
 
 use std::fmt;
+use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(feature = "skrifa-font")]
+use kindle_fonts::MmapSharedAsset;
+use kindle_fonts::{DEFAULT_SHARED_ROOT, FONTS_SUBDIR, SharedAssetStore};
+use kindle_hw::storage_io::write_file_atomic;
 use kindle_hw::{OversizePolicy, WeightedLru};
 use kindle_text_layout::GlyphMeasurer;
 
@@ -21,13 +28,21 @@ pub const DEFAULT_ATLAS_BUDGET_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(feature = "skrifa-font")]
 pub const MAX_FONT_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Logical identifier for a registered font face inside [`FontRegistry`].
+/// Logical identifier for a registered font slot inside [`FontRegistry`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct FontId(pub u16);
 
 impl FontId {
     pub const SANS: Self = Self(0);
     pub const SERIF: Self = Self(1);
+    pub const SANS_BOLD: Self = Self(2);
+    pub const SERIF_BOLD: Self = Self(3);
+    pub const MONO: Self = Self(4);
+
+    #[inline]
+    pub const fn is_serif(self) -> bool {
+        matches!(self.0, 1 | 3)
+    }
 }
 
 /// Vertical typographic metrics in pixels for a given font size.
@@ -118,6 +133,13 @@ pub trait FontFaceEngine: Send + Sync {
         0.0
     }
 
+    /// Return `true` iff this face defines a glyph for `ch` (used by
+    /// [`FontRegistry`] to cascade through ordered multi-font fallback chains).
+    #[inline]
+    fn has_glyph(&self, _ch: char) -> bool {
+        true
+    }
+
     /// Rasterize a glyph using an explicit [`StemDarkeningProfile`] (e.g.
     /// stronger stem darkening for Serif/Songti faces at small sizes).
     #[inline]
@@ -188,8 +210,35 @@ impl GlyphAtlas {
             return Some(hit.clone());
         }
         self.misses = self.misses.saturating_add(1);
-        let profile = StemDarkeningProfile::from_is_serif(font_id == FontId::SERIF);
+        let profile = StemDarkeningProfile::from_is_serif(font_id.is_serif());
         let bitmap = engine.rasterize_with_profile(ch, (key.px_q4 as f32) / 16.0, profile)?;
+        let weight = bitmap.byte_weight();
+        self.lru
+            .insert(key, bitmap.clone(), weight, OversizePolicy::RemoveExisting);
+        Some(bitmap)
+    }
+
+    /// Look up `(font_id, px, ch)` in the atlas, promoting it on hit; if
+    /// absent, invoke `rasterize(px_f, profile)` and insert the resulting bitmap.
+    pub fn get_or_insert_with(
+        &mut self,
+        font_id: FontId,
+        ch: char,
+        px: f32,
+        rasterize: impl FnOnce(f32, StemDarkeningProfile) -> Option<GlyphBitmap>,
+    ) -> Option<GlyphBitmap> {
+        let key = GlyphKey {
+            font_id,
+            px_q4: quantize_px_q4(px),
+            ch,
+        };
+        if let Some(hit) = self.lru.get(&key) {
+            self.hits = self.hits.saturating_add(1);
+            return Some(hit.clone());
+        }
+        self.misses = self.misses.saturating_add(1);
+        let profile = StemDarkeningProfile::from_is_serif(font_id.is_serif());
+        let bitmap = rasterize((key.px_q4 as f32) / 16.0, profile)?;
         let weight = bitmap.byte_weight();
         self.lru
             .insert(key, bitmap.clone(), weight, OversizePolicy::RemoveExisting);
@@ -224,6 +273,21 @@ impl GlyphAtlas {
         self.lru.clear();
         self.hits = 0;
         self.misses = 0;
+    }
+
+    /// Evict only cached glyphs belonging to `font_id`, keeping all other font
+    /// families hot in the 8 MiB atlas (e.g. when a Stage-2 deferred serif face
+    /// loads while Stage-1 sans UI glyphs remain cached).
+    pub fn clear_font(&mut self, font_id: FontId) {
+        let stale: Vec<GlyphKey> = self
+            .lru
+            .iter()
+            .filter(|(k, _)| k.font_id == font_id)
+            .map(|(k, _)| *k)
+            .collect();
+        for key in stale {
+            self.lru.remove(&key);
+        }
     }
 
     /// Non-mutating advance lookup from already-cached glyphs (zero font-engine
@@ -357,9 +421,7 @@ impl GlyphAtlas {
         {
             std::fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension("bin.tmp");
-        std::fs::write(&tmp, &buf)?;
-        std::fs::rename(&tmp, path)?;
+        write_file_atomic(path, &buf, 0o644, false)?;
         Ok(written)
     }
 }
@@ -555,7 +617,6 @@ fn ascii_5x7_pattern(ch: char) -> [u8; 7] {
 
 #[cfg(feature = "skrifa-font")]
 mod skrifa_impl {
-    use std::collections::HashMap;
     use std::fs::File;
     use std::os::fd::AsRawFd;
     use std::ptr;
@@ -571,6 +632,12 @@ mod skrifa_impl {
     use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
     use super::*;
+
+    const UNICODE_GLYPH_CAP: usize = 16_384;
+    const ADVANCE_CAP: usize = 32_768;
+    const METRICS_CAP: usize = 128;
+    const KERN_CAP: usize = 4_096;
+    const HINTER_CACHE_SLOTS: usize = 8;
 
     /// Read-only `MAP_SHARED` memory-mapped font file advised with
     /// `MADV_RANDOM` so CJK glyph lookups avoid read-ahead page bloat.
@@ -657,6 +724,7 @@ mod skrifa_impl {
 
     enum FontBacking {
         Mmap(MmapFont),
+        SharedAsset(MmapSharedAsset),
         Owned(Arc<[u8]>),
     }
 
@@ -665,6 +733,7 @@ mod skrifa_impl {
         fn as_bytes(&self) -> &[u8] {
             match self {
                 Self::Mmap(m) => m.as_bytes(),
+                Self::SharedAsset(a) => a.as_bytes(),
                 Self::Owned(b) => b,
             }
         }
@@ -672,14 +741,15 @@ mod skrifa_impl {
 
     struct SkrifaCache {
         ascii_glyphs: [Option<Option<GlyphId>>; 128],
-        unicode_glyphs: HashMap<char, Option<GlyphId>>,
-        advances: HashMap<(u16, u32), f32>,
-        metrics_by_size: HashMap<u16, FontMetrics>,
-        kern_pairs: HashMap<(u32, u32), i16>,
+        unicode_glyphs: WeightedLru<char, Option<GlyphId>>,
+        advances: WeightedLru<(u16, u32), f32>,
+        metrics_by_size: WeightedLru<u16, FontMetrics>,
+        kern_pairs: WeightedLru<(u32, u32), i16>,
         units_per_em: u16,
         gpos_kern_lookups: Option<Vec<u16>>,
-        hinter_px_q4: u16,
-        hinter: Option<HintingInstance>,
+        /// MRU-ordered multi-size hinting instance cache (up to 8 sizes) to
+        /// prevent per-frame hinter thrashing between title/body/footer sizes.
+        hinters: Vec<(u16, HintingInstance)>,
         rasterizer: BoundedRasterizer,
     }
 
@@ -687,14 +757,13 @@ mod skrifa_impl {
         fn new() -> Self {
             Self {
                 ascii_glyphs: [None; 128],
-                unicode_glyphs: HashMap::new(),
-                advances: HashMap::new(),
-                metrics_by_size: HashMap::new(),
-                kern_pairs: HashMap::new(),
+                unicode_glyphs: WeightedLru::new(UNICODE_GLYPH_CAP, Some(UNICODE_GLYPH_CAP)),
+                advances: WeightedLru::new(ADVANCE_CAP, Some(ADVANCE_CAP)),
+                metrics_by_size: WeightedLru::new(METRICS_CAP, Some(METRICS_CAP)),
+                kern_pairs: WeightedLru::new(KERN_CAP, Some(KERN_CAP)),
                 units_per_em: 0,
                 gpos_kern_lookups: None,
-                hinter_px_q4: 0,
-                hinter: None,
+                hinters: Vec::with_capacity(HINTER_CACHE_SLOTS),
                 rasterizer: BoundedRasterizer::new(),
             }
         }
@@ -759,6 +828,28 @@ mod skrifa_impl {
             })
         }
 
+        /// Construct a [`SkrifaFace`] backed directly by an already-mapped
+        /// [`kindle_fonts::MmapSharedAsset`] without double-`mmap`ing the font.
+        pub fn from_mapped_asset(
+            asset: MmapSharedAsset,
+            face_index: u32,
+        ) -> io::Result<Self> {
+            if asset.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "shared font asset is empty",
+                ));
+            }
+            FontRef::from_index(asset.as_bytes(), face_index)
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+            Ok(Self {
+                backing: FontBacking::SharedAsset(asset),
+                face_index,
+                stem_profile: StemDarkeningProfile::Sans,
+                cache: Mutex::new(SkrifaCache::new()),
+            })
+        }
+
         pub fn from_bytes(bytes: Arc<[u8]>, face_index: u32) -> Result<Self, FontError> {
             if bytes.is_empty() {
                 return Err(FontError::EmptyFile);
@@ -804,9 +895,9 @@ mod skrifa_impl {
                 return cached;
             }
             let mapped = font.charmap().map(cp);
-            if cache.unicode_glyphs.len() < 16_384 {
-                cache.unicode_glyphs.insert(ch, mapped);
-            }
+            cache
+                .unicode_glyphs
+                .insert(ch, mapped, 1, OversizePolicy::RemoveExisting);
             mapped
         }
 
@@ -829,9 +920,9 @@ mod skrifa_impl {
             let adv = gm
                 .advance_width(gid)
                 .unwrap_or_else(|| FontFaceEngine::advance(&FallbackFont, ch, px));
-            if cache.advances.len() < 32_768 {
-                cache.advances.insert(key, adv);
-            }
+            cache
+                .advances
+                .insert(key, adv, 1, OversizePolicy::RemoveExisting);
             adv
         }
 
@@ -983,9 +1074,9 @@ mod skrifa_impl {
             } else {
                 Self::query_legacy_kern_fu(font, lgid, rgid).unwrap_or(0)
             };
-            if cache.kern_pairs.len() < 4096 {
-                cache.kern_pairs.insert(key, fu);
-            }
+            cache
+                .kern_pairs
+                .insert(key, fu, 1, OversizePolicy::RemoveExisting);
             fu
         }
 
@@ -1019,26 +1110,38 @@ mod skrifa_impl {
             let location = LocationRef::default();
             let options = Self::hinting_options();
 
-            if cache.hinter_px_q4 != px_q4 || cache.hinter.is_none() {
-                match cache.hinter.as_mut() {
-                    Some(existing) => {
-                        if existing
-                            .reconfigure(&outlines, size, location, options)
-                            .is_err()
-                        {
-                            cache.hinter = None;
-                        }
-                    }
-                    None => {
-                        cache.hinter = HintingInstance::new(&outlines, size, location, options).ok();
-                    }
+            let has_hinter = if let Some(pos) = cache.hinters.iter().position(|(k, _)| *k == px_q4)
+            {
+                if pos > 0 {
+                    cache.hinters[..=pos].rotate_right(1);
                 }
-                cache.hinter_px_q4 = px_q4;
-            }
+                true
+            } else if cache.hinters.len() < HINTER_CACHE_SLOTS {
+                if let Ok(inst) = HintingInstance::new(&outlines, size, location, options) {
+                    cache.hinters.insert(0, (px_q4, inst));
+                    true
+                } else {
+                    false
+                }
+            } else if let Some((_, mut recycled)) = cache.hinters.pop() {
+                if recycled
+                    .reconfigure(&outlines, size, location, options)
+                    .is_ok()
+                {
+                    cache.hinters.insert(0, (px_q4, recycled));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
 
             let cache_ref = &mut *cache;
             cache_ref.rasterizer.clear();
-            let draw_result = if let Some(hinter) = cache_ref.hinter.as_ref() {
+            let draw_result = if has_hinter
+                && let Some((_, hinter)) = cache_ref.hinters.first()
+            {
                 let mut pen = YFlipPen {
                     rasterizer: &mut cache_ref.rasterizer,
                 };
@@ -1143,10 +1246,23 @@ mod skrifa_impl {
                 descent,
                 line_height,
             };
-            if cache.metrics_by_size.len() < 128 {
-                cache.metrics_by_size.insert(px_q4, out);
-            }
+            cache
+                .metrics_by_size
+                .insert(px_q4, out, 1, OversizePolicy::RemoveExisting);
             out
+        }
+
+        fn has_glyph(&self, ch: char) -> bool {
+            if ch == '\r' || ch == '\n' {
+                return true;
+            }
+            let Some(font) = self.font_ref() else {
+                return false;
+            };
+            let Ok(mut cache) = self.cache.lock() else {
+                return false;
+            };
+            Self::lookup_glyph_id(&font, &mut cache, ch).is_some()
         }
 
         fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
@@ -1167,11 +1283,16 @@ mod skrifa_impl {
 #[cfg(feature = "skrifa-font")]
 pub use skrifa_impl::{MmapFont, SkrifaFace};
 
-/// Registry owning the active Sans/Serif font faces and the shared 8 MiB
+/// Registry owning ordered multi-font fallback chains for Sans, Serif,
+/// optional Bold/Mono slots, global fallbacks, and the shared 8 MiB
 /// [`GlyphAtlas`].
 pub struct FontRegistry {
-    sans: Arc<dyn FontFaceEngine>,
-    serif: Option<Arc<dyn FontFaceEngine>>,
+    sans: Vec<Arc<dyn FontFaceEngine>>,
+    serif: Vec<Arc<dyn FontFaceEngine>>,
+    sans_bold: Vec<Arc<dyn FontFaceEngine>>,
+    serif_bold: Vec<Arc<dyn FontFaceEngine>>,
+    mono: Vec<Arc<dyn FontFaceEngine>>,
+    fallbacks: Vec<Arc<dyn FontFaceEngine>>,
     atlas: GlyphAtlas,
 }
 
@@ -1184,8 +1305,12 @@ impl Default for FontRegistry {
 impl FontRegistry {
     pub fn new_fallback() -> Self {
         Self {
-            sans: Arc::new(FallbackFont),
-            serif: None,
+            sans: vec![Arc::new(FallbackFont)],
+            serif: Vec::new(),
+            sans_bold: Vec::new(),
+            serif_bold: Vec::new(),
+            mono: Vec::new(),
+            fallbacks: Vec::new(),
             atlas: GlyphAtlas::default(),
         }
     }
@@ -1195,14 +1320,119 @@ impl FontRegistry {
         self
     }
 
+    pub fn with_sans(mut self, face: Arc<dyn FontFaceEngine>) -> Self {
+        self.set_sans(face);
+        self
+    }
+
+    pub fn with_serif(mut self, face: Arc<dyn FontFaceEngine>) -> Self {
+        self.set_serif(face);
+        self
+    }
+
+    pub fn with_sans_bold(mut self, face: Arc<dyn FontFaceEngine>) -> Self {
+        self.set_sans_bold(face);
+        self
+    }
+
+    pub fn with_serif_bold(mut self, face: Arc<dyn FontFaceEngine>) -> Self {
+        self.set_serif_bold(face);
+        self
+    }
+
+    pub fn with_mono(mut self, face: Arc<dyn FontFaceEngine>) -> Self {
+        self.set_mono(face);
+        self
+    }
+
+    /// Replace the primary Sans face, evicting only `FontId::SANS` glyphs from
+    /// the atlas so cached Serif/Bold/Mono glyphs stay warm.
     pub fn set_sans(&mut self, face: Arc<dyn FontFaceEngine>) {
-        self.sans = face;
+        self.sans.clear();
+        self.sans.push(face);
+        self.atlas.clear_font(FontId::SANS);
+    }
+
+    /// Replace the primary Serif face, evicting only `FontId::SERIF` glyphs
+    /// from the atlas so Stage-1 Sans UI glyphs remain hot.
+    pub fn set_serif(&mut self, face: Arc<dyn FontFaceEngine>) {
+        self.serif.clear();
+        self.serif.push(face);
+        self.atlas.clear_font(FontId::SERIF);
+    }
+
+    /// Register a dedicated Sans Bold face (avoids synthetic double-strike bold).
+    pub fn set_sans_bold(&mut self, face: Arc<dyn FontFaceEngine>) {
+        self.sans_bold.clear();
+        self.sans_bold.push(face);
+        self.atlas.clear_font(FontId::SANS_BOLD);
+    }
+
+    /// Register a dedicated Serif Bold face (avoids synthetic double-strike bold).
+    pub fn set_serif_bold(&mut self, face: Arc<dyn FontFaceEngine>) {
+        self.serif_bold.clear();
+        self.serif_bold.push(face);
+        self.atlas.clear_font(FontId::SERIF_BOLD);
+    }
+
+    /// Register a dedicated Monospace face.
+    pub fn set_mono(&mut self, face: Arc<dyn FontFaceEngine>) {
+        self.mono.clear();
+        self.mono.push(face);
+        self.atlas.clear_font(FontId::MONO);
+    }
+
+    /// Replace the entire ordered fallback chain for `family`, evicting only
+    /// that family's cached glyphs.
+    pub fn set_chain(&mut self, family: FontFamily, faces: Vec<Arc<dyn FontFaceEngine>>) {
+        match family {
+            FontFamily::Sans => {
+                self.sans = if faces.is_empty() {
+                    vec![Arc::new(FallbackFont)]
+                } else {
+                    faces
+                };
+                self.atlas.clear_font(FontId::SANS);
+            }
+            FontFamily::Serif => {
+                self.serif = faces;
+                self.atlas.clear_font(FontId::SERIF);
+            }
+        }
+    }
+
+    /// Append a fallback face to the ordered chain for `family` (e.g. a CJK or
+    /// symbol supplemental font behind a Latin/subsetted primary face).
+    pub fn add_fallback(&mut self, family: FontFamily, face: Arc<dyn FontFaceEngine>) {
+        match family {
+            FontFamily::Sans => {
+                self.sans.push(face);
+                self.atlas.clear_font(FontId::SANS);
+            }
+            FontFamily::Serif => {
+                if self.serif.is_empty() {
+                    self.serif.extend(self.sans.iter().cloned());
+                }
+                self.serif.push(face);
+                self.atlas.clear_font(FontId::SERIF);
+            }
+        }
+    }
+
+    /// Append a global fallback face consulted after every family chain before
+    /// falling back to geometric [`FallbackFont`].
+    pub fn add_global_fallback(&mut self, face: Arc<dyn FontFaceEngine>) {
+        self.fallbacks.push(face);
         self.atlas.clear();
     }
 
-    pub fn set_serif(&mut self, face: Arc<dyn FontFaceEngine>) {
-        self.serif = Some(face);
-        self.atlas.clear();
+    /// Return `true` iff a dedicated bold face chain is registered for `family`.
+    #[inline]
+    pub fn has_bold_face(&self, family: FontFamily) -> bool {
+        match family {
+            FontFamily::Sans => !self.sans_bold.is_empty(),
+            FontFamily::Serif => !self.serif_bold.is_empty(),
+        }
     }
 
     #[cfg(feature = "skrifa-font")]
@@ -1220,30 +1450,82 @@ impl FontRegistry {
     }
 
     #[inline]
-    pub fn face(&self, family: FontFamily) -> (FontId, &dyn FontFaceEngine) {
+    fn resolve_chain(&self, family: FontFamily, bold: bool) -> (FontId, &[Arc<dyn FontFaceEngine>]) {
+        if bold {
+            match family {
+                FontFamily::Sans if !self.sans_bold.is_empty() => {
+                    return (FontId::SANS_BOLD, &self.sans_bold);
+                }
+                FontFamily::Serif if !self.serif_bold.is_empty() => {
+                    return (FontId::SERIF_BOLD, &self.serif_bold);
+                }
+                _ => {}
+            }
+        }
         match family {
-            FontFamily::Sans => (FontId::SANS, self.sans.as_ref()),
-            FontFamily::Serif => match self.serif.as_ref() {
-                Some(serif) => (FontId::SERIF, serif.as_ref()),
-                None => (FontId::SANS, self.sans.as_ref()),
-            },
+            FontFamily::Sans => (FontId::SANS, &self.sans),
+            FontFamily::Serif => {
+                if !self.serif.is_empty() {
+                    (FontId::SERIF, &self.serif)
+                } else {
+                    (FontId::SANS, &self.sans)
+                }
+            }
         }
     }
 
     #[inline]
+    fn pick_face_for_char<'a>(
+        primary: &'a [Arc<dyn FontFaceEngine>],
+        fallbacks: &'a [Arc<dyn FontFaceEngine>],
+        ch: char,
+    ) -> Option<&'a dyn FontFaceEngine> {
+        for face in primary.iter().chain(fallbacks.iter()) {
+            if face.has_glyph(ch) {
+                return Some(face.as_ref());
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn face(&self, family: FontFamily) -> (FontId, &dyn FontFaceEngine) {
+        let (id, chain) = self.resolve_chain(family, false);
+        let primary = chain
+            .first()
+            .map(Arc::as_ref)
+            .unwrap_or(&FallbackFont as &dyn FontFaceEngine);
+        (id, primary)
+    }
+
+    #[inline]
     pub fn advance(&self, family: FontFamily, px: f32, ch: char) -> f32 {
-        let (font_id, face) = self.face(family);
+        self.advance_styled(family, false, px, ch)
+    }
+
+    #[inline]
+    pub fn advance_styled(&self, family: FontFamily, bold: bool, px: f32, ch: char) -> f32 {
+        let (font_id, chain) = self.resolve_chain(family, bold);
         if let Some(adv) = self.atlas.peek_advance(font_id, ch, px) {
             return adv;
         }
-        face.advance(ch, px)
+        match Self::pick_face_for_char(chain, &self.fallbacks, ch) {
+            Some(face) => face.advance(ch, px),
+            None => FontFaceEngine::advance(&FallbackFont, ch, px),
+        }
     }
 
     /// Horizontal pair kerning adjustment in physical pixels between `left` and
     /// `right` at pixel size `px`.
     #[inline]
     pub fn kerning(&self, family: FontFamily, px: f32, left: char, right: char) -> f32 {
-        self.face(family).1.kerning(left, right, px)
+        let (_, chain) = self.resolve_chain(family, false);
+        for face in chain.iter().chain(self.fallbacks.iter()) {
+            if face.has_glyph(left) && face.has_glyph(right) {
+                return face.kerning(left, right, px);
+            }
+        }
+        0.0
     }
 
     #[inline]
@@ -1253,34 +1535,102 @@ impl FontRegistry {
 
     /// Measure the total horizontal advance width of a single-line string.
     pub fn measure_text(&self, family: FontFamily, px: f32, text: &str) -> f32 {
-        let (font_id, face) = self.face(family);
+        self.measure_text_styled(family, false, px, text)
+    }
+
+    /// Measure the total horizontal advance width of a styled single-line string.
+    pub fn measure_text_styled(
+        &self,
+        family: FontFamily,
+        bold: bool,
+        px: f32,
+        text: &str,
+    ) -> f32 {
+        let (font_id, chain) = self.resolve_chain(family, bold);
         let mut width = 0.0_f32;
         for ch in text.chars() {
-            width += self
-                .atlas
-                .peek_advance(font_id, ch, px)
-                .unwrap_or_else(|| face.advance(ch, px));
+            width += self.atlas.peek_advance(font_id, ch, px).unwrap_or_else(|| {
+                match Self::pick_face_for_char(chain, &self.fallbacks, ch) {
+                    Some(face) => face.advance(ch, px),
+                    None => FontFaceEngine::advance(&FallbackFont, ch, px),
+                }
+            });
         }
         width
     }
 
-    /// Fetch or rasterize a glyph into the bounded [`GlyphAtlas`].
+    /// Fetch or rasterize a glyph into the bounded [`GlyphAtlas`], cascading
+    /// through the ordered fallback chain for `family` before falling back to
+    /// [`FallbackFont`].
     pub fn glyph(&mut self, family: FontFamily, px: f32, ch: char) -> Option<GlyphBitmap> {
-        let (font_id, engine_arc) = match family {
-            FontFamily::Sans => (FontId::SANS, Arc::clone(&self.sans)),
-            FontFamily::Serif => match self.serif.as_ref() {
-                Some(serif) => (FontId::SERIF, Arc::clone(serif)),
-                None => (FontId::SANS, Arc::clone(&self.sans)),
-            },
+        self.glyph_styled(family, false, px, ch)
+    }
+
+    /// Fetch or rasterize a glyph for `(family, bold)`, preferring any
+    /// registered bold face chain when `bold == true`.
+    pub fn glyph_styled(
+        &mut self,
+        family: FontFamily,
+        bold: bool,
+        px: f32,
+        ch: char,
+    ) -> Option<GlyphBitmap> {
+        let font_id = if bold {
+            match family {
+                FontFamily::Sans if !self.sans_bold.is_empty() => FontId::SANS_BOLD,
+                FontFamily::Serif if !self.serif_bold.is_empty() => FontId::SERIF_BOLD,
+                FontFamily::Serif if !self.serif.is_empty() => FontId::SERIF,
+                _ => FontId::SANS,
+            }
+        } else {
+            match family {
+                FontFamily::Sans => FontId::SANS,
+                FontFamily::Serif if !self.serif.is_empty() => FontId::SERIF,
+                FontFamily::Serif => FontId::SANS,
+            }
         };
-        if let Some(bmp) = self
-            .atlas
-            .get_or_rasterize(font_id, engine_arc.as_ref(), ch, px)
-        {
-            return Some(bmp);
+
+        let chain: &[Arc<dyn FontFaceEngine>] = match font_id {
+            FontId::SANS_BOLD => &self.sans_bold,
+            FontId::SERIF_BOLD => &self.serif_bold,
+            FontId::SERIF => &self.serif,
+            _ => &self.sans,
+        };
+        let fallbacks = &self.fallbacks;
+
+        self.atlas.get_or_insert_with(font_id, ch, px, |px_f, profile| {
+            for face in chain.iter().chain(fallbacks.iter()) {
+                if !face.has_glyph(ch) {
+                    continue;
+                }
+                if let Some(bmp) = face.rasterize_with_profile(ch, px_f, profile) {
+                    return Some(bmp);
+                }
+            }
+            FallbackFont.rasterize(ch, px_f)
+        })
+    }
+
+    /// Fetch or rasterize a glyph from the registered Monospace chain (falling
+    /// back to Sans when no monospace face is configured).
+    pub fn glyph_mono(&mut self, px: f32, ch: char) -> Option<GlyphBitmap> {
+        if self.mono.is_empty() {
+            return self.glyph(FontFamily::Sans, px, ch);
         }
-        // Fallback when a subsetted font lacks a requested glyph.
-        FallbackFont.rasterize(ch, px)
+        let chain = &self.mono;
+        let fallbacks = &self.fallbacks;
+        self.atlas
+            .get_or_insert_with(FontId::MONO, ch, px, |px_f, profile| {
+                for face in chain.iter().chain(fallbacks.iter()) {
+                    if !face.has_glyph(ch) {
+                        continue;
+                    }
+                    if let Some(bmp) = face.rasterize_with_profile(ch, px_f, profile) {
+                        return Some(bmp);
+                    }
+                }
+                FallbackFont.rasterize(ch, px_f)
+            })
     }
 
     pub fn atlas(&self) -> &GlyphAtlas {
@@ -1304,6 +1654,275 @@ impl FontRegistry {
         max_entries: usize,
     ) -> std::io::Result<usize> {
         self.atlas.save_warm_cache(path, font_fingerprint, max_entries)
+    }
+}
+
+/// Compute a deterministic 64-bit FNV-1a fingerprint from font file paths and
+/// byte lengths (zero file-content reads) for `KGLC` warm-cache validation.
+pub fn compute_font_fingerprint(paths: &[Option<&Path>]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for opt in paths {
+        match opt {
+            Some(p) => {
+                feed(p.to_string_lossy().as_bytes());
+                let len = fs::metadata(p).map_or(0u64, |m| m.len());
+                feed(&len.to_le_bytes());
+            }
+            None => feed(&[0u8]),
+        }
+    }
+    h
+}
+
+/// Shared [`kindle_text_layout::GlyphMeasurer`] backed by the exact same
+/// `Arc<dyn FontFaceEngine>` faces registered in [`FontRegistry`], keeping UI
+/// rendering and book pagination metrics bit-identical.
+#[derive(Clone)]
+pub struct SharedGlyphMeasurer {
+    sans: Arc<dyn FontFaceEngine>,
+    serif: Arc<dyn FontFaceEngine>,
+    active_family: FontFamily,
+}
+
+impl Default for SharedGlyphMeasurer {
+    fn default() -> Self {
+        let fb: Arc<dyn FontFaceEngine> = Arc::new(FallbackFont);
+        Self {
+            sans: Arc::clone(&fb),
+            serif: fb,
+            active_family: FontFamily::Serif,
+        }
+    }
+}
+
+impl SharedGlyphMeasurer {
+    pub fn new(sans: Arc<dyn FontFaceEngine>, serif: Arc<dyn FontFaceEngine>) -> Self {
+        Self {
+            sans,
+            serif,
+            active_family: FontFamily::Serif,
+        }
+    }
+
+    pub fn for_family(&self, family: FontFamily) -> Self {
+        Self {
+            sans: Arc::clone(&self.sans),
+            serif: Arc::clone(&self.serif),
+            active_family: family,
+        }
+    }
+
+    pub fn set_sans(&mut self, face: Arc<dyn FontFaceEngine>) {
+        self.sans = face;
+    }
+
+    pub fn set_serif(&mut self, face: Arc<dyn FontFaceEngine>) {
+        self.serif = face;
+    }
+
+    pub fn sans_face(&self) -> Arc<dyn FontFaceEngine> {
+        Arc::clone(&self.sans)
+    }
+
+    pub fn serif_face(&self) -> Arc<dyn FontFaceEngine> {
+        Arc::clone(&self.serif)
+    }
+}
+
+impl GlyphMeasurer for SharedGlyphMeasurer {
+    #[inline]
+    fn advance(&self, ch: char, font_size: f32) -> f32 {
+        match self.active_family {
+            FontFamily::Sans => self.sans.advance(ch, font_size),
+            FontFamily::Serif => self.serif.advance(ch, font_size),
+        }
+    }
+
+    #[inline]
+    fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
+        match self.active_family {
+            FontFamily::Sans => self.sans.kerning(left, right, font_size),
+            FontFamily::Serif => self.serif.kerning(left, right, font_size),
+        }
+    }
+}
+
+/// Unified single-`mmap` shared font bundle for Kindle applications.
+///
+/// Opens fonts directly from `/var/local/kindle-shared` (or a per-app fallback
+/// directory) via [`kindle_fonts::SharedAssetStore`] + single-mapping
+/// [`SkrifaFace::from_mapped_asset`], avoiding redundant OTF repacking/writes
+/// on normal boots and providing persistent `KGLC` warm-cache helpers.
+pub struct SharedFontBundle {
+    pub store_root: PathBuf,
+    pub data_dir: PathBuf,
+    pub sans_path: Option<PathBuf>,
+    pub serif_path: Option<PathBuf>,
+    pub font_fingerprint: u64,
+    pub sans_face: Arc<dyn FontFaceEngine>,
+    pub serif_face: Arc<dyn FontFaceEngine>,
+    pub default_serif_face: Arc<dyn FontFaceEngine>,
+    pub measurer: SharedGlyphMeasurer,
+}
+
+impl SharedFontBundle {
+    /// Open a font file via a single `MAP_SHARED` + `MADV_RANDOM` mapping
+    /// (`MmapSharedAsset` -> `SkrifaFace::from_mapped_asset`).
+    pub fn open_face(
+        path: &Path,
+        stem_profile: StemDarkeningProfile,
+    ) -> Option<Arc<dyn FontFaceEngine>> {
+        #[cfg(feature = "skrifa-font")]
+        {
+            let asset = MmapSharedAsset::open(path, true).ok()?;
+            let face = SkrifaFace::from_mapped_asset(asset, 0)
+                .ok()?
+                .with_stem_profile(stem_profile);
+            Some(Arc::new(face))
+        }
+        #[cfg(not(feature = "skrifa-font"))]
+        {
+            let _ = (path, stem_profile);
+            None
+        }
+    }
+
+    /// Construct a bundle directly from already-resolved font paths without
+    /// touching or repacking any files on disk.
+    pub fn from_paths(
+        data_dir: &Path,
+        store_root: PathBuf,
+        sans_path: Option<PathBuf>,
+        serif_path: Option<PathBuf>,
+    ) -> Self {
+        let sans_face: Arc<dyn FontFaceEngine> = sans_path
+            .as_deref()
+            .and_then(|p| Self::open_face(p, StemDarkeningProfile::Sans))
+            .unwrap_or_else(|| Arc::new(FallbackFont));
+
+        let serif_face: Arc<dyn FontFaceEngine> = serif_path
+            .as_deref()
+            .and_then(|p| Self::open_face(p, StemDarkeningProfile::Serif))
+            .unwrap_or_else(|| Arc::clone(&sans_face));
+
+        let font_fingerprint =
+            compute_font_fingerprint(&[sans_path.as_deref(), serif_path.as_deref()]);
+        let measurer = SharedGlyphMeasurer::new(Arc::clone(&sans_face), Arc::clone(&serif_face));
+
+        Self {
+            store_root,
+            data_dir: data_dir.to_path_buf(),
+            sans_path,
+            serif_path,
+            font_fingerprint,
+            sans_face,
+            default_serif_face: Arc::clone(&serif_face),
+            serif_face,
+            measurer,
+        }
+    }
+
+    /// Resolve Sans and Serif fonts from `/var/local/kindle-shared` (falling
+    /// back to `<data_dir>/shared-fonts`), reusing already-installed versioned
+    /// files on disk with ZERO OTF repacking or disk writes on normal boots.
+    ///
+    /// Only if a stem is missing on disk AND corresponding `embedded` bytes are
+    /// supplied does this install/repack once into the shared store.
+    pub fn load_from_shared_store(
+        data_dir: &Path,
+        sans_stem: &str,
+        serif_stem: &str,
+        sans_embedded: Option<&[u8]>,
+        serif_embedded: Option<&[u8]>,
+    ) -> Self {
+        let primary = SharedAssetStore::default();
+        let fallback_root = data_dir.join("shared-fonts");
+        let fallback = SharedAssetStore::with_min_free_bytes(&fallback_root, 0);
+
+        let resolve_one = |stem: &str, embedded: Option<&[u8]>| -> (PathBuf, Option<PathBuf>) {
+            // 1. Fast read-only lookup in `/var/local/kindle-shared` (zero write/repack).
+            if let Ok(Some(existing)) = primary.find_existing(FONTS_SUBDIR, stem, "otf") {
+                return (PathBuf::from(DEFAULT_SHARED_ROOT), Some(existing));
+            }
+            // 2. Fast read-only lookup in per-app fallback store.
+            if let Ok(Some(existing)) = fallback.find_existing(FONTS_SUBDIR, stem, "otf") {
+                return (fallback_root.clone(), Some(existing));
+            }
+            // 3. First-time install only when missing and embedded bytes provided.
+            if let Some(raw) = embedded {
+                if let Ok(entry) = primary.ensure_repacked_otf(stem, raw) {
+                    return (PathBuf::from(DEFAULT_SHARED_ROOT), Some(entry.path));
+                }
+                if let Ok(entry) = fallback.ensure_repacked_otf(stem, raw) {
+                    return (fallback_root.clone(), Some(entry.path));
+                }
+            }
+            (fallback_root.clone(), None)
+        };
+
+        let (root_sans, sans_path) = resolve_one(sans_stem, sans_embedded);
+        let (root_serif, serif_path) = resolve_one(serif_stem, serif_embedded);
+        let store_root = if sans_path.is_some() {
+            root_sans
+        } else {
+            root_serif
+        };
+
+        Self::from_paths(data_dir, store_root, sans_path, serif_path)
+    }
+
+    /// Default persistent `KGLC` warm-glyph cache path under `data_dir`.
+    pub fn warm_cache_path(&self) -> PathBuf {
+        self.data_dir.join("eink-glyph-cache.bin")
+    }
+
+    /// Build a [`FontRegistry`] populated with this bundle's Sans and Serif
+    /// faces (or an optional user-selected `custom_serif_path`), preloading the
+    /// persistent `KGLC` warm glyph cache when using the bundled faces.
+    pub fn build_registry(&self, custom_serif_path: Option<&Path>) -> FontRegistry {
+        let mut reg = FontRegistry::new_fallback();
+        reg.set_sans(Arc::clone(&self.sans_face));
+        let custom = custom_serif_path
+            .and_then(|p| Self::open_face(p, StemDarkeningProfile::Serif));
+        let uses_custom = custom.is_some();
+        let serif = custom.unwrap_or_else(|| Arc::clone(&self.serif_face));
+        reg.set_serif(serif);
+        if !uses_custom && self.font_fingerprint != 0 {
+            let _ = reg.load_warm_cache(&self.warm_cache_path(), self.font_fingerprint);
+        }
+        reg
+    }
+
+    /// Swap the active reader Serif face to `custom_serif_path` (or restore
+    /// `default_serif_face` when `None`), updating both `measurer` and `registry`
+    /// with scoped Serif-only atlas invalidation.
+    pub fn set_reader_serif_path(
+        &mut self,
+        registry: &mut FontRegistry,
+        custom_serif_path: Option<&Path>,
+    ) {
+        let next_serif = custom_serif_path
+            .and_then(|p| Self::open_face(p, StemDarkeningProfile::Serif))
+            .unwrap_or_else(|| Arc::clone(&self.default_serif_face));
+        self.serif_face = Arc::clone(&next_serif);
+        self.measurer.set_serif(Arc::clone(&next_serif));
+        registry.set_serif(next_serif);
+    }
+
+    /// Persist up to `max_entries` MRU glyphs from `registry` atomically into
+    /// [`Self::warm_cache_path`].
+    pub fn save_warm_cache(
+        &self,
+        registry: &FontRegistry,
+        max_entries: usize,
+    ) -> io::Result<usize> {
+        registry.save_warm_cache(&self.warm_cache_path(), self.font_fingerprint, max_entries)
     }
 }
 
@@ -1398,5 +2017,69 @@ mod tests {
             serif_sum >= sans_sum,
             "expected Serif stem darkening sum ({serif_sum}) >= Sans ({sans_sum})"
         );
+
+        // Exercise single-mmap `SkrifaFace::from_mapped_asset` and multi-size hinter LRU.
+        let canonical_font_path = std::fs::canonicalize(&font_path).expect("canonicalize font");
+        let shared_asset = MmapSharedAsset::open(&canonical_font_path, true).expect("shared mmap");
+        let mapped_face = SkrifaFace::from_mapped_asset(shared_asset, 0).expect("from_mapped_asset");
+        for sz in [14.0_f32, 16.0, 18.0, 20.0, 24.0, 28.0, 32.0, 36.0, 44.0] {
+            let bmp = mapped_face.rasterize('中', sz).expect("multi-size rasterize");
+            assert!(bmp.width > 0 && bmp.height > 0);
+        }
+        assert!(mapped_face.has_glyph('中'));
+        assert!(!mapped_face.has_glyph('\u{1F600}'));
+    }
+
+    #[test]
+    fn fallback_chain_cascades_and_scoped_invalidation_preserves_other_families() {
+        struct SubsetFace {
+            only_ascii: bool,
+            advance_scale: f32,
+        }
+        impl FontFaceEngine for SubsetFace {
+            fn has_glyph(&self, ch: char) -> bool {
+                if self.only_ascii { ch.is_ascii() } else { !ch.is_ascii() }
+            }
+            fn advance(&self, _ch: char, px: f32) -> f32 {
+                px * self.advance_scale
+            }
+            fn metrics(&self, px: f32) -> FontMetrics {
+                FontMetrics::fallback_for_px(px)
+            }
+            fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
+                if !self.has_glyph(ch) {
+                    return None;
+                }
+                Some(GlyphBitmap {
+                    width: 4,
+                    height: 4,
+                    bearing_x: 0,
+                    bearing_y: 4,
+                    advance_x: px * self.advance_scale,
+                    alpha: Arc::from([255u8; 16]),
+                })
+            }
+        }
+
+        let mut reg = FontRegistry::new_fallback();
+        reg.set_chain(
+            FontFamily::Sans,
+            vec![
+                Arc::new(SubsetFace { only_ascii: true, advance_scale: 0.6 }),
+                Arc::new(SubsetFace { only_ascii: false, advance_scale: 1.1 }),
+            ],
+        );
+        let a = reg.glyph(FontFamily::Sans, 20.0, 'A').expect("ascii from face 0");
+        let cjk = reg.glyph(FontFamily::Sans, 20.0, '中').expect("cjk from face 1");
+        assert!((a.advance_x - 12.0).abs() < 0.01);
+        assert!((cjk.advance_x - 22.0).abs() < 0.01);
+        assert_eq!(reg.atlas().len(), 2);
+
+        // Installing Stage-2 Serif must NOT evict already-warm Stage-1 Sans glyphs!
+        reg.set_serif(Arc::new(FallbackFont));
+        assert_eq!(reg.atlas().len(), 2);
+        let hits_before = reg.atlas().hits();
+        let _ = reg.glyph(FontFamily::Sans, 20.0, 'A').expect("still cached");
+        assert_eq!(reg.atlas().hits(), hits_before + 1);
     }
 }

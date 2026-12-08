@@ -1,0 +1,12 @@
+[package]
+name = "kindle-book-kit"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Shared Kindle E-ink book reader domain kit (session controller, chapter pre-layout worker, EMR ink annotations, typography preferences)"
+
+[dependencies]
+kindle-eink-ui = { path = "../kindle-eink-ui" }
+kindle-hw = { path = "../kindle-hw" }
+kindle-text-layout = { path = "../kindle-text-layout" }

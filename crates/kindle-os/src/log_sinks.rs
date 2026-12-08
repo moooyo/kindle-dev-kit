@@ -49,7 +49,7 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
 
 #[cfg(unix)]
 fn write_atomic(target: &Path, content: &[u8]) -> io::Result<()> {
-    crate::storage_io::write_file_atomic(target, content, 0o600, false)
+    kindle_storage::storage_io::write_file_atomic(target, content, 0o600, false)
 }
 
 #[cfg(unix)]

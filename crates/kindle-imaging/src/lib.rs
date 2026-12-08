@@ -19,10 +19,12 @@ pub mod grayscale;
 pub mod integrity;
 #[cfg(feature = "jpeg-luma")]
 pub mod jpeg;
+pub mod manga;
 mod parallel;
 #[cfg(feature = "png-luma")]
 pub mod png_luma;
 pub mod pool;
+pub mod preencode;
 pub mod qr;
 pub mod resize;
 pub mod spatial_dither;
@@ -76,7 +78,14 @@ pub use turbo_jpeg::{
 };
 #[cfg(feature = "webp-luma")]
 pub use webp::{WebpDecodeError, decode_webp_direct_luma, decode_webp_direct_luma_pooled};
+pub use manga::{
+    apply_contrast_lut_inplace, apply_lut_inplace, build_contrast_lut, build_linear_contrast_lut,
+    detect_content_crop_box, detect_content_crop_box_bounded, detect_manga_panels,
+};
 pub use pool::PixelBufferPool;
+pub use preencode::{
+    normalize_rotation_deg, preencode_native_gray, preencode_output_dimensions,
+};
 pub use qr::render_qr_matrix_gray8;
 pub use resize::{ResizeFilter, resize_gray, resize_gray_with_cancel};
 pub use spatial_dither::{
