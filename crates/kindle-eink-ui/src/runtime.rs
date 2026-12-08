@@ -75,26 +75,6 @@ impl<A> AppContext<A> {
     pub fn should_quit(&self) -> bool {
         self.should_quit
     }
-
-    /// Forward refresh intent and queued actions from a child [`AppContext<B>`]
-    /// into this parent context, mapping each queued action with `map`.
-    ///
-    /// Returns `true` if the child requested `quit()`, allowing a host shell to
-    /// intercept child exit (e.g. returning to a home screen) instead of
-    /// terminating the entire process.
-    pub fn forward_from<B>(
-        &mut self,
-        mut child: AppContext<B>,
-        mut map: impl FnMut(B) -> A,
-    ) -> bool {
-        if child.refresh_intent != RefreshIntent::Auto {
-            self.request_refresh(child.refresh_intent);
-        }
-        while let Some(act) = child.queued_actions.pop_front() {
-            self.queued_actions.push_back(map(act));
-        }
-        child.should_quit
-    }
 }
 
 /// Immediate-mode E-ink application trait (`update` -> `view`).
