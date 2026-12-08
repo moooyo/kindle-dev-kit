@@ -74,6 +74,14 @@ pub enum RefreshIntent {
     /// `DU`/`A2`, still 4px-aligned on `PhotoRaw`), selected automatically when
     /// `RefreshPreset::Fast` is active.
     FastPageTurn,
+    /// Non-flashing per-region concurrent first screen breaking the ~365ms
+    /// `GC16` CleanFlash wall on MTK EPDC hardware:
+    /// - `Binary` bands submit first via `DU` (~212ms).
+    /// - `PhotoRaw` bands submit concurrently via 4px-aligned non-flashing
+    ///   `GL16` (~295-307ms, never `DU`/`A2`).
+    /// - `UiGray` bands submit via `DU` when `fast_text` is `true` (~250ms
+    ///   readable first screen) or `GL16` when `fast_text` is `false`.
+    FastFirstScreen { fast_text: bool },
     /// Explicit full-quality flashing refresh (`GC16` flashing) to clear ghosting.
     CleanFlash,
 }

@@ -182,6 +182,20 @@ pub const fn arbitrate_waveform(
     max_class: SurfaceClass,
     first_frame: bool,
 ) -> (RefreshWaveform, bool) {
+    if let RefreshIntent::FastFirstScreen { fast_text } = intent {
+        return match max_class {
+            SurfaceClass::PhotoRaw => (RefreshWaveform::Gl16, false),
+            SurfaceClass::UiGray => {
+                if fast_text {
+                    (RefreshWaveform::Du, false)
+                } else {
+                    (RefreshWaveform::Gl16, false)
+                }
+            }
+            SurfaceClass::Binary => (RefreshWaveform::Du, false),
+        };
+    }
+
     if first_frame || matches!(intent, RefreshIntent::CleanFlash) {
         return (RefreshWaveform::Gc16, true);
     }
@@ -197,10 +211,13 @@ pub const fn arbitrate_waveform(
             | RefreshIntent::FastPress
             | RefreshIntent::UiNormal
             | RefreshIntent::PageTurn { .. }
-            | RefreshIntent::FastPageTurn => (RefreshWaveform::Gl16, false),
+            | RefreshIntent::FastPageTurn
+            | RefreshIntent::FastFirstScreen { .. } => (RefreshWaveform::Gl16, false),
         },
         SurfaceClass::Binary => match intent {
-            RefreshIntent::FastPress | RefreshIntent::Auto => (RefreshWaveform::Du, false),
+            RefreshIntent::FastPress
+            | RefreshIntent::Auto
+            | RefreshIntent::FastFirstScreen { .. } => (RefreshWaveform::Du, false),
             RefreshIntent::UiNormal
             | RefreshIntent::PageTurn { .. }
             | RefreshIntent::FastPageTurn => (RefreshWaveform::Gl16, false),
@@ -326,19 +343,30 @@ impl TileDiffer {
 
         let force_full = !self.has_prev || first_frame || matches!(intent, RefreshIntent::CleanFlash);
         if force_full {
+            std::mem::swap(&mut self.prev_hashes, &mut self.curr_hashes);
+            self.has_prev = true;
+            if self.width == 0 || self.height == 0 {
+                return DamagePlan::empty();
+            }
+
+            if matches!(intent, RefreshIntent::FastFirstScreen { .. }) {
+                let mut bands = self.split_first_screen_bands(intent);
+                resolve_non_overlapping_regions(
+                    &mut bands,
+                    self.width,
+                    self.height,
+                    MAX_DAMAGE_RECTS,
+                );
+                return DamagePlan::from_regions(&bands);
+            }
+
             let max_class = self
                 .curr_classes
                 .iter()
                 .copied()
                 .max()
                 .unwrap_or(SurfaceClass::Binary);
-            std::mem::swap(&mut self.prev_hashes, &mut self.curr_hashes);
-            self.has_prev = true;
-
             let (waveform, flashing) = arbitrate_waveform(intent, max_class, first_frame);
-            if self.width == 0 || self.height == 0 {
-                return DamagePlan::empty();
-            }
             let full_region = DamageRegion {
                 rect: PhysicalRect {
                     x: 0,
@@ -370,6 +398,53 @@ impl TileDiffer {
 
         std::mem::swap(&mut self.prev_hashes, &mut self.curr_hashes);
         DamagePlan::from_regions(&regions)
+    }
+
+    /// Decompose a full-panel [`RefreshIntent::FastFirstScreen`] into strictly
+    /// disjoint horizontal bands grouped by arbitrated waveform (`DU` bands for
+    /// text/UI vs `GL16` bands for `PhotoRaw`/grayscale) covering 100% of the
+    /// panel with zero overlap so MTK EPDC executes `DU` and `GL16` concurrently.
+    fn split_first_screen_bands(&self, intent: RefreshIntent) -> Vec<DamageRegion> {
+        let tx_count = self.tiles_x as usize;
+        let ty_count = self.tiles_y as usize;
+        let mut bands: Vec<DamageRegion> = Vec::new();
+
+        for ty in 0..ty_count {
+            let row_start = ty * tx_count;
+            let row_class = self.curr_classes[row_start..(row_start + tx_count)]
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(SurfaceClass::Binary);
+            let (waveform, flashing) = arbitrate_waveform(intent, row_class, true);
+            let y0 = (ty as u32) * TILE_SIZE;
+            let y1 = ((ty as u32 + 1) * TILE_SIZE).min(self.height);
+            if y1 <= y0 {
+                continue;
+            }
+            if let Some(prev) = bands.last_mut()
+                && prev.waveform == waveform
+                && prev.flashing == flashing
+                && (prev.rect.y as u32) + prev.rect.height == y0
+            {
+                prev.rect.height = y1 - (prev.rect.y as u32);
+                prev.class = prev.class.max(row_class);
+            } else {
+                bands.push(DamageRegion {
+                    rect: PhysicalRect {
+                        x: 0,
+                        y: y0 as i32,
+                        width: self.width,
+                        height: y1 - y0,
+                    },
+                    class: row_class,
+                    waveform,
+                    flashing,
+                    animation: None,
+                });
+            }
+        }
+        bands
     }
 
     fn cluster_dirty_tiles(
@@ -1327,5 +1402,97 @@ mod tests {
         assert_eq!(plan.region_count, 1);
         assert_eq!(plan.active_regions()[0].class, SurfaceClass::PhotoRaw);
         assert_eq!(plan.active_regions()[0].waveform, RefreshWaveform::Gc16);
+    }
+
+    #[test]
+    fn fast_first_screen_splits_du_text_and_gl16_photo_bands_disjointly_with_full_coverage() {
+        let mut differ = TileDiffer::new(1860, 2480);
+        let mut dl = DisplayList::new();
+        let screen = RectI32::new(0, 0, 1860, 2480);
+
+        // White paper background + top text header (`UiGray`) + middle cover (`PhotoRaw`) + bottom bar (`UiGray`).
+        dl.push(TaggedCmd {
+            cmd: PaintCmd::FillRect {
+                rect: screen,
+                color: Gray::WHITE,
+                radius: 0,
+            },
+            bounds: screen,
+            clip: screen,
+            class: SurfaceClass::Binary,
+        });
+        dl.push(TaggedCmd {
+            cmd: PaintCmd::FillRect {
+                rect: RectI32::new(0, 0, 1860, 128),
+                color: Gray(120),
+                radius: 0,
+            },
+            bounds: RectI32::new(0, 0, 1860, 128),
+            clip: screen,
+            class: SurfaceClass::UiGray,
+        });
+        let cover_rect = RectI32::new(120, 640, 400, 512);
+        dl.push(TaggedCmd {
+            cmd: PaintCmd::DrawImage {
+                dst: cover_rect,
+                src_crop: RectI32::new(0, 0, 400, 512),
+                image: GrayImageRef::new(
+                    std::sync::Arc::from(vec![128u8; 4]),
+                    2,
+                    2,
+                    1,
+                    SurfaceClass::PhotoRaw,
+                ),
+            },
+            bounds: cover_rect,
+            clip: screen,
+            class: SurfaceClass::PhotoRaw,
+        });
+
+        let plan = differ.diff(&dl, RefreshIntent::FastFirstScreen { fast_text: true }, true);
+        let regions = plan.active_regions();
+        assert_eq!(regions.len(), 3, "expected top DU, bottom DU, and middle GL16 bands");
+        // DU bands must be priority-sorted BEFORE GL16 cover band!
+        assert_eq!(regions[0].waveform, RefreshWaveform::Du);
+        assert_eq!(regions[1].waveform, RefreshWaveform::Du);
+        assert_eq!(regions[2].waveform, RefreshWaveform::Gl16);
+        assert_eq!(regions[2].class, SurfaceClass::PhotoRaw);
+        assert!(!plan.flashing);
+        assert_eq!(
+            plan.dirty_area(),
+            1860 * 2480,
+            "split first-screen bands must cover 100% of the physical panel"
+        );
+        for i in 0..regions.len() {
+            for j in (i + 1)..regions.len() {
+                assert!(!rects_overlap(regions[i].rect, regions[j].rect));
+            }
+        }
+        // PhotoRaw band must be 4px-aligned.
+        let pr = regions[2].rect;
+        assert_eq!(pr.x % 4, 0);
+        assert_eq!(pr.y % 4, 0);
+        assert_eq!(pr.width % 4, 0);
+        assert_eq!(pr.height % 4, 0);
+
+        // Pure text/UI first screen with `fast_text: true` produces a single full-screen DU region.
+        let mut differ2 = TileDiffer::new(1860, 2480);
+        let mut dl_text = DisplayList::new();
+        dl_text.push(TaggedCmd {
+            cmd: PaintCmd::FillRect {
+                rect: screen,
+                color: Gray::WHITE,
+                radius: 0,
+            },
+            bounds: screen,
+            clip: screen,
+            class: SurfaceClass::UiGray,
+        });
+        let text_plan =
+            differ2.diff(&dl_text, RefreshIntent::FastFirstScreen { fast_text: true }, true);
+        assert_eq!(text_plan.region_count, 1);
+        assert_eq!(text_plan.active_regions()[0].waveform, RefreshWaveform::Du);
+        assert!(!text_plan.flashing);
+        assert_eq!(text_plan.dirty_area(), 1860 * 2480);
     }
 }

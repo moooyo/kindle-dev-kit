@@ -820,12 +820,9 @@ mod linux_fb {
         ) -> io::Result<()> {
             let waveform_mode = abi.resolve_waveform(region.waveform, night_mode_hw);
             let mut flags = 0u32;
-            if region.class == SurfaceClass::Binary
-                && matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2)
-            {
+            if matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2) {
                 flags |= EPDC_FLAG_FORCE_MONOCHROME;
-            }
-            if abi == EpdcAbi::Mtk
+            } else if abi == EpdcAbi::Mtk
                 && region.class != SurfaceClass::Binary
                 && obs.supports_hardware_y4()
             {

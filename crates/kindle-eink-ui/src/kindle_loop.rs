@@ -676,6 +676,7 @@ where
     palm_rejection: PalmRejectionGate,
     last_stylus_event: Option<StylusEvent>,
     phase: LifecyclePhase,
+    initial_refresh_intent: RefreshIntent,
     supervisor_generation: u64,
     sleep_cover_hook: Option<SleepCoverHook<App, B>>,
     stylus_hook: Option<StylusHook<App, B>>,
@@ -697,6 +698,7 @@ where
             palm_rejection: PalmRejectionGate::default(),
             last_stylus_event: None,
             phase: LifecyclePhase::Active,
+            initial_refresh_intent: RefreshIntent::Auto,
             supervisor_generation: 0,
             sleep_cover_hook: None,
             stylus_hook: None,
@@ -710,6 +712,14 @@ where
 
     pub fn with_palm_rejection(mut self, palm_rejection: PalmRejectionGate) -> Self {
         self.palm_rejection = palm_rejection;
+        self
+    }
+
+    /// Configure the [`RefreshIntent`] used by [`Self::render_initial_frame`]
+    /// (for example `RefreshIntent::FastFirstScreen { fast_text: true }` for
+    /// split-waveform concurrent `DU + GL16` first screens).
+    pub fn with_initial_refresh_intent(mut self, intent: RefreshIntent) -> Self {
+        self.initial_refresh_intent = intent;
         self
     }
 
@@ -824,9 +834,10 @@ where
         self.timers.next_timeout_at(now)
     }
 
-    /// Render the first screen (`RefreshIntent::Auto`, which flashes cleanly on frame 0).
+    /// Render the first screen using the configured initial refresh intent
+    /// (defaults to `RefreshIntent::Auto`, which flashes cleanly on frame 0).
     pub fn render_initial_frame(&mut self) -> io::Result<DamagePlan> {
-        self.runtime.render_frame(RefreshIntent::Auto)
+        self.runtime.render_frame(self.initial_refresh_intent)
     }
 
     /// Feed a logical [`TouchEvent`] into the runtime when [`LifecyclePhase::Active`].
