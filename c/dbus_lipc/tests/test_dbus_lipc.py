@@ -354,6 +354,83 @@ class DbusLipcTests(unittest.TestCase):
                 ["get_ok=1 batt=96", "get_fail=0", "set_ok=1", "set_fail=0"],
             )
 
+    def test_unix_bus_address_parsing_parity(self) -> None:
+        valid_cases = [
+            (
+                "unix:path=/tmp/test%20bus.sock,guid=1234",
+                "/tmp/test bus.sock",
+            ),
+            (
+                "unix:guid=abc,path=/var/run/dbus/system%2Dbus;tcp:host=127.0.0.1",
+                "/var/run/dbus/system-bus",
+            ),
+            (
+                "unix:tmpdir=/tmp,path=/var/run/dbus/system_bus_socket",
+                "/var/run/dbus/system_bus_socket",
+            ),
+            (
+                "unix:path=/tmp/a%2Fb%20c;unix:path=/tmp/ignored",
+                "/tmp/a/b c",
+            ),
+        ]
+        for addr, expected in valid_cases:
+            proc = subprocess.run(
+                [str(self.CLI_BIN), "-", "addr_parse", addr],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), f"OK:{expected}", addr)
+
+        invalid_cases = [
+            "tcp:host=127.0.0.1,port=1234",
+            "unix:abstract=/tmp/foo",
+            "unix:path=/tmp/bad%2",
+            "unix:path=/tmp/bad%ZZ",
+            "unix:path=relative/socket",
+            "unix:path=/tmp/nul%00sock",
+            "unix:path=",
+            "unix:guid=1234",
+            "unix:path=/tmp/%ffbadutf8",
+        ]
+        for addr in invalid_cases:
+            proc = subprocess.run(
+                [str(self.CLI_BIN), "-", "addr_parse", addr],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "ERR", addr)
+
+        # Verify DBUS_SYSTEM_BUS_ADDRESS env resolution matches direct parsing and default fallback.
+        env_valid = dict(os.environ)
+        env_valid["DBUS_SYSTEM_BUS_ADDRESS"] = (
+            "unix:guid=1,path=/tmp/env%20bus.sock;unix:path=/tmp/second.sock"
+        )
+        proc = subprocess.run(
+            [str(self.CLI_BIN), "-", "addr_parse"],
+            env=env_valid,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "OK:/tmp/env bus.sock")
+
+        env_default = dict(os.environ)
+        env_default.pop("DBUS_SYSTEM_BUS_ADDRESS", None)
+        proc = subprocess.run(
+            [str(self.CLI_BIN), "-", "addr_parse"],
+            env=env_default,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "OK:/var/run/dbus/system_bus_socket")
+
 
 if __name__ == "__main__":
     unittest.main()

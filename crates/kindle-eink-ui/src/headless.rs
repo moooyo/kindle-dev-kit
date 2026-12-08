@@ -1,0 +1,552 @@
+//! Headless KSC (`930x1240` / `1860x2480`) and KPW6 (`632x840` / `1272x1696`)
+//! simulator backend with E-ink hardware protocol audit assertions and
+//! zero-dependency 8-bit grayscale PNG export.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use kindle_hw::epdc::{all_binary_bytes, encode_native_gray};
+use kindle_hw::profile::DeviceProfile;
+use kindle_hw::refresh::RefreshWaveform;
+
+use crate::arena::FrameArena;
+use crate::diff::DamagePlan;
+use crate::runtime::DisplayBackend;
+use crate::surface::{PhysicalSurface, Rotation, SurfaceGeometry};
+use crate::theme::ThemeMetrics;
+
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const MAX_STORED_BLOCK: usize = 65_535;
+
+/// Recorded presentation event captured by [`HeadlessBackend`].
+#[derive(Clone, Copy, Debug)]
+pub struct RecordedFrame {
+    pub frame_index: u64,
+    pub plan: DamagePlan,
+    pub dirty_ratio: f32,
+    /// `true` iff every framebuffer pixel inside `plan.active_rects()` is
+    /// strictly `0x00` or `0xFF` at the time of `present()`.
+    pub dirty_pixels_strictly_binary: bool,
+}
+
+/// Deterministic in-memory framebuffer backend for KSC/KPW6 verification,
+/// protocol audits, and PNG capture.
+pub struct HeadlessBackend {
+    profile: DeviceProfile,
+    fb_width: u32,
+    fb_height: u32,
+    stride: usize,
+    rotation: Rotation,
+    inverted_gray8: bool,
+    scale_factor: u32,
+    buf: Vec<u8>,
+    history: Vec<RecordedFrame>,
+}
+
+impl HeadlessBackend {
+    /// Create a Kindle Scribe (`930x1240` logical / `1860x2480` physical) backend.
+    pub fn new_ksc() -> Self {
+        Self::new_for_profile(DeviceProfile::Scribe, Rotation::Deg0, false)
+    }
+
+    /// Create a Kindle Paperwhite 6 (`632x840` logical / `1272x1696` physical) backend.
+    pub fn new_kpw6() -> Self {
+        Self::new_for_profile(DeviceProfile::Paperwhite6, Rotation::Deg0, false)
+    }
+
+    /// Create a headless backend matching `profile`, `rotation`, and `Y8`/`Y8INV`.
+    pub fn new_for_profile(
+        profile: DeviceProfile,
+        rotation: Rotation,
+        inverted_gray8: bool,
+    ) -> Self {
+        let (fb_width, fb_height) = profile.native_framebuffer_size();
+        let stride = fb_width as usize;
+        let fill_byte = encode_native_gray(0xFF, inverted_gray8);
+        Self {
+            profile,
+            fb_width,
+            fb_height,
+            stride,
+            rotation,
+            inverted_gray8,
+            scale_factor: 2,
+            buf: vec![fill_byte; stride * (fb_height as usize)],
+            history: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub const fn profile(&self) -> DeviceProfile {
+        self.profile
+    }
+
+    #[inline]
+    pub fn pixels(&self) -> &[u8] {
+        &self.buf
+    }
+
+    #[inline]
+    pub fn history(&self) -> &[RecordedFrame] {
+        &self.history
+    }
+
+    #[inline]
+    pub fn last_frame(&self) -> Option<&RecordedFrame> {
+        self.history.last()
+    }
+
+    /// Read canonical luma (`0 = black`, `255 = white`) at canvas coordinates `(x, y)`.
+    pub fn pixel_luma(&self, x: i32, y: i32) -> Option<u8> {
+        let (cw, ch) = self.geometry().canvas_size();
+        if x < 0 || y < 0 || x >= cw as i32 || y >= ch as i32 {
+            return None;
+        }
+        let ux = x as u32;
+        let uy = y as u32;
+        let (fx, fy) = match self.rotation {
+            Rotation::Deg0 => (ux, uy),
+            Rotation::Deg90 => (self.fb_width - 1 - uy, ux),
+            Rotation::Deg180 => (self.fb_width - 1 - ux, self.fb_height - 1 - uy),
+            Rotation::Deg270 => (uy, self.fb_height - 1 - ux),
+        };
+        let raw = self.buf[(fy as usize) * self.stride + (fx as usize)];
+        Some(encode_native_gray(raw, self.inverted_gray8))
+    }
+
+    /// Extract a tightly packed upright canonical Gray8 snapshot (`0 = black`,
+    /// `255 = white`) matching `(canvas_w, canvas_h)`.
+    pub fn snapshot_upright_luma(&self) -> (Vec<u8>, u32, u32) {
+        let (cw, ch) = self.geometry().canvas_size();
+        let mut out = vec![0u8; (cw as usize) * (ch as usize)];
+        for y in 0..ch {
+            let row_off = (y as usize) * (cw as usize);
+            for x in 0..cw {
+                out[row_off + (x as usize)] = self.pixel_luma(x as i32, y as i32).unwrap_or(0xFF);
+            }
+        }
+        (out, cw, ch)
+    }
+
+    /// E-ink protocol audit: panic if any recorded `DU` or `A2` update
+    /// contained non-binary (`!= 0x00 && != 0xFF`) pixels in its dirty rects.
+    pub fn assert_du_updates_strictly_binary(&self) {
+        for frame in &self.history {
+            if matches!(
+                frame.plan.waveform,
+                RefreshWaveform::Du | RefreshWaveform::A2
+            ) {
+                assert!(
+                    frame.dirty_pixels_strictly_binary,
+                    "E-ink protocol violation on frame {}: {:?} update contained non-binary grayscale pixels",
+                    frame.frame_index, frame.plan.waveform
+                );
+            }
+        }
+    }
+
+    /// E-ink protocol audit: assert that recorded frame `frame_idx` had a
+    /// dirty area fraction strictly below `max_ratio`.
+    pub fn assert_dirty_ratio_below(&self, frame_idx: usize, max_ratio: f32) {
+        let frame = self
+            .history
+            .get(frame_idx)
+            .unwrap_or_else(|| panic!("recorded frame index {frame_idx} out of bounds"));
+        assert!(
+            frame.dirty_ratio < max_ratio,
+            "frame {frame_idx} dirty ratio {:.4} >= threshold {:.4} (rects: {:?})",
+            frame.dirty_ratio,
+            max_ratio,
+            frame.plan.active_rects()
+        );
+    }
+
+    /// E-ink protocol audit: assert every interactive [`crate::arena::HitBox`]
+    /// in `arena` satisfies the profile's minimum touch size (`56px` KSC / `48px` KPW6).
+    pub fn assert_min_touch_targets<A>(&self, arena: &FrameArena<A>) {
+        let min_px = ThemeMetrics::for_profile(self.profile, false).touch as i32;
+        self.assert_min_touch_targets_px(arena, min_px);
+    }
+
+    /// E-ink protocol audit with an explicit logical minimum touch size.
+    pub fn assert_min_touch_targets_px<A>(&self, arena: &FrameArena<A>, min_px: i32) {
+        for (i, hb) in arena.hit_boxes.iter().enumerate() {
+            assert!(
+                hb.touch_rect.w >= min_px && hb.touch_rect.h >= min_px,
+                "hit box #{i} ({:?}) smaller than minimum touch target {min_px}px: {:?}",
+                hb.node,
+                hb.touch_rect
+            );
+        }
+    }
+
+    /// Encode the current upright canonical framebuffer as a zero-dependency
+    /// standards-compliant 8-bit grayscale PNG byte stream.
+    pub fn encode_png(&self) -> io::Result<Vec<u8>> {
+        let (pixels, w, h) = self.snapshot_upright_luma();
+        encode_gray8_png(&pixels, w, h)
+    }
+
+    /// Export the current upright canonical framebuffer to a PNG file.
+    pub fn write_png(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let bytes = self.encode_png()?;
+        if let Some(parent) = path.as_ref().parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, bytes)
+    }
+
+    fn verify_dirty_binary(&self, plan: &DamagePlan) -> bool {
+        let geom = self.geometry();
+        let (cw, ch) = geom.canvas_size();
+        for rect in plan.active_rects() {
+            let x0 = rect.x.max(0) as u32;
+            let y0 = rect.y.max(0) as u32;
+            let x1 = x0.saturating_add(rect.width).min(cw);
+            let y1 = y0.saturating_add(rect.height).min(ch);
+            if self.rotation == Rotation::Deg0 {
+                for y in y0..y1 {
+                    let row_start = (y as usize) * self.stride + (x0 as usize);
+                    let row_end = (y as usize) * self.stride + (x1 as usize);
+                    // Note: bitwise complement of {0x00, 0xFF} is {0xFF, 0x00}, so
+                    // `all_binary_bytes` is invariant under Y8INV polarity!
+                    if !all_binary_bytes(&self.buf[row_start..row_end]) {
+                        return false;
+                    }
+                }
+            } else {
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        if let Some(luma) = self.pixel_luma(x as i32, y as i32)
+                            && luma != 0x00
+                            && luma != 0xFF
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+impl DisplayBackend for HeadlessBackend {
+    fn geometry(&self) -> SurfaceGeometry {
+        SurfaceGeometry {
+            fb_width: self.fb_width,
+            fb_height: self.fb_height,
+            stride: self.stride,
+            rotation: self.rotation,
+            inverted_gray8: self.inverted_gray8,
+            scale_factor: self.scale_factor,
+        }
+    }
+
+    fn surface_mut(&mut self) -> PhysicalSurface<'_> {
+        PhysicalSurface::new(
+            &mut self.buf,
+            self.fb_width,
+            self.fb_height,
+            self.stride,
+            self.rotation,
+            self.inverted_gray8,
+        )
+    }
+
+    fn present(&mut self, plan: &DamagePlan) -> io::Result<()> {
+        let (cw, ch) = self.geometry().canvas_size();
+        let dirty_ratio = plan.dirty_ratio(cw, ch);
+        let dirty_pixels_strictly_binary = self.verify_dirty_binary(plan);
+        let frame_index = self.history.len() as u64;
+        self.history.push(RecordedFrame {
+            frame_index,
+            plan: *plan,
+            dirty_ratio,
+            dirty_pixels_strictly_binary,
+        });
+        Ok(())
+    }
+}
+
+/// Zero-dependency 8-bit grayscale PNG encoder using stored DEFLATE blocks.
+pub fn encode_gray8_png(pixels: &[u8], width: u32, height: u32) -> io::Result<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w
+        .checked_mul(h)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PNG dimensions overflow"))?;
+    if width == 0 || height == 0 || pixels.len() != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "PNG dimensions do not match pixel buffer length",
+        ));
+    }
+
+    let raw_len = h
+        .checked_mul(w + 1)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "PNG scanline overflow"))?;
+    let mut raw = Vec::with_capacity(raw_len);
+    for row in pixels.chunks_exact(w) {
+        raw.push(0u8);
+        raw.extend_from_slice(row);
+    }
+
+    let zlib = wrap_zlib_stored(&raw);
+    let mut out = Vec::with_capacity(PNG_SIGNATURE.len() + 25 + 12 + zlib.len() + 12);
+    out.extend_from_slice(&PNG_SIGNATURE);
+
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = 8;
+    ihdr[9] = 0;
+    ihdr[10] = 0;
+    ihdr[11] = 0;
+    ihdr[12] = 0;
+    write_chunk(&mut out, *b"IHDR", &ihdr);
+    write_chunk(&mut out, *b"IDAT", &zlib);
+    write_chunk(&mut out, *b"IEND", &[]);
+    Ok(out)
+}
+
+fn wrap_zlib_stored(raw: &[u8]) -> Vec<u8> {
+    let block_count = raw.len().div_ceil(MAX_STORED_BLOCK).max(1);
+    let mut out = Vec::with_capacity(2 + raw.len() + block_count * 5 + 4);
+    out.push(0x78);
+    out.push(0x01);
+
+    if raw.is_empty() {
+        out.push(0x01);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(!0u16).to_le_bytes());
+    } else {
+        let mut offset = 0usize;
+        while offset < raw.len() {
+            let len = (raw.len() - offset).min(MAX_STORED_BLOCK);
+            let is_final = offset + len == raw.len();
+            out.push(if is_final { 0x01 } else { 0x00 });
+            let len16 = len as u16;
+            out.extend_from_slice(&len16.to_le_bytes());
+            out.extend_from_slice(&(!len16).to_le_bytes());
+            out.extend_from_slice(&raw[offset..offset + len]);
+            offset += len;
+        }
+    }
+
+    let adler = adler32(raw);
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
+
+fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32(&chunk_type, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+    for &byte in data {
+        a = (a + u32::from(byte)) % MOD_ADLER;
+        b = (b + a) % MOD_ADLER;
+    }
+    (b << 16) | a
+}
+
+fn crc32(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in chunk_type.iter().chain(data.iter()) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::Ui;
+    use crate::icons::IconId;
+    use crate::runtime::{AppContext, EinkApp, EinkRuntime};
+    use crate::types::{
+        Align, BoxStyle, Gray, GrayImageRef, ImageFit, Justify, LayoutStyle, PressStyle,
+        RefreshIntent, Size, SurfaceClass,
+    };
+    use crate::widgets::{reader_header, reader_toolbar};
+
+    struct ReaderChromeApp {
+        page: GrayImageRef,
+        show_chrome: bool,
+        bookmarked: bool,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ReaderAction {
+        ToggleChrome,
+        Back,
+        Bookmark,
+        Toc,
+        Settings,
+    }
+
+    impl EinkApp for ReaderChromeApp {
+        type Action = ReaderAction;
+
+        fn update(&mut self, action: Self::Action, ctx: &mut AppContext<Self::Action>) {
+            match action {
+                ReaderAction::ToggleChrome => {
+                    self.show_chrome = !self.show_chrome;
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
+                ReaderAction::Bookmark => {
+                    self.bookmarked = !self.bookmarked;
+                    ctx.request_refresh(RefreshIntent::UiNormal);
+                }
+                ReaderAction::Back | ReaderAction::Toc | ReaderAction::Settings => {}
+            }
+        }
+
+        fn view(&self, ui: &mut Ui<'_, Self::Action>) {
+            ui.zstack(LayoutStyle::fill(), |ui| {
+                ui.image(self.page.clone(), ImageFit::Stretch, LayoutStyle::fill());
+                if self.show_chrome {
+                    ui.vstack(
+                        LayoutStyle::fill().with_justify(Justify::SpaceBetween),
+                        |ui| {
+                            reader_header(
+                                ui,
+                                "Chapter 1",
+                                Some("Page 12 of 40"),
+                                ReaderAction::Back,
+                                Some((self.bookmarked, ReaderAction::Bookmark)),
+                                None,
+                            );
+                            ui.spacer(Size::Fixed(1), Size::Flex(1));
+                            reader_toolbar(
+                                ui,
+                                &[
+                                    (IconId::Toc, "TOC", false, ReaderAction::Toc),
+                                    (IconId::Settings, "Aa", false, ReaderAction::Settings),
+                                ],
+                                0.3,
+                                "30%",
+                            );
+                        },
+                    );
+                }
+            });
+        }
+    }
+
+    fn make_reader_page(w: u32, h: u32, seed: u8) -> GrayImageRef {
+        let mut pixels = vec![0u8; (w as usize) * (h as usize)];
+        for y in 0..h {
+            let row_off = (y as usize) * (w as usize);
+            for x in 0..w {
+                // Deterministic textured grayscale illustration.
+                let v = (((x / 8) ^ (y / 8)).wrapping_add(u32::from(seed)) & 0xFF) as u8;
+                pixels[row_off + (x as usize)] = 40 + (v % 180);
+            }
+        }
+        GrayImageRef::from_vec(pixels, w, h, u64::from(seed), SurfaceClass::PhotoRaw)
+    }
+
+    #[test]
+    fn toggling_reader_chrome_marks_only_top_and_bottom_tiles_dirty_and_restores_pixels() {
+        let backend = HeadlessBackend::new_ksc();
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Scribe, false);
+        let page = make_reader_page(1860, 2480, 7);
+        let app = ReaderChromeApp {
+            page,
+            show_chrome: false,
+            bookmarked: false,
+        };
+        let mut runtime = EinkRuntime::new(app, backend, theme);
+
+        // Frame 0: initial full reader page.
+        let p0 = runtime.render_frame(RefreshIntent::Auto).unwrap();
+        assert_eq!(p0.waveform, RefreshWaveform::Gc16);
+        assert!(p0.flashing);
+        let baseline_pixels = runtime.backend().pixels().to_vec();
+
+        // Frame 1: toggle chrome ON (ReaderHeader + ReaderToolbar).
+        let p1 = runtime.dispatch(ReaderAction::ToggleChrome).unwrap();
+        assert_eq!(p1.rect_count, 2, "expected 2 disjoint damage bands (top & bottom)");
+        runtime.backend().assert_dirty_ratio_below(1, 0.20);
+        runtime.backend().assert_min_touch_targets(runtime.arena());
+
+        // Center region pixels MUST remain bit-for-bit identical to baseline!
+        let center_y = 1240;
+        for x in (100..1760).step_by(37) {
+            let idx = center_y * 1860 + x;
+            assert_eq!(runtime.backend().pixels()[idx], baseline_pixels[idx]);
+        }
+
+        // Frame 2: toggle chrome OFF -> restores top & bottom reader page pixels cleanly.
+        let p2 = runtime.dispatch(ReaderAction::ToggleChrome).unwrap();
+        assert_eq!(p2.rect_count, 2);
+        assert_eq!(p2.waveform, RefreshWaveform::Gc16);
+        runtime.backend().assert_dirty_ratio_below(2, 0.20);
+        assert_eq!(runtime.backend().pixels(), baseline_pixels.as_slice());
+        runtime.backend().assert_du_updates_strictly_binary();
+    }
+
+    #[test]
+    fn fast_press_invert_binary_routes_to_du_and_passes_strict_binary_audit() {
+        struct BinaryButtonApp;
+        impl EinkApp for BinaryButtonApp {
+            type Action = ();
+            fn update(&mut self, _: (), _: &mut AppContext<()>) {}
+            fn view(&self, ui: &mut Ui<'_, ()>) {
+                ui.panel(
+                    LayoutStyle::fill()
+                        .with_align(Align::Center)
+                        .with_justify(Justify::Center),
+                    BoxStyle::solid(Gray::WHITE),
+                    |ui| {
+                        let btn = ui.panel(
+                            LayoutStyle::fixed(200, 100),
+                            BoxStyle::bordered(Some(Gray::WHITE), Gray::BLACK, 2),
+                            |_| {},
+                        );
+                        ui.on_touch(btn, (), PressStyle::InvertBinary);
+                    },
+                );
+            }
+        }
+
+        let backend = HeadlessBackend::new_kpw6();
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
+        let mut rt = EinkRuntime::new(BinaryButtonApp, backend, theme);
+        let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+
+        // Touch down at center of screen triggers Binary + FastPress -> DU!
+        let press_plan = rt
+            .handle_touch(crate::input::TouchEvent::Down {
+                x: 316,
+                y: 420,
+                time_ms: 10,
+            })
+            .unwrap()
+            .expect("fast press frame");
+        assert_eq!(press_plan.waveform, RefreshWaveform::Du);
+        assert!(!press_plan.flashing);
+        rt.backend().assert_du_updates_strictly_binary();
+        rt.backend().assert_min_touch_targets(rt.arena());
+
+        // PNG encoding produces valid PNG header.
+        let png = rt.backend().encode_png().unwrap();
+        assert_eq!(&png[0..8], &PNG_SIGNATURE);
+    }
+}

@@ -64,18 +64,60 @@ struct kindle_lipc_query {
 /* Monotonic clock in milliseconds (UINT64_MAX on error). */
 uint64_t kindle_dbus_monotonic_ms(void);
 
+/* Parse a D-Bus `unix:path=...` address string (taking the first `;`-delimited
+ * entry, finding `path=` anywhere among comma-separated params, percent-decoding
+ * `%XX`, and rejecting invalid/truncated escapes, NUL bytes, invalid UTF-8, or
+ * non-absolute paths). */
+bool kindle_dbus_parse_unix_address(const char *address, char *out, size_t out_cap);
+
 /* Resolve system bus socket path from `DBUS_SYSTEM_BUS_ADDRESS` (`unix:path=...`)
  * or fall back to `/var/run/dbus/system_bus_socket`. */
 bool kindle_dbus_resolve_socket_path(char *out, size_t out_cap);
 
-/* Connect to `socket_path` (or resolved system socket when NULL), perform SASL
- * EXTERNAL auth, and pipeline `BEGIN\r\n + Hello`. */
+/* Connect to `socket_path` (or resolved system socket when NULL; a leading `@`
+ * selects a Linux abstract Unix socket), perform SASL EXTERNAL auth, and
+ * pipeline `BEGIN\r\n + Hello`. */
 bool kindle_dbus_connect(struct kindle_dbus_client *client,
                          const char *socket_path,
                          uint64_t deadline_ms);
 
+/* Connect to a peer-to-peer D-Bus Unix socket (e.g. `@/com/ubuntu/upstart` on
+ * Linux or a filesystem path), perform SASL EXTERNAL auth, and send `BEGIN\r\n`
+ * without sending `org.freedesktop.DBus.Hello`. */
+bool kindle_dbus_connect_p2p(struct kindle_dbus_client *client,
+                             const char *socket_path,
+                             uint64_t deadline_ms);
+
 /* Close the D-Bus socket and clear client state. */
 void kindle_dbus_close(struct kindle_dbus_client *client);
+
+struct kindle_dbus_reply {
+    bool little_endian;
+    bool is_error;
+    char error_name[KINDLE_DBUS_MAX_IDENT_BYTES];
+    char body_sig[32];
+    unsigned char *body;
+    size_t body_len;
+};
+
+/* Release heap memory owned by `reply` and zero the struct. */
+void kindle_dbus_reply_free(struct kindle_dbus_reply *reply);
+
+/* Send a D-Bus METHOD_CALL with an optional custom body signature and
+ * pre-marshaled little-endian body, wait for its matching METHOD_RETURN or
+ * ERROR (queueing any interleaved signals), and populate `reply_out`.
+ * Returns true if a reply frame arrived before `deadline_ms`; check
+ * `reply_out->is_error` to distinguish METHOD_RETURN from ERROR. */
+bool kindle_dbus_call_raw(struct kindle_dbus_client *client,
+                          const char *dest,
+                          const char *path,
+                          const char *iface,
+                          const char *member,
+                          const char *body_sig,
+                          const void *body,
+                          size_t body_len,
+                          uint64_t deadline_ms,
+                          struct kindle_dbus_reply *reply_out);
 
 /* Pipeline `count` (1..=KINDLE_DBUS_MAX_BATCH) read-only LIPC `get<Prop>Str`
  * calls in one socket write and match replies by `reply_serial` (out-of-order

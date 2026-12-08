@@ -34,6 +34,7 @@ pub mod sqlite_pragma;
 pub mod startup_style;
 pub mod storage_io;
 pub mod supervisor_protocol;
+pub mod supervisor_sock;
 pub mod system;
 pub mod wake_gate;
 pub mod wake_guard;
@@ -134,6 +135,11 @@ pub use supervisor_protocol::{
     ManagedLifecycleController, ManagedSleepHooks, NativeSnapshotRecord, PendingSignals,
     SignalBridge, SleepAckRecord, SleepRequestRecord, SnapshotEpdc, SnapshotPortrait,
     SupervisorContext, WakeAckRecord, WakeRequestRecord, WakeSnapshotRecord,
+};
+pub use supervisor_sock::{
+    ENV_SUP_IPC_FD, IPC_HEADER_BYTES, IPC_MAGIC, IPC_MAX_FRAME_BYTES, IPC_MAX_PAYLOAD_BYTES,
+    IPC_PROTOCOL_VERSION, IpcMessage, IpcMsgType, RecvOutcome, SupervisorSockEndpoint,
+    pack_snapshot_flags, parse_fd_env_value,
 };
 pub use system::{
     BoundedCommandOptions, CommandPool, ProcStatSummary, abort_own_outbound_tcp,

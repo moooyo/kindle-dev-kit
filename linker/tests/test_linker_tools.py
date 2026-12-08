@@ -12,6 +12,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import extract_mincore_trace as ext_trace  # noqa: E402
+import extract_trace_order as ext_order  # noqa: E402
 import generate_linker_script as gen_ld  # noqa: E402
 import generate_symbol_order as sym_ord  # noqa: E402
 
@@ -179,6 +180,220 @@ class LinkerToolsTests(unittest.TestCase):
             self.assertEqual(ostats["trace_symbols"], 3)
             self.assertEqual(ostats["trace_bytes"], 0x80 + 0x100 + 0x180)
             self.assertEqual(ostats["fallback_bytes"], 0x200)
+
+    def test_extract_trace_order_chronological_thumb_boundary_dedup_and_unlikely(self) -> None:
+        ehdr = bytearray(52)
+        ehdr[0:4] = b"\x7fELF"
+        ehdr[4] = 1  # ELFCLASS32
+        ehdr[5] = 1  # ELFDATA2LSB
+        struct.pack_into("<I", ehdr, 28, 52)
+        struct.pack_into("<HH", ehdr, 42, 32, 1)
+        phdr = struct.pack("<IIIIIIII", 1, 0x1000, 0x20000, 0x20000, 0x2000, 0x2000, 5, 0x1000)
+
+        fake_map = "\n".join(
+            [
+                "             VMA              LMA     Size Align Out     In      Symbol",
+                "           20000            20000     2000     4 .text",
+                "           20000            20000       40     4         crt1.o:(.text._start)",
+                "           20000            20000       40     4                 _start",
+                "           20100            20100       80     4         app.o:(.text._ZN20slint_backend_kindle4init17h1111111111111111E)",
+                "           20100            20100       80     4                 slint_backend_kindle::init::h1111111111111111",
+                "           20200            20200       60     4         app.o:(.text._ZN8fontique4load17h2222222222222222E)",
+                "           20200            20200       60     4                 fontique::load::h2222222222222222",
+                "           20300            20300       40     4         app.o:(.text.unlikely._ZN8fontique11panic_cold17h3333333333333333E)",
+                "           20300            20300       40     4                 fontique::panic_cold::h3333333333333333",
+                "           20400            20400      100     4         app.o:(.text.sqlite3_open_v2)",
+                "           20400            20400      100     4                 sqlite3_open_v2",
+                "           20600            20600       50     4         app.o:(.text._ZN3app13custom_render17h4444444444444444E)",
+                "           20600            20600       50     4                 app::custom_render::h4444444444444444",
+            ]
+        )
+
+        # Chronological execution sequence (intentionally different from VMA and heuristic phase order):
+        # 1. 0x0 / 0x10004 (before .text) -> filtered out
+        # 2. 0x20411 (Thumb bit set, inside sqlite3_open_v2 [0x20400, 0x20500)) -> #1 sqlite3_open_v2
+        # 3. 0x20261 (Thumb bit set, exact vma_end 0x20260 of fontique::load [0x20200, 0x20260)) -> #2 fontique::load
+        # 4. 0x20310 (inside .text.unlikely fontique::panic_cold) -> excluded by default
+        # 5. 0x20420 (second PC inside sqlite3_open_v2) -> deduplicated, keeps rank #1
+        # 6. 0x20264 (4 bytes into alignment gap past fontique::load) -> filtered out
+        # 7. 0x20608 (inside app::custom_render) -> #3 app::custom_render
+        # 8. 0x20180 (exact vma_end of slint_backend_kindle::init [0x20100, 0x20180)) -> #4 slint_backend_kindle::init
+        # 9. 0x29000 (past ELF exec segment and .text) -> filtered out
+        pcs_txt = "\n".join(
+            [
+                "# trace_order base_slide=0x0 count=9",
+                "0x0",
+                "0x10004",
+                "0x20411",
+                "0x20261",
+                "0x20310",
+                "0x20420",
+                "0x20264",
+                "0x20608",
+                "0x20180",
+                "0x29000",
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            elf_p = tdir / "app.elf"
+            map_p = tdir / "app.map"
+            pcs_p = tdir / "pcs.txt"
+            out_p = tdir / "trace_order.syms"
+            elf_p.write_bytes(bytes(ehdr) + phdr)
+            map_p.write_text(fake_map, encoding="utf-8")
+            pcs_p.write_text(pcs_txt, encoding="utf-8")
+
+            keys, stats = ext_order.extract_chronological_symbol_keys(
+                map_p, pcs_p, elf_path=elf_p
+            )
+            self.assertEqual(
+                keys,
+                [
+                    "sqlite3_open_v2",
+                    "fontique::load",
+                    "app::custom_render",
+                    "slint_backend_kindle::init",
+                ],
+            )
+            self.assertEqual(stats["total_pcs"], 10)
+            self.assertEqual(stats["resolved_pcs"], 5)
+            self.assertEqual(stats["unresolved_pcs"], 4)
+            self.assertEqual(stats["skipped_unlikely_pcs"], 1)
+            self.assertEqual(stats["unique_keys"], 4)
+            self.assertEqual(stats["matched_bytes"], 0x100 + 0x60 + 0x50 + 0x80)
+
+            keys_with_unlikely, stats_u = ext_order.extract_chronological_symbol_keys(
+                map_p, pcs_p, elf_path=elf_p, exclude_unlikely=False
+            )
+            self.assertEqual(
+                keys_with_unlikely,
+                [
+                    "sqlite3_open_v2",
+                    "fontique::load",
+                    "fontique::panic_cold",
+                    "app::custom_render",
+                    "slint_backend_kindle::init",
+                ],
+            )
+            self.assertEqual(stats_u["skipped_unlikely_pcs"], 0)
+
+            rc = ext_order.main(
+                ["--map", str(map_p), "--pcs", str(pcs_p), "--elf", str(elf_p), "--output", str(out_p)]
+            )
+            self.assertEqual(rc, 0)
+            lines = out_p.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines[0], "# trace-order: chronological")
+            non_comment = [ln for ln in lines if ln and not ln.startswith("#")]
+            self.assertEqual(non_comment, keys)
+
+    def test_generate_symbol_order_chronological_tier0_and_unordered_compat(self) -> None:
+        fake_map = "\n".join(
+            [
+                "             VMA              LMA     Size Align Out     In      Symbol",
+                "           20000            20000     2000     4 .text",
+                "           20000            20000       40     4         crt1.o:(.text._start)",
+                "           20000            20000       40     4                 _start",
+                "           20100            20100       80     4         app.o:(.text._ZN20slint_backend_kindle4init17haaaaaaaaaaaaaaaaE)",
+                "           20100            20100       80     4                 slint_backend_kindle::init::haaaaaaaaaaaaaaaa",
+                "           20200            20200       60     4         app.o:(.text._ZN8fontique4load17hbbbbbbbbbbbbbbbbE)",
+                "           20200            20200       60     4                 fontique::load::hbbbbbbbbbbbbbbbb",
+                "           20300            20300       50     4         app.o:(.text.sqlite3_open_v2)",
+                "           20300            20300       50     4                 sqlite3_open_v2",
+                "           20400            20400       70     4         app.o:(.text._ZN3app13custom_render17hccccccccccccccccE)",
+                "           20400            20400       70     4                 app::custom_render::hcccccccccccccccc",
+                "           20500            20500       90     4         app.o:(.text._ZN6parley5shape17hddddddddddddddddE)",
+                "           20500            20500       90     4                 parley::shape::hdddddddddddddddd",
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            map_p = tdir / "rebuilt.map"
+            chrono_trace_p = tdir / "chrono.syms"
+            unordered_trace_p = tdir / "mincore.syms"
+            out_chrono_p = tdir / "order_chrono.txt"
+            map_p.write_text(fake_map, encoding="utf-8")
+
+            # Chronological trace: sqlite3 -> fontique -> app::custom_render -> slint_backend_kindle
+            chrono_trace_p.write_text(
+                "\n".join(
+                    [
+                        "# trace-order: chronological",
+                        "sqlite3_open_v2",
+                        "fontique::load",
+                        "app::custom_render",
+                        "slint_backend_kindle::init",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            # Same keys without chronological header (simulating unordered mincore trace).
+            unordered_trace_p.write_text(
+                "\n".join(
+                    [
+                        "# kindle-dev-kit cold-start symbol trace",
+                        "sqlite3_open_v2",
+                        "fontique::load",
+                        "app::custom_render",
+                        "slint_backend_kindle::init",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            loaded_chrono = sym_ord.load_trace_symbol_order(chrono_trace_p)
+            self.assertIsInstance(loaded_chrono, dict)
+            loaded_unordered = sym_ord.load_trace_symbol_order(unordered_trace_p)
+            self.assertIsInstance(loaded_unordered, set)
+
+            # CLI end-to-end with chronological trace packs Tier 0 in exact chronological order
+            # (with untraced mandatory entry _start first) and untraced parley::shape in Tier 1.
+            rc = sym_ord.main(
+                [
+                    "--map",
+                    str(map_p),
+                    "--trace-symbols",
+                    str(chrono_trace_p),
+                    "--output",
+                    str(out_chrono_p),
+                    "--summary",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            chrono_order = out_chrono_p.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(
+                chrono_order,
+                [
+                    "_start",
+                    "sqlite3_open_v2",
+                    "_ZN8fontique4load17hbbbbbbbbbbbbbbbbE",
+                    "_ZN3app13custom_render17hccccccccccccccccE",
+                    "_ZN20slint_backend_kindle4init17haaaaaaaaaaaaaaaaE",
+                    "_ZN6parley5shape17hddddddddddddddddE",
+                ],
+            )
+
+            # Unordered trace still orders Tier 0 by heuristic startup phase (0 -> 20 -> 40 -> 50 -> 55).
+            unordered_order, ustats = sym_ord.generate_order_with_stats(
+                map_p, {}, trace_symbols=loaded_unordered
+            )
+            self.assertEqual(
+                unordered_order,
+                [
+                    "_start",
+                    "_ZN20slint_backend_kindle4init17haaaaaaaaaaaaaaaaE",
+                    "_ZN8fontique4load17hbbbbbbbbbbbbbbbbE",
+                    "sqlite3_open_v2",
+                    "_ZN3app13custom_render17hccccccccccccccccE",
+                    "_ZN6parley5shape17hddddddddddddddddE",
+                ],
+            )
+            self.assertEqual(ustats["trace_symbols"], 5)
+            self.assertEqual(ustats["fallback_bytes"], 0x90)
 
 
 if __name__ == "__main__":

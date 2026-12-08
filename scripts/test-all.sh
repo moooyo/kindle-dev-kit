@@ -47,6 +47,13 @@ echo "==> C launcher supervisor host tests"
     -o "$TMP_BIN/test_supervisor"
 "$TMP_BIN/test_supervisor"
 
+echo "==> C launcher IPC socket host tests"
+"$CC_BIN" "${CFLAGS[@]}" \
+    "$ROOT/c/launcher/kindle_ipc_sock.c" \
+    "$ROOT/c/launcher/tests/test_ipc_sock.c" \
+    -o "$TMP_BIN/test_ipc_sock"
+"$TMP_BIN/test_ipc_sock"
+
 echo "==> C launcher display_ctl + cover_sleep host tests"
 "$CC_BIN" "${CFLAGS[@]}" \
     "$ROOT/c/launcher/kindle_launcher.c" \
@@ -109,6 +116,18 @@ KINDLE_DBUS_TEST_CLI="$TMP_BIN/test_dbus_cli" \
     -o "$TMP_BIN/test_power_observer_cli"
 KINDLE_POWER_OBS_TEST_CLI="$TMP_BIN/test_power_observer_cli" \
     python3 -m unittest "$ROOT/c/dbus_lipc/tests/test_power_observer.py" -v
+"$CC_BIN" "${CFLAGS[@]}" \
+    "$ROOT/c/dbus_lipc/kindle_dbus.c" \
+    "$ROOT/c/dbus_lipc/kindle_upstart_dbus.c" \
+    "$ROOT/c/dbus_lipc/tests/test_upstart_dbus_cli.c" \
+    -o "$TMP_BIN/test_upstart_dbus_cli"
+KINDLE_UPSTART_TEST_CLI="$TMP_BIN/test_upstart_dbus_cli" \
+    python3 -m unittest "$ROOT/c/dbus_lipc/tests/test_upstart_dbus.py" -v
+
+echo "==> C trace_order_rt host compile check"
+"$CC_BIN" "${CFLAGS[@]}" \
+    -c "$ROOT/tools/physical/trace_order_rt.c" \
+    -o "$TMP_BIN/trace_order_rt.o"
 
 echo "==> C native_query host + mock D-Bus tests"
 "$CC_BIN" "${CFLAGS[@]}" \
@@ -134,6 +153,9 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test --workspace --manifest-pat
 
 echo "==> Rust kindle-imaging c-neon + jpeg-luma + png-luma + turbo-jpeg FFI parity tests"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-imaging --features c-neon,jpeg-luma,png-luma,turbo-jpeg --manifest-path "$ROOT/Cargo.toml"
+
+echo "==> Rust kindle-eink-ui zero-skrifa feature check"
+CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-eink-ui --no-default-features --manifest-path "$ROOT/Cargo.toml"
 
 echo "==> Rust kindle-bench frame-observer feature tests"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-bench --features frame-observer --manifest-path "$ROOT/Cargo.toml"
@@ -221,6 +243,23 @@ if command -v zig >/dev/null 2>&1; then
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
         "$ROOT/tools/physical/mincore_dump.c" \
         -o "$TMP_BIN/mincore_dump.arm"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -c "$ROOT/tools/physical/trace_order_rt.c" \
+        -o "$TMP_BIN/trace_order_rt.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -c "$ROOT/c/launcher/kindle_ipc_sock.c" \
+        -o "$TMP_BIN/kindle_ipc_sock.arm.o"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        "$TMP_BIN/kindle_ipc_sock.arm.o" \
+        "$ROOT/c/launcher/tests/test_ipc_sock.c" \
+        -o "$TMP_BIN/test_ipc_sock.arm"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        "$TMP_BIN/kindle_dbus.arm.o" \
+        "$ROOT/c/dbus_lipc/kindle_upstart_dbus.c" \
+        "$ROOT/c/dbus_lipc/tests/test_upstart_dbus_cli.c" \
+        -o "$TMP_BIN/test_upstart_dbus_cli.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/test_ipc_sock.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/test_upstart_dbus_cli.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/firmware_touch_probe.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/physical_framebuffer.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/mincore_dump.arm"

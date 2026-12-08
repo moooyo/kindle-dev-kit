@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from collections import defaultdict, deque
+from collections.abc import Mapping, Sequence
 import json
 from pathlib import Path
 import re
@@ -170,6 +171,14 @@ def canonical_trace_key(demangled: str, mangled: str) -> str:
     return key
 
 
+CHRONOLOGICAL_HEADER = "# trace-order: chronological"
+MANDATORY_ENTRY_ORDER = {
+    "_start": 0,
+    "__libc_start_main": 1,
+    "main": 2,
+}
+
+
 def load_trace_symbols(trace_path: Path) -> set[str]:
     """Load canonical symbol keys from a trace file (one key per non-comment line)."""
     keys: set[str] = set()
@@ -179,6 +188,34 @@ def load_trace_symbols(trace_path: Path) -> set[str]:
             continue
         keys.add(canonical_trace_key(stripped, stripped))
     return keys
+
+
+def load_trace_symbol_order(trace_path: Path) -> dict[str, int] | set[str]:
+    """Load trace symbols, preserving exact chronological order when declared.
+
+    Files with `# trace-order: chronological` (e.g. from `extract_trace_order.py`)
+    return a `dict[str, int]` mapping each canonical key to its first-execution
+    index. Unordered traces (e.g. from `extract_mincore_trace.py`) return a
+    `set[str]` so Tier 0 falls back to heuristic startup-phase ordering.
+    """
+    chronological = False
+    ordered: dict[str, int] = {}
+    unordered: set[str] = set()
+    for line in trace_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            if stripped.lower() == CHRONOLOGICAL_HEADER:
+                chronological = True
+            continue
+        key = canonical_trace_key(stripped, stripped)
+        if not key:
+            continue
+        if key not in ordered:
+            ordered[key] = len(ordered)
+        unordered.add(key)
+    return ordered if chronological else unordered
 
 
 def extract_brace_block(text: str, start: int) -> str:
@@ -463,7 +500,7 @@ def generate_order_with_stats(
     map_path: Path,
     profile: dict[str, object],
     slint_app_rs: Path | None = None,
-    trace_symbols: set[str] | None = None,
+    trace_symbols: set[str] | Mapping[str, int] | Sequence[str] | None = None,
 ) -> tuple[list[str], dict[str, int]]:
     hot_inners: set[str] = set()
     if slint_app_rs is not None:
@@ -473,8 +510,27 @@ def generate_order_with_stats(
             tuple(profile.get("cold_screen_tokens", ())),
         )
 
+    trace_rank: dict[str, int] | None = None
+    trace_set: set[str] | None = None
+    if trace_symbols is not None:
+        if isinstance(trace_symbols, Mapping):
+            trace_rank = {}
+            for raw_key, rank in trace_symbols.items():
+                key = canonical_trace_key(raw_key, raw_key)
+                if key and (key not in trace_rank or rank < trace_rank[key]):
+                    trace_rank[key] = rank
+        elif isinstance(trace_symbols, Sequence) and not isinstance(trace_symbols, (str, bytes)):
+            trace_rank = {}
+            for idx, raw_key in enumerate(trace_symbols):
+                key = canonical_trace_key(raw_key, raw_key)
+                if key and key not in trace_rank:
+                    trace_rank[key] = idx
+        else:
+            trace_set = set(trace_symbols)
+
     entries = parse_lld_text_symbols(map_path)
     tier0_buckets: dict[int, list[str]] = defaultdict(list)
+    tier0_chrono: list[tuple[int, int, int, str]] = []
     tier0_bytes = 0
     tier0_count = 0
     tier1_buckets: dict[int, list[str]] = defaultdict(list)
@@ -492,10 +548,25 @@ def generate_order_with_stats(
             hot_inners=hot_inners,
             profile=profile,
         )
-        if trace_symbols is not None:
+        if trace_rank is not None:
             key = canonical_trace_key(demangled, mangled)
-            in_trace = (not is_unlikely) and (key in trace_symbols)
-            is_mandatory_entry = mangled in ("_start", "main", "__libc_start_main")
+            rank = None if is_unlikely else trace_rank.get(key)
+            is_mandatory_entry = mangled in MANDATORY_ENTRY_ORDER
+            if rank is not None or is_mandatory_entry:
+                seen.add(mangled)
+                if rank is not None:
+                    tier0_chrono.append((1, rank, len(tier0_chrono), mangled))
+                else:
+                    tier0_chrono.append(
+                        (0, MANDATORY_ENTRY_ORDER[mangled], len(tier0_chrono), mangled)
+                    )
+                tier0_bytes += size
+                tier0_count += 1
+                continue
+        elif trace_set is not None:
+            key = canonical_trace_key(demangled, mangled)
+            in_trace = (not is_unlikely) and (key in trace_set)
+            is_mandatory_entry = mangled in MANDATORY_ENTRY_ORDER
             if in_trace or is_mandatory_entry:
                 seen.add(mangled)
                 tier0_buckets[phase if phase is not None else 55].append(mangled)
@@ -508,8 +579,12 @@ def generate_order_with_stats(
             tier1_bytes += size
 
     ordered: list[str] = []
-    for phase in sorted(tier0_buckets):
-        ordered.extend(tier0_buckets[phase])
+    if trace_rank is not None:
+        tier0_chrono.sort()
+        ordered.extend(sym for _group, _rank, _seq, sym in tier0_chrono)
+    else:
+        for phase in sorted(tier0_buckets):
+            ordered.extend(tier0_buckets[phase])
     for phase in sorted(tier1_buckets):
         ordered.extend(tier1_buckets[phase])
 
@@ -529,7 +604,7 @@ def generate_order(
     map_path: Path,
     profile: dict[str, object],
     slint_app_rs: Path | None = None,
-    trace_symbols: set[str] | None = None,
+    trace_symbols: set[str] | Mapping[str, int] | Sequence[str] | None = None,
 ) -> list[str]:
     ordered, _stats = generate_order_with_stats(
         map_path, profile, slint_app_rs, trace_symbols=trace_symbols
@@ -558,17 +633,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     profile = json.loads(args.profile.read_text(encoding="utf-8")) if args.profile else {}
-    trace_set = load_trace_symbols(args.trace_symbols) if args.trace_symbols else None
+    trace_spec = load_trace_symbol_order(args.trace_symbols) if args.trace_symbols else None
     ordered, stats = generate_order_with_stats(
-        args.map, profile, args.slint_app_rs, trace_symbols=trace_set
+        args.map, profile, args.slint_app_rs, trace_symbols=trace_spec
     )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text("\n".join(ordered) + ("\n" if ordered else ""), encoding="utf-8")
     if args.summary:
-        if trace_set is not None:
+        if trace_spec is not None:
+            trace_mode = "chronological" if isinstance(trace_spec, Mapping) else "unordered"
             print(
                 f"wrote {stats['symbols']} symbols "
-                f"(tier0_trace={stats['trace_symbols']} syms / {stats['trace_bytes'] / (1024 * 1024):.2f} MB, "
+                f"(tier0_trace[{trace_mode}]={stats['trace_symbols']} syms / {stats['trace_bytes'] / (1024 * 1024):.2f} MB, "
                 f"tier1_fallback={stats['fallback_bytes'] / (1024 * 1024):.2f} MB, "
                 f"total={stats['total_bytes'] / (1024 * 1024):.2f} MB, "
                 f"hot_inners={stats['hot_inners']}) to {args.output}"

@@ -7,11 +7,31 @@
 
 int main(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "usage: %s <socket_path> <mode: batch|signals>\n", argv[0]);
+        fprintf(stderr, "usage: %s <socket_path> <mode: batch|signals|int_rw|addr_parse>\n", argv[0]);
         return 2;
     }
     const char *sock = argv[1];
     const char *mode = argv[2];
+
+    if (strcmp(mode, "addr_parse") == 0) {
+        char out[256];
+        const char *addr = argc >= 4 ? argv[3] : NULL;
+        if (addr) {
+            if (!kindle_dbus_parse_unix_address(addr, out, sizeof(out))) {
+                printf("ERR\n");
+                return 0;
+            }
+            printf("OK:%s\n", out);
+            return 0;
+        }
+        if (!kindle_dbus_resolve_socket_path(out, sizeof(out))) {
+            printf("ERR\n");
+            return 0;
+        }
+        printf("OK:%s\n", out);
+        return 0;
+    }
+
     uint64_t deadline = kindle_dbus_monotonic_ms() + 3000ULL;
 
     struct kindle_dbus_client client;

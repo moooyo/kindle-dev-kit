@@ -34,6 +34,10 @@ CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
     "kindle-hot-pages": ({"libc"}, set()),
     "kindle-hw": ({"libc", "log"}, set()),
     "kindle-imaging": (set(), {"image-webp", "png", "zune-core", "zune-jpeg"}),
+    "kindle-eink-ui": (
+        {"kindle-hw", "kindle-imaging", "kindle-ime", "kindle-text-layout", "libc"},
+        {"skrifa"},
+    ),
     "kindle-ui-harness": ({"kindle-hw", "slint"}, set()),
     "kindle-ui-check": ({"kindle-ui-harness", "slint"}, set()),
     "kindle-bench": (

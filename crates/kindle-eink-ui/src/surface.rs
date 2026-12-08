@@ -1,0 +1,934 @@
+//! Physical E-ink framebuffer surface supporting 0/90/180/270-degree rotation,
+//! `Y8`/`Y8INV` polarity encoding, clipped drawing primitives, alpha glyph
+//! blitting, zero-copy pre-encoded [`GrayImageRef`] scanout, and
+//! [`kindle_text_layout::LaidOutPage`] rendering.
+
+use kindle_hw::epdc::{encode_native_gray, encode_native_gray_span};
+use kindle_hw::refresh::PhysicalRect;
+use kindle_imaging::blend_gray8_pixel;
+use kindle_text_layout::{LaidOutPage, LayoutConfig, extra_gap_per_break_capped};
+
+use crate::display_list::{DisplayList, PaintCmd};
+use crate::font::{FontRegistry, GlyphBitmap};
+use crate::icons::draw_icon;
+use crate::types::{FontFamily, Gray, GrayImageRef, RectI32, TextAlign, TextStyle};
+
+/// Quarter-turn physical framebuffer rotation (clockwise from app canvas to
+/// raw framebuffer scanout).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum Rotation {
+    #[default]
+    Deg0 = 0,
+    Deg90 = 1,
+    Deg180 = 2,
+    Deg270 = 3,
+}
+
+impl Rotation {
+    pub const fn from_degrees(degrees: u32) -> Self {
+        match (degrees % 360) / 90 {
+            1 => Self::Deg90,
+            2 => Self::Deg180,
+            3 => Self::Deg270,
+            _ => Self::Deg0,
+        }
+    }
+
+    pub const fn from_fb_rotate(rotate: u32) -> Self {
+        match rotate % 4 {
+            1 => Self::Deg90,
+            2 => Self::Deg180,
+            3 => Self::Deg270,
+            _ => Self::Deg0,
+        }
+    }
+
+    pub const fn degrees(self) -> u32 {
+        match self {
+            Self::Deg0 => 0,
+            Self::Deg90 => 90,
+            Self::Deg180 => 180,
+            Self::Deg270 => 270,
+        }
+    }
+}
+
+/// Immutable geometry descriptor of a [`PhysicalSurface`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SurfaceGeometry {
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub stride: usize,
+    pub rotation: Rotation,
+    pub inverted_gray8: bool,
+    pub scale_factor: u32,
+}
+
+impl SurfaceGeometry {
+    /// Upright canvas dimensions in physical pixels before hardware rotation.
+    #[inline]
+    pub const fn canvas_size(self) -> (u32, u32) {
+        match self.rotation {
+            Rotation::Deg0 | Rotation::Deg180 => (self.fb_width, self.fb_height),
+            Rotation::Deg90 | Rotation::Deg270 => (self.fb_height, self.fb_width),
+        }
+    }
+
+    /// Logical UI dimensions (`canvas_size / scale_factor`).
+    #[inline]
+    pub const fn logical_size(self) -> (u32, u32) {
+        let (cw, ch) = self.canvas_size();
+        let s = if self.scale_factor == 0 {
+            1
+        } else {
+            self.scale_factor
+        };
+        (cw / s, ch / s)
+    }
+}
+
+/// Borrowed mutable 8-bit grayscale framebuffer surface with rotation and
+/// `Y8`/`Y8INV` polarity abstraction.
+pub struct PhysicalSurface<'a> {
+    buf: &'a mut [u8],
+    fb_width: u32,
+    fb_height: u32,
+    stride: usize,
+    rotation: Rotation,
+    inverted_gray8: bool,
+}
+
+impl<'a> PhysicalSurface<'a> {
+    pub fn new(
+        buf: &'a mut [u8],
+        fb_width: u32,
+        fb_height: u32,
+        stride: usize,
+        rotation: Rotation,
+        inverted_gray8: bool,
+    ) -> Self {
+        debug_assert!(stride >= fb_width as usize);
+        debug_assert!(buf.len() >= stride * (fb_height as usize));
+        Self {
+            buf,
+            fb_width,
+            fb_height,
+            stride,
+            rotation,
+            inverted_gray8,
+        }
+    }
+
+    #[inline]
+    pub const fn fb_width(&self) -> u32 {
+        self.fb_width
+    }
+
+    #[inline]
+    pub const fn fb_height(&self) -> u32 {
+        self.fb_height
+    }
+
+    #[inline]
+    pub const fn stride(&self) -> usize {
+        self.stride
+    }
+
+    #[inline]
+    pub const fn rotation(&self) -> Rotation {
+        self.rotation
+    }
+
+    #[inline]
+    pub const fn inverted_gray8(&self) -> bool {
+        self.inverted_gray8
+    }
+
+    /// App-oriented physical canvas width (accounting for `rotation`).
+    #[inline]
+    pub const fn width(&self) -> u32 {
+        match self.rotation {
+            Rotation::Deg0 | Rotation::Deg180 => self.fb_width,
+            Rotation::Deg90 | Rotation::Deg270 => self.fb_height,
+        }
+    }
+
+    /// App-oriented physical canvas height (accounting for `rotation`).
+    #[inline]
+    pub const fn height(&self) -> u32 {
+        match self.rotation {
+            Rotation::Deg0 | Rotation::Deg180 => self.fb_height,
+            Rotation::Deg90 | Rotation::Deg270 => self.fb_width,
+        }
+    }
+
+    #[inline]
+    pub const fn bounds(&self) -> RectI32 {
+        RectI32::new(0, 0, self.width() as i32, self.height() as i32)
+    }
+
+    /// Map an app-oriented canvas coordinate `(x, y)` to raw framebuffer `(fx, fy)`.
+    #[inline]
+    pub const fn map_point(&self, x: i32, y: i32) -> Option<(u32, u32)> {
+        if x < 0 || y < 0 || x >= self.width() as i32 || y >= self.height() as i32 {
+            return None;
+        }
+        let ux = x as u32;
+        let uy = y as u32;
+        let (fx, fy) = match self.rotation {
+            Rotation::Deg0 => (ux, uy),
+            Rotation::Deg90 => (self.fb_width - 1 - uy, ux),
+            Rotation::Deg180 => (self.fb_width - 1 - ux, self.fb_height - 1 - uy),
+            Rotation::Deg270 => (uy, self.fb_height - 1 - ux),
+        };
+        Some((fx, fy))
+    }
+
+    /// Map an app-oriented [`PhysicalRect`] into raw framebuffer coordinates
+    /// suitable for `MXCFB_SEND_UPDATE`.
+    pub fn map_rect_to_fb(&self, rect: PhysicalRect) -> PhysicalRect {
+        let clamped = RectI32::from_physical_rect(rect).intersect(self.bounds());
+        if clamped.is_empty() {
+            return PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            };
+        }
+        let x0 = clamped.x as u32;
+        let y0 = clamped.y as u32;
+        let w = clamped.w as u32;
+        let h = clamped.h as u32;
+        match self.rotation {
+            Rotation::Deg0 => PhysicalRect {
+                x: x0 as i32,
+                y: y0 as i32,
+                width: w,
+                height: h,
+            },
+            Rotation::Deg90 => PhysicalRect {
+                x: (self.fb_width - y0 - h) as i32,
+                y: x0 as i32,
+                width: h,
+                height: w,
+            },
+            Rotation::Deg180 => PhysicalRect {
+                x: (self.fb_width - x0 - w) as i32,
+                y: (self.fb_height - y0 - h) as i32,
+                width: w,
+                height: h,
+            },
+            Rotation::Deg270 => PhysicalRect {
+                x: y0 as i32,
+                y: (self.fb_height - x0 - w) as i32,
+                width: h,
+                height: w,
+            },
+        }
+    }
+
+    /// Read canonical luma (`0 = black`, `255 = white`) at canvas `(x, y)`.
+    #[inline]
+    pub fn get_luma(&self, x: i32, y: i32) -> Option<u8> {
+        let (fx, fy) = self.map_point(x, y)?;
+        let raw = self.buf[(fy as usize) * self.stride + (fx as usize)];
+        Some(encode_native_gray(raw, self.inverted_gray8))
+    }
+
+    /// Write canonical luma (`0 = black`, `255 = white`) at canvas `(x, y)`.
+    #[inline]
+    pub fn put_luma(&mut self, x: i32, y: i32, luma: u8) {
+        if let Some((fx, fy)) = self.map_point(x, y) {
+            let encoded = encode_native_gray(luma, self.inverted_gray8);
+            self.buf[(fy as usize) * self.stride + (fx as usize)] = encoded;
+        }
+    }
+
+    /// Alpha-blend `fg_luma` with coverage `alpha` (`0..=255`) over the existing
+    /// pixel at canvas `(x, y)`.
+    #[inline]
+    pub fn blend_luma(&mut self, x: i32, y: i32, fg_luma: u8, alpha: u8) {
+        if alpha == 0 {
+            return;
+        }
+        if alpha == 255 {
+            self.put_luma(x, y, fg_luma);
+            return;
+        }
+        if let Some((fx, fy)) = self.map_point(x, y) {
+            let idx = (fy as usize) * self.stride + (fx as usize);
+            let dst = encode_native_gray(self.buf[idx], self.inverted_gray8);
+            let inv = 255 - alpha;
+            let src_premul = ((u16::from(fg_luma) * u16::from(alpha) + 127) / 255) as u8;
+            let blended = blend_gray8_pixel(dst, inv, src_premul);
+            self.buf[idx] = encode_native_gray(blended, self.inverted_gray8);
+        }
+    }
+
+    /// Fill the entire framebuffer with `color`.
+    pub fn clear(&mut self, color: Gray) {
+        let encoded = encode_native_gray(color.luma(), self.inverted_gray8);
+        let row_w = self.fb_width as usize;
+        for y in 0..(self.fb_height as usize) {
+            let start = y * self.stride;
+            self.buf[start..start + row_w].fill(encoded);
+        }
+    }
+
+    /// Fill a rectangle (optionally rounded) clipped to `clip`.
+    pub fn fill_rect(&mut self, rect: RectI32, clip: RectI32, color: Gray, radius: u16) {
+        let vis = rect.intersect(clip).intersect(self.bounds());
+        if vis.is_empty() {
+            return;
+        }
+        let r = (radius as i32).min(rect.w / 2).min(rect.h / 2);
+        let encoded = encode_native_gray(color.luma(), self.inverted_gray8);
+
+        if r <= 0 {
+            if self.rotation == Rotation::Deg0 {
+                let x0 = vis.x as usize;
+                let x1 = vis.right() as usize;
+                for y in vis.y..vis.bottom() {
+                    let row = (y as usize) * self.stride;
+                    self.buf[row + x0..row + x1].fill(encoded);
+                }
+            } else {
+                for y in vis.y..vis.bottom() {
+                    for x in vis.x..vis.right() {
+                        self.put_luma(x, y, color.luma());
+                    }
+                }
+            }
+            return;
+        }
+
+        let r_sq = (r as f32) * (r as f32);
+        for y in vis.y..vis.bottom() {
+            for x in vis.x..vis.right() {
+                if point_in_rounded_rect(x, y, rect, r, r_sq) {
+                    self.put_luma(x, y, color.luma());
+                }
+            }
+        }
+    }
+
+    /// Draw a solid or native dashed rectangle border clipped to `clip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_rect(
+        &mut self,
+        rect: RectI32,
+        clip: RectI32,
+        color: Gray,
+        width: u16,
+        radius: u16,
+        dashed: bool,
+        dash_len: u16,
+        dash_gap: u16,
+    ) {
+        let bw = (width as i32).min(rect.w / 2).min(rect.h / 2);
+        if bw <= 0 || rect.is_empty() {
+            return;
+        }
+        let vis = rect.intersect(clip).intersect(self.bounds());
+        if vis.is_empty() {
+            return;
+        }
+
+        if !dashed && radius == 0 {
+            // Fast 4-edge solid frame.
+            let top = RectI32::new(rect.x, rect.y, rect.w, bw);
+            let bottom = RectI32::new(rect.x, rect.bottom() - bw, rect.w, bw);
+            let left = RectI32::new(rect.x, rect.y + bw, bw, (rect.h - 2 * bw).max(0));
+            let right = RectI32::new(
+                rect.right() - bw,
+                rect.y + bw,
+                bw,
+                (rect.h - 2 * bw).max(0),
+            );
+            self.fill_rect(top, vis, color, 0);
+            self.fill_rect(bottom, vis, color, 0);
+            self.fill_rect(left, vis, color, 0);
+            self.fill_rect(right, vis, color, 0);
+            return;
+        }
+
+        let dash_l = (dash_len.max(2)) as i32;
+        let dash_period = dash_l + (dash_gap.max(2)) as i32;
+        if dashed && radius == 0 {
+            // Native crisp dashed stroke along all 4 sides.
+            // Top & bottom horizontal edges.
+            let mut x = rect.x;
+            while x < rect.right() {
+                let seg_w = dash_l.min(rect.right() - x);
+                self.fill_rect(RectI32::new(x, rect.y, seg_w, bw), vis, color, 0);
+                self.fill_rect(
+                    RectI32::new(x, rect.bottom() - bw, seg_w, bw),
+                    vis,
+                    color,
+                    0,
+                );
+                x += dash_period;
+            }
+            // Left & right vertical edges.
+            let mut y = rect.y;
+            while y < rect.bottom() {
+                let seg_h = dash_l.min(rect.bottom() - y);
+                self.fill_rect(RectI32::new(rect.x, y, bw, seg_h), vis, color, 0);
+                self.fill_rect(
+                    RectI32::new(rect.right() - bw, y, bw, seg_h),
+                    vis,
+                    color,
+                    0,
+                );
+                y += dash_period;
+            }
+            return;
+        }
+
+        // Rounded solid or dashed border.
+        let r_out = (radius as i32).min(rect.w / 2).min(rect.h / 2);
+        let r_out_sq = (r_out as f32) * (r_out as f32);
+        let inner = RectI32::new(
+            rect.x + bw,
+            rect.y + bw,
+            (rect.w - 2 * bw).max(0),
+            (rect.h - 2 * bw).max(0),
+        );
+        let r_in = (r_out - bw).max(0);
+        let r_in_sq = (r_in as f32) * (r_in as f32);
+
+        for y in vis.y..vis.bottom() {
+            for x in vis.x..vis.right() {
+                if !point_in_rounded_rect(x, y, rect, r_out, r_out_sq) {
+                    continue;
+                }
+                if !inner.is_empty() && point_in_rounded_rect(x, y, inner, r_in, r_in_sq) {
+                    continue;
+                }
+                if dashed {
+                    let perim_pos = (x - rect.x).abs() + (y - rect.y).abs();
+                    if (perim_pos % dash_period) >= dash_l {
+                        continue;
+                    }
+                }
+                self.put_luma(x, y, color.luma());
+            }
+        }
+    }
+
+    /// Blit a rasterized [`GlyphBitmap`] at `(pen_x, baseline_y)`.
+    pub fn blit_glyph(
+        &mut self,
+        pen_x: i32,
+        baseline_y: i32,
+        clip: RectI32,
+        glyph: &GlyphBitmap,
+        color: Gray,
+        binary_only: bool,
+    ) {
+        if glyph.width == 0 || glyph.height == 0 {
+            return;
+        }
+        let gx0 = pen_x + i32::from(glyph.bearing_x);
+        let gy0 = baseline_y - i32::from(glyph.bearing_y);
+        let gw = i32::from(glyph.width);
+        let gh = i32::from(glyph.height);
+        let glyph_rect = RectI32::new(gx0, gy0, gw, gh);
+        let vis = glyph_rect.intersect(clip).intersect(self.bounds());
+        if vis.is_empty() {
+            return;
+        }
+
+        let fg_luma = if binary_only {
+            if color.luma() < 128 { 0 } else { 255 }
+        } else {
+            color.luma()
+        };
+        let src_w = glyph.width as usize;
+
+        for py in vis.y..vis.bottom() {
+            let sy = (py - gy0) as usize;
+            let row = &glyph.alpha[sy * src_w..(sy + 1) * src_w];
+            for px in vis.x..vis.right() {
+                let sx = (px - gx0) as usize;
+                let a = row[sx];
+                if a == 0 {
+                    continue;
+                }
+                if binary_only {
+                    if a >= 128 {
+                        self.put_luma(px, py, fg_luma);
+                    }
+                } else {
+                    self.blend_luma(px, py, fg_luma, a);
+                }
+            }
+        }
+    }
+
+    /// Render styled single-line or wrapped text inside physical `rect`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text(
+        &mut self,
+        rect: RectI32,
+        clip: RectI32,
+        text: &str,
+        style: TextStyle,
+        fonts: &mut FontRegistry,
+        scale: u32,
+        binary_only: bool,
+    ) {
+        let vis = rect.intersect(clip).intersect(self.bounds());
+        if vis.is_empty() || text.is_empty() {
+            return;
+        }
+        let px = (style.size_px.max(1) as u32 * scale.max(1)) as f32;
+        let metrics = fonts.metrics(style.font, px);
+        let line_h = ((style.line_height_px() as u32) * scale.max(1)) as i32;
+        let max_w = rect.w as f32;
+
+        // Split into visual lines respecting `max_lines`.
+        let lines = wrap_display_lines(text, style.font, px, max_w, style.max_lines, style.ellipsis, fonts);
+        let total_text_h = (lines.len() as i32) * line_h;
+        let start_y = if lines.len() == 1 && rect.h > total_text_h {
+            rect.y + (rect.h - total_text_h) / 2
+        } else {
+            rect.y
+        };
+
+        for (line_idx, line) in lines.iter().enumerate() {
+            let line_top = start_y + (line_idx as i32) * line_h;
+            let baseline_y = line_top + metrics.ascent.round() as i32;
+            let line_w = fonts.measure_text(style.font, px, line);
+            let mut pen_x = match style.align {
+                TextAlign::Left => rect.x as f32,
+                TextAlign::Center => rect.x as f32 + ((max_w - line_w) * 0.5).max(0.0),
+                TextAlign::Right => rect.x as f32 + (max_w - line_w).max(0.0),
+            };
+
+            for ch in line.chars() {
+                if let Some(glyph) = fonts.glyph(style.font, px, ch) {
+                    let ix = pen_x.round() as i32;
+                    self.blit_glyph(ix, baseline_y, vis, &glyph, style.color, binary_only);
+                    if style.bold {
+                        self.blit_glyph(ix + 1, baseline_y, vis, &glyph, style.color, binary_only);
+                    }
+                    pen_x += glyph.advance_x;
+                }
+            }
+        }
+    }
+
+    /// Blit a [`GrayImageRef`] into `dst` clipped to `clip`.
+    ///
+    /// Uses a zero-copy scanline fast path whenever `image.preencoded_spec`
+    /// matches this surface's exact native framebuffer geometry, rotation, and
+    /// `Y8`/`Y8INV` polarity.
+    pub fn blit_image(
+        &mut self,
+        dst: RectI32,
+        src_crop: RectI32,
+        clip: RectI32,
+        image: &GrayImageRef,
+    ) {
+        if !image.is_valid() || dst.is_empty() || src_crop.is_empty() {
+            return;
+        }
+        let vis = dst.intersect(clip).intersect(self.bounds());
+        if vis.is_empty() {
+            return;
+        }
+
+        // Direct zero-copy fast path for pre-encoded native frames.
+        if let Some(spec) = image.preencoded_spec {
+            let matches_native = spec.width == self.fb_width
+                && spec.height == self.fb_height
+                && Rotation::from_degrees(spec.rotation) == self.rotation
+                && spec.invert == self.inverted_gray8
+                && dst.x == 0
+                && dst.y == 0
+                && dst.w == self.width() as i32
+                && dst.h == self.height() as i32
+                && src_crop.x == 0
+                && src_crop.y == 0
+                && src_crop.w == image.width as i32
+                && src_crop.h == image.height as i32;
+
+            if matches_native {
+                let fb_clip = self.map_rect_to_fb(vis.to_physical_rect());
+                let x0 = fb_clip.x as usize;
+                let w = fb_clip.width as usize;
+                let src_stride = self.fb_width as usize;
+                for fy in (fb_clip.y as usize)..((fb_clip.y as usize) + (fb_clip.height as usize)) {
+                    let src_off = fy * src_stride + x0;
+                    let dst_off = fy * self.stride + x0;
+                    self.buf[dst_off..dst_off + w]
+                        .copy_from_slice(&image.pixels[src_off..src_off + w]);
+                }
+                return;
+            }
+        }
+
+        // Fast 1:1 unrotated row span copy with polarity encoding.
+        if self.rotation == Rotation::Deg0 && dst.w == src_crop.w && dst.h == src_crop.h {
+            let img_w = image.width as usize;
+            let sx0 = (src_crop.x + (vis.x - dst.x)) as usize;
+            let span_w = vis.w as usize;
+            let dx0 = vis.x as usize;
+            for py in vis.y..vis.bottom() {
+                let sy = (src_crop.y + (py - dst.y)) as usize;
+                if sy >= image.height as usize || sx0 + span_w > img_w {
+                    continue;
+                }
+                let src_row = &image.pixels[sy * img_w + sx0..sy * img_w + sx0 + span_w];
+                let dst_off = (py as usize) * self.stride + dx0;
+                encode_native_gray_span(
+                    &mut self.buf[dst_off..dst_off + span_w],
+                    src_row,
+                    self.inverted_gray8,
+                );
+            }
+            return;
+        }
+
+        // General rotated and/or scaled blit using exact fixed-point sampling.
+        let img_w = image.width as i32;
+        let img_h = image.height as i32;
+        let inv_scale = image.preencoded_spec.is_some_and(|s| s.invert);
+        for py in vis.y..vis.bottom() {
+            let sy = src_crop.y
+                + (((i64::from(py - dst.y) * i64::from(src_crop.h)) / i64::from(dst.h)) as i32);
+            let sy = sy.clamp(0, img_h - 1) as usize;
+            let row_off = sy * (image.width as usize);
+            for px in vis.x..vis.right() {
+                let sx = src_crop.x
+                    + (((i64::from(px - dst.x) * i64::from(src_crop.w)) / i64::from(dst.w)) as i32);
+                let sx = sx.clamp(0, img_w - 1) as usize;
+                let raw = image.pixels[row_off + sx];
+                let luma = if inv_scale { !raw } else { raw };
+                self.put_luma(px, py, luma);
+            }
+        }
+    }
+
+    /// Render a [`kindle_text_layout::LaidOutPage`] directly into physical
+    /// `rect` clipped to `clip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_text_page(
+        &mut self,
+        rect: RectI32,
+        clip: RectI32,
+        source: &str,
+        page: &LaidOutPage,
+        config: &LayoutConfig,
+        font: FontFamily,
+        color: Gray,
+        fonts: &mut FontRegistry,
+        scale: u32,
+    ) {
+        let vis = rect.intersect(clip).intersect(self.bounds());
+        if vis.is_empty() {
+            return;
+        }
+        let s = scale.max(1) as f32;
+        let px = (config.font_size.max(1.0) * s).max(1.0);
+        let metrics = fonts.metrics(font, px);
+        let letter_spacing_px = config.letter_spacing_em.max(0.0) * px;
+
+        for line in &page.lines {
+            let line_text = line.text(source);
+            if line_text.is_empty() {
+                continue;
+            }
+            let baseline_y = rect.y + (line.y * s).round() as i32 + metrics.ascent.round() as i32;
+            let descent_px = metrics.descent.ceil() as i32;
+            let ascent_px = metrics.ascent.ceil() as i32;
+            if baseline_y + descent_px < vis.y || baseline_y - ascent_px >= vis.bottom() {
+                continue;
+            }
+
+            let char_count = line_text.chars().count();
+            let extra_gap = if line.can_justify && char_count > 1 {
+                let avail_logical = (config.width - line.indent).max(0.0);
+                extra_gap_per_break_capped(
+                    line.width,
+                    avail_logical,
+                    char_count - 1,
+                    config.font_size * 0.4,
+                ) * s
+            } else {
+                0.0
+            };
+
+            let mut pen_x = (rect.x as f32) + line.indent * s;
+            for ch in line_text.chars() {
+                if let Some(glyph) = fonts.glyph(font, px, ch) {
+                    self.blit_glyph(pen_x.round() as i32, baseline_y, vis, &glyph, color, false);
+                    pen_x += glyph.advance_x + letter_spacing_px + extra_gap;
+                }
+            }
+        }
+    }
+
+    /// Render `dl` strictly restricted to `dirty_rects`.
+    pub fn render_display_list(
+        &mut self,
+        dl: &DisplayList,
+        dirty_rects: &[PhysicalRect],
+        fonts: &mut FontRegistry,
+        scale: u32,
+    ) {
+        for dirty in dirty_rects {
+            let dirty_clip = RectI32::from_physical_rect(*dirty).intersect(self.bounds());
+            if dirty_clip.is_empty() {
+                continue;
+            }
+            for tagged in dl.commands() {
+                let cmd_clip = tagged.clip.intersect(dirty_clip);
+                if cmd_clip.is_empty() || tagged.bounds.intersect(cmd_clip).is_empty() {
+                    continue;
+                }
+                match &tagged.cmd {
+                    PaintCmd::FillRect {
+                        rect,
+                        color,
+                        radius,
+                    } => {
+                        self.fill_rect(*rect, cmd_clip, *color, *radius);
+                    }
+                    PaintCmd::StrokeRect {
+                        rect,
+                        color,
+                        width,
+                        radius,
+                        dashed,
+                        dash_len,
+                        dash_gap,
+                    } => {
+                        self.stroke_rect(
+                            *rect, cmd_clip, *color, *width, *radius, *dashed, *dash_len, *dash_gap,
+                        );
+                    }
+                    PaintCmd::DrawText {
+                        rect,
+                        text_start,
+                        text_len,
+                        style,
+                        binary_only,
+                    } => {
+                        let text = dl.text_slice(*text_start, *text_len);
+                        self.draw_text(*rect, cmd_clip, text, *style, fonts, scale, *binary_only);
+                    }
+                    PaintCmd::DrawIcon {
+                        rect,
+                        icon,
+                        color,
+                        active,
+                        binary_only,
+                    } => {
+                        draw_icon(self, *rect, cmd_clip, *icon, *color, *active, *binary_only);
+                    }
+                    PaintCmd::DrawImage {
+                        dst,
+                        src_crop,
+                        image,
+                    } => {
+                        self.blit_image(*dst, *src_crop, cmd_clip, image);
+                    }
+                    PaintCmd::DrawTextPage {
+                        rect,
+                        source,
+                        page,
+                        config,
+                        font,
+                        color,
+                    } => {
+                        self.draw_text_page(
+                            *rect, cmd_clip, source, page, config, *font, *color, fonts, scale,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn point_in_rounded_rect(x: i32, y: i32, rect: RectI32, r: i32, r_sq: f32) -> bool {
+    if x < rect.x || x >= rect.right() || y < rect.y || y >= rect.bottom() {
+        return false;
+    }
+    if r <= 0 {
+        return true;
+    }
+    let lx = rect.x + r;
+    let rx = rect.right() - r;
+    let ty = rect.y + r;
+    let by = rect.bottom() - r;
+
+    let dx = if x < lx {
+        (lx - x) as f32 - 0.5
+    } else if x >= rx {
+        (x - rx) as f32 + 0.5
+    } else {
+        return true;
+    };
+    let dy = if y < ty {
+        (ty - y) as f32 - 0.5
+    } else if y >= by {
+        (y - by) as f32 + 0.5
+    } else {
+        return true;
+    };
+    dx * dx + dy * dy <= r_sq
+}
+
+fn wrap_display_lines(
+    text: &str,
+    font: FontFamily,
+    px: f32,
+    max_w: f32,
+    max_lines: u16,
+    ellipsis: bool,
+    fonts: &FontRegistry,
+) -> Vec<String> {
+    let limit = if max_lines == 0 {
+        usize::MAX
+    } else {
+        max_lines as usize
+    };
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_w = 0.0_f32;
+    let mut truncated = false;
+
+    for ch in text.chars() {
+        if ch == '\n' {
+            lines.push(std::mem::take(&mut cur));
+            cur_w = 0.0;
+            if lines.len() >= limit {
+                truncated = true;
+                break;
+            }
+            continue;
+        }
+        let adv = fonts.advance(font, px, ch);
+        if !cur.is_empty() && max_w > 0.0 && cur_w + adv > max_w {
+            if lines.len() + 1 >= limit {
+                truncated = true;
+                break;
+            }
+            lines.push(std::mem::take(&mut cur));
+            cur.push(ch);
+            cur_w = adv;
+        } else {
+            cur.push(ch);
+            cur_w += adv;
+        }
+    }
+    if !cur.is_empty() && lines.len() < limit {
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    if truncated && ellipsis && let Some(last) = lines.last_mut() {
+        let ell = "...";
+        let ell_w = fonts.measure_text(font, px, ell);
+        while !last.is_empty() && fonts.measure_text(font, px, last) + ell_w > max_w {
+            last.pop();
+        }
+        last.push_str(ell);
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SurfaceClass;
+
+    #[test]
+    fn rotation_0_90_180_270_and_y8inv_polarity_roundtrip() {
+        for rotation in [
+            Rotation::Deg0,
+            Rotation::Deg90,
+            Rotation::Deg180,
+            Rotation::Deg270,
+        ] {
+            for inverted in [false, true] {
+                let fb_w = 32u32;
+                let fb_h = 20u32;
+                let stride = 36usize; // padded stride > fb_width
+                let mut buf = vec![0u8; stride * (fb_h as usize)];
+                let mut surf = PhysicalSurface::new(&mut buf, fb_w, fb_h, stride, rotation, inverted);
+                surf.clear(Gray::WHITE);
+
+                let cw = surf.width() as i32;
+                let ch = surf.height() as i32;
+                // Mark 3 asymmetric corners to verify exact orientation & polarity.
+                surf.put_luma(0, 0, 0x10);
+                surf.put_luma(cw - 1, 0, 0x50);
+                surf.put_luma(0, ch - 1, 0xA0);
+
+                assert_eq!(surf.get_luma(0, 0), Some(0x10));
+                assert_eq!(surf.get_luma(cw - 1, 0), Some(0x50));
+                assert_eq!(surf.get_luma(0, ch - 1), Some(0xA0));
+                assert_eq!(surf.get_luma(cw / 2, ch / 2), Some(0xFF));
+
+                // Verify raw framebuffer byte reflects Y8 vs Y8INV polarity.
+                let (fx, fy) = surf.map_point(0, 0).unwrap();
+                let raw = buf[(fy as usize) * stride + (fx as usize)];
+                let expected_raw = if inverted { !0x10 } else { 0x10 };
+                assert_eq!(raw, expected_raw);
+            }
+        }
+    }
+
+    #[test]
+    fn preencoded_image_uses_zero_copy_fast_path_for_matching_spec() {
+        let fb_w = 16u32;
+        let fb_h = 16u32;
+        let mut raw_preencoded = vec![0u8; (fb_w * fb_h) as usize];
+        for (i, b) in raw_preencoded.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7);
+        }
+        let spec = kindle_hw::epdc::FrameRenderSpec {
+            width: fb_w,
+            height: fb_h,
+            rotation: 90,
+            invert: true,
+            black_and_white: false,
+        };
+        let img = GrayImageRef::from_preencoded(
+            std::sync::Arc::from(raw_preencoded.clone()),
+            spec,
+            1,
+            SurfaceClass::PhotoRaw,
+        );
+
+        let mut fb = vec![0u8; (fb_w * fb_h) as usize];
+        let mut surf = PhysicalSurface::new(&mut fb, fb_w, fb_h, fb_w as usize, Rotation::Deg90, true);
+        let full = RectI32::new(0, 0, 16, 16);
+        surf.blit_image(full, full, full, &img);
+        assert_eq!(fb, raw_preencoded);
+    }
+
+    #[test]
+    fn dashed_border_draws_alternating_ink_and_paper_segments() {
+        let mut fb = vec![0u8; 64 * 64];
+        let mut surf = PhysicalSurface::new(&mut fb, 64, 64, 64, Rotation::Deg0, false);
+        surf.clear(Gray::WHITE);
+        let rect = RectI32::new(4, 4, 50, 40);
+        surf.stroke_rect(rect, surf.bounds(), Gray::BLACK, 2, 0, true, 6, 4);
+
+        // Top edge alternates black (6px) and white (4px).
+        assert_eq!(surf.get_luma(4, 4), Some(0));
+        assert_eq!(surf.get_luma(9, 4), Some(0));
+        assert_eq!(surf.get_luma(10, 4), Some(255));
+        assert_eq!(surf.get_luma(13, 4), Some(255));
+        assert_eq!(surf.get_luma(14, 4), Some(0));
+    }
+}

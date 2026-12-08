@@ -21,6 +21,7 @@ use std::io;
 use std::ops::Range;
 use std::os::fd::AsRawFd;
 
+use kindle_hw::epdc::{FramebufferLayout, encode_native_gray, gray8_is_inverted};
 use markers::UpdateMarkers;
 
 use ffi::{
@@ -87,92 +88,8 @@ impl NativeFramebufferObservation {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FramebufferLayout {
-    words: [u64; 35],
-}
-
-impl FramebufferLayout {
-    fn from_information(variable: &FbVarScreeninfo, fixed: &FbFixScreeninfo) -> io::Result<Self> {
-        let bytes_per_pixel = match variable.bits_per_pixel {
-            8 => 1usize,
-            32 => 4usize,
-            _ => return Err(invalid_layout("native framebuffer depth is unsupported")),
-        };
-        let row_bytes = (variable.xres as usize)
-            .checked_mul(bytes_per_pixel)
-            .ok_or_else(|| invalid_layout("native framebuffer row size overflows"))?;
-        let visible_bytes = (fixed.line_length as usize)
-            .checked_mul(variable.yres as usize)
-            .ok_or_else(|| invalid_layout("native framebuffer mapping size overflows"))?;
-        if variable.xres == 0
-            || variable.yres == 0
-            || (fixed.line_length as usize) < row_bytes
-            || visible_bytes > isize::MAX as usize
-            || variable.xres_virtual < variable.xres
-            || variable.yres_virtual < variable.yres
-            || variable.xoffset != 0
-            || variable.yoffset != 0
-            || u64::from(fixed.smem_len) < visible_bytes as u64
-        {
-            return Err(invalid_layout(
-                "native framebuffer mapping geometry is unsafe",
-            ));
-        }
-        Ok(Self {
-            words: [
-                variable.xres.into(),
-                variable.yres.into(),
-                variable.xres_virtual.into(),
-                variable.yres_virtual.into(),
-                variable.xoffset.into(),
-                variable.yoffset.into(),
-                variable.bits_per_pixel.into(),
-                variable.grayscale.into(),
-                variable.nonstd.into(),
-                variable.red.offset.into(),
-                variable.red.length.into(),
-                variable.red.msb_right.into(),
-                variable.green.offset.into(),
-                variable.green.length.into(),
-                variable.green.msb_right.into(),
-                variable.blue.offset.into(),
-                variable.blue.length.into(),
-                variable.blue.msb_right.into(),
-                variable.transp.offset.into(),
-                variable.transp.length.into(),
-                variable.transp.msb_right.into(),
-                fixed.smem_start as u64,
-                fixed.smem_len.into(),
-                fixed.type_.into(),
-                fixed.type_aux.into(),
-                fixed.visual.into(),
-                fixed.line_length.into(),
-                fixed.xpanstep.into(),
-                fixed.ypanstep.into(),
-                fixed.ywrapstep.into(),
-                fixed.mmio_start as u64,
-                fixed.mmio_len.into(),
-                fixed.accel.into(),
-                fixed.capabilities.into(),
-                variable.vmode.into(),
-            ],
-        })
-    }
-}
-
 fn invalid_layout(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
-}
-
-fn gray8_is_inverted(variable: &FbVarScreeninfo) -> bool {
-    variable.bits_per_pixel == 8 && variable.grayscale == 2
-}
-
-/// Encode canonical luma for the current native Y8 or Y8INV scanout.
-/// This preserves all 256 values and is independent of software night mode.
-fn encode_native_gray(value: u8, inverted_gray8: bool) -> u8 {
-    if inverted_gray8 { 255 - value } else { value }
 }
 
 fn read_variable(fd: libc::c_int) -> io::Result<FbVarScreeninfo> {

@@ -1,0 +1,63 @@
+//! Slint-free native Kindle E-ink UI engine.
+//!
+//! Designed around E-ink hardware constraints on Kindle Scribe (KSC) and
+//! Kindle Paperwhite 6 (KPW6):
+//! - Zero-allocation reusable [`FrameArena`] + 2-pass linear Measure/Arrange.
+//! - Automatic minimum touch-target enforcement (`56px` KSC / `48px` KPW6).
+//! - 64x64 physical tile-hashed incremental diffing (`O(tiles)`, pointer+generation
+//!   image hashing without scanning pixel buffers).
+//! - Hardware EPDC waveform arbitration enforcing binary-only `DU` updates and
+//!   4px-aligned `GC16` updates for photographic/manga surfaces.
+//! - Pure-Rust, zero-`unsafe` hard-bounded analytic scanline glyph rasterizer
+//!   with size-adaptive E-ink stem-darkening gamma LUT and optional `skrifa` +
+//!   `mmap` font backend.
+
+pub mod arena;
+pub mod diff;
+pub mod display_list;
+pub mod font;
+pub mod headless;
+pub mod icons;
+pub mod input;
+pub mod layout;
+pub mod raster;
+pub mod runtime;
+pub mod surface;
+pub mod theme;
+pub mod types;
+pub mod widgets;
+
+pub use arena::{FrameArena, HitBox, NodeId, TextPagePayload, Ui};
+pub use diff::{DamagePlan, MAX_DAMAGE_RECTS, TILE_SIZE, TileDiffer, arbitrate_waveform};
+pub use display_list::{DisplayList, PaintCmd, TaggedCmd};
+pub use font::{
+    DEFAULT_ATLAS_BUDGET_BYTES, FallbackFont, FontError, FontFaceEngine, FontId, FontMetrics,
+    FontRegistry, GlyphAtlas, GlyphBitmap, GlyphKey, quantize_px_q4,
+};
+#[cfg(feature = "skrifa-font")]
+pub use font::{MmapFont, SkrifaFace};
+pub use headless::{HeadlessBackend, RecordedFrame, encode_gray8_png};
+pub use icons::{IconId, draw_icon};
+pub use input::{
+    Gesture, GestureOutcome, GestureRecognizer, LONG_PRESS_MS, MAX_SWIPE_MS, SWIPE_DISTANCE_PX,
+    TouchEvent,
+};
+pub use layout::{compute_layout, hit_node_id, hit_test};
+pub use raster::{
+    BoundedRasterizer, FLATNESS_PX, MAX_EDGE, MAX_SEGMENTS, MAX_SUBDIV_DEPTH, RasterError,
+    RasterizedMask, eink_gamma_lut,
+};
+#[cfg(target_os = "linux")]
+pub use runtime::KindleFbBackend;
+pub use runtime::{AppContext, DisplayBackend, EinkApp, EinkRuntime};
+pub use surface::{PhysicalSurface, Rotation, SurfaceGeometry};
+pub use theme::{Palette, ThemeMetrics};
+pub use types::{
+    Align, BoxStyle, Edges, FontFamily, Gray, GrayImageRef, ImageFit, Justify, LayoutStyle,
+    PointI32, PressStyle, RectI32, RefreshIntent, Size, SurfaceClass, TextAlign, TextStyle,
+};
+pub use widgets::{
+    KeyboardAction, KeyboardOutcome, action_button, apply_keyboard_action, cover_card, icon_button,
+    modal_dialog, page_bar, page_header, reader_header, reader_toolbar, segmented_control,
+    sleep_screen, toast, toggle_row, touch_keyboard,
+};

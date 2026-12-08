@@ -106,6 +106,67 @@ static bool is_ascii_ws(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\x0c';
 }
 
+static int hex_nibble(unsigned char c) {
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+
+static bool percent_decode_span(const char *raw, size_t raw_len, char *out, size_t out_cap) {
+    if (!raw || !out || out_cap == 0) return false;
+    size_t out_len = 0;
+    size_t i = 0;
+    while (i < raw_len) {
+        unsigned char byte;
+        if (raw[i] == '%') {
+            if (i + 2 >= raw_len) return false;
+            int hi = hex_nibble((unsigned char)raw[i + 1]);
+            int lo = hex_nibble((unsigned char)raw[i + 2]);
+            if (hi < 0 || lo < 0) return false;
+            byte = (unsigned char)((hi << 4) | lo);
+            i += 3;
+        } else {
+            byte = (unsigned char)raw[i++];
+        }
+        if (byte == 0) return false;
+        if (out_len + 1 >= out_cap) return false;
+        out[out_len++] = (char)byte;
+    }
+    if (!valid_utf8((const unsigned char *)out, out_len)) return false;
+    out[out_len] = '\0';
+    return true;
+}
+
+bool kindle_dbus_parse_unix_address(const char *address, char *out, size_t out_cap) {
+    if (!address || !out || out_cap == 0) return false;
+    const char *semi = strchr(address, ';');
+    size_t first_len = semi ? (size_t)(semi - address) : strlen(address);
+    if (first_len < 5U || strncmp(address, "unix:", 5U) != 0) return false;
+
+    const char *cur = address + 5U;
+    const char *end = address + first_len;
+    while (cur <= end) {
+        const char *comma = (const char *)memchr(cur, ',', (size_t)(end - cur));
+        const char *pair_end = comma ? comma : end;
+        size_t pair_len = (size_t)(pair_end - cur);
+        if (pair_len >= 5U && strncmp(cur, "path=", 5U) == 0) {
+            const char *raw_path = cur + 5U;
+            size_t raw_len = pair_len - 5U;
+            if (raw_len == 0) return false;
+            if (!percent_decode_span(raw_path, raw_len, out, out_cap)) return false;
+            if (out[0] != '/') {
+                out[0] = '\0';
+                return false;
+            }
+            return true;
+        }
+        if (!comma) break;
+        cur = comma + 1;
+    }
+    return false;
+}
+
 bool kindle_dbus_resolve_socket_path(char *out, size_t out_cap) {
     if (!out || out_cap == 0) return false;
     const char *env = getenv("DBUS_SYSTEM_BUS_ADDRESS");
@@ -115,22 +176,18 @@ bool kindle_dbus_resolve_socket_path(char *out, size_t out_cap) {
         memcpy(out, KINDLE_DBUS_DEFAULT_SOCKET, def_len + 1);
         return true;
     }
-    const char *prefix = "unix:path=";
-    size_t plen = strlen(prefix);
-    if (strncmp(env, prefix, plen) != 0) return false;
-    const char *p = env + plen;
-    const char *end = strchr(p, ',');
-    size_t len = end ? (size_t)(end - p) : strlen(p);
-    if (len == 0 || len + 1 > out_cap) return false;
-    memcpy(out, p, len);
-    out[len] = '\0';
-    return true;
+    return kindle_dbus_parse_unix_address(env, out, out_cap);
 }
 
 static bool dbus_write_all(int fd, const void *buf, size_t len, uint64_t deadline_ms) {
     const unsigned char *p = (const unsigned char *)buf;
+#ifdef MSG_NOSIGNAL
+    const int send_flags = MSG_NOSIGNAL | MSG_DONTWAIT;
+#else
+    const int send_flags = MSG_DONTWAIT;
+#endif
     while (len > 0) {
-        ssize_t n = send(fd, p, len, MSG_NOSIGNAL | MSG_DONTWAIT);
+        ssize_t n = send(fd, p, len, send_flags);
         if (n > 0) {
             p += (size_t)n;
             len -= (size_t)n;
@@ -573,9 +630,9 @@ static bool normalize_value(const char *raw,
     return true;
 }
 
-bool kindle_dbus_connect(struct kindle_dbus_client *client,
-                         const char *socket_path,
-                         uint64_t deadline_ms) {
+static bool dbus_connect_and_sasl(struct kindle_dbus_client *client,
+                                  const char *socket_path,
+                                  uint64_t deadline_ms) {
     if (!client) return false;
     memset(client, 0, sizeof(*client));
     client->fd = -1;
@@ -586,17 +643,53 @@ bool kindle_dbus_connect(struct kindle_dbus_client *client,
         socket_path = resolved;
     }
 
+#ifdef SOCK_CLOEXEC
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return false;
-    struct sockaddr_un sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sun_family = AF_UNIX;
-    if (strlen(socket_path) >= sizeof(sa.sun_path)) {
+#else
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
         close(fd);
         return false;
     }
-    strcpy(sa.sun_path, socket_path);
-    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+#endif
+    if (fd < 0) return false;
+#if defined(SO_NOSIGPIPE) && !defined(MSG_NOSIGNAL)
+    {
+        int one = 1;
+        (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
+
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    socklen_t sa_len = 0;
+    if (socket_path[0] == '@') {
+#if defined(__linux__)
+        const char *abs_name = socket_path + 1;
+        size_t abs_len = strlen(abs_name);
+        if (abs_len == 0 || abs_len >= sizeof(sa.sun_path)) {
+            close(fd);
+            return false;
+        }
+        sa.sun_path[0] = '\0';
+        memcpy(sa.sun_path + 1, abs_name, abs_len);
+        sa_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1U + abs_len);
+#else
+        close(fd);
+        return false;
+#endif
+    } else {
+        size_t path_len = strlen(socket_path);
+        if (path_len == 0 || path_len >= sizeof(sa.sun_path)) {
+            close(fd);
+            return false;
+        }
+        memcpy(sa.sun_path, socket_path, path_len + 1U);
+        sa_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + path_len + 1U);
+    }
+
+    if (connect(fd, (struct sockaddr *)&sa, sa_len) != 0) {
         close(fd);
         return false;
     }
@@ -640,6 +733,24 @@ bool kindle_dbus_connect(struct kindle_dbus_client *client,
         kindle_dbus_close(client);
         return false;
     }
+    return true;
+}
+
+bool kindle_dbus_connect_p2p(struct kindle_dbus_client *client,
+                             const char *socket_path,
+                             uint64_t deadline_ms) {
+    if (!dbus_connect_and_sasl(client, socket_path, deadline_ms)) return false;
+    if (!dbus_write_all(client->fd, "BEGIN\r\n", 7, deadline_ms)) {
+        kindle_dbus_close(client);
+        return false;
+    }
+    return true;
+}
+
+bool kindle_dbus_connect(struct kindle_dbus_client *client,
+                         const char *socket_path,
+                         uint64_t deadline_ms) {
+    if (!dbus_connect_and_sasl(client, socket_path, deadline_ms)) return false;
 
     uint32_t hello_serial = next_serial(client);
     struct dbus_msg_buf hello;
@@ -1011,3 +1122,102 @@ int kindle_dbus_poll_signal(struct kindle_dbus_client *client,
          * frames until a signal is found or the socket buffer is empty. */
     }
 }
+
+void kindle_dbus_reply_free(struct kindle_dbus_reply *reply) {
+    if (!reply) return;
+    free(reply->body);
+    memset(reply, 0, sizeof(*reply));
+}
+
+bool kindle_dbus_call_raw(struct kindle_dbus_client *client,
+                          const char *dest,
+                          const char *path,
+                          const char *iface,
+                          const char *member,
+                          const char *body_sig,
+                          const void *body,
+                          size_t body_len,
+                          uint64_t deadline_ms,
+                          struct kindle_dbus_reply *reply_out) {
+    if (!client || client->fd < 0 || !path || !iface || !member || !reply_out) {
+        return false;
+    }
+    if (body_len > KINDLE_DBUS_MAX_FRAME_BYTES) return false;
+    if (body_len > 0 && (!body || !body_sig || !*body_sig)) return false;
+
+    memset(reply_out, 0, sizeof(*reply_out));
+
+    uint32_t serial = next_serial(client);
+    struct dbus_msg_buf m;
+    m.len = 0;
+    m.overflow = false;
+    dmb_u8(&m, 'l');
+    dmb_u8(&m, DBUS_MSG_METHOD_CALL);
+    dmb_u8(&m, 0);
+    dmb_u8(&m, 1);
+    dmb_u32(&m, (uint32_t)body_len);
+    dmb_u32(&m, serial);
+    size_t arr_len_pos = m.len;
+    dmb_u32(&m, 0);
+    size_t arr_start = m.len;
+    dmb_hdr_str_field(&m, DBUS_FIELD_PATH, 'o', path);
+    dmb_hdr_str_field(&m, DBUS_FIELD_INTERFACE, 's', iface);
+    dmb_hdr_str_field(&m, DBUS_FIELD_MEMBER, 's', member);
+    if (dest && *dest) {
+        dmb_hdr_str_field(&m, DBUS_FIELD_DESTINATION, 's', dest);
+    }
+    if (body_sig && *body_sig) {
+        dmb_hdr_sig_field(&m, body_sig);
+    }
+    if (m.overflow) return false;
+
+    uint32_t arr_len = (uint32_t)(m.len - arr_start);
+    m.data[arr_len_pos + 0] = (unsigned char)(arr_len & 0xFFU);
+    m.data[arr_len_pos + 1] = (unsigned char)((arr_len >> 8) & 0xFFU);
+    m.data[arr_len_pos + 2] = (unsigned char)((arr_len >> 16) & 0xFFU);
+    m.data[arr_len_pos + 3] = (unsigned char)((arr_len >> 24) & 0xFFU);
+    dmb_align(&m, 8);
+    if (m.overflow) return false;
+
+    if (body_len > 0 && body_len <= sizeof(m.data) - m.len) {
+        memcpy(m.data + m.len, body, body_len);
+        m.len += body_len;
+        if (!dbus_write_all(client->fd, m.data, m.len, deadline_ms)) return false;
+    } else {
+        if (!dbus_write_all(client->fd, m.data, m.len, deadline_ms)) return false;
+        if (body_len > 0 && !dbus_write_all(client->fd, body, body_len, deadline_ms)) {
+            return false;
+        }
+    }
+
+    for (;;) {
+        struct dbus_frame f;
+        if (!dbus_read_frame(client, deadline_ms, &f)) return false;
+        if (f.mtype == DBUS_MSG_SIGNAL) {
+            enqueue_signal_frame(client, &f);
+            free(f.payload);
+            continue;
+        }
+        if ((f.mtype == DBUS_MSG_METHOD_RETURN || f.mtype == DBUS_MSG_ERROR) &&
+            f.reply_serial == serial) {
+            reply_out->little_endian = f.little_endian;
+            reply_out->is_error = (f.mtype == DBUS_MSG_ERROR);
+            memcpy(reply_out->error_name, f.error_name, sizeof(reply_out->error_name));
+            memcpy(reply_out->body_sig, f.body_sig, sizeof(reply_out->body_sig));
+            if (f.body_len > 0) {
+                reply_out->body = (unsigned char *)malloc(f.body_len);
+                if (!reply_out->body) {
+                    free(f.payload);
+                    memset(reply_out, 0, sizeof(*reply_out));
+                    return false;
+                }
+                memcpy(reply_out->body, f.body, f.body_len);
+                reply_out->body_len = f.body_len;
+            }
+            free(f.payload);
+            return true;
+        }
+        free(f.payload);
+    }
+}
+
