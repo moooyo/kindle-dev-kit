@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end host tests for c/launcher/kindle_supervisor_runner over a mock D-Bus socket."""
+"""End-to-end host tests for c/launcher/kindle_supervisor_runner over KIPC v2 + mock D-Bus."""
 
 from __future__ import annotations
 
@@ -14,6 +14,22 @@ import tempfile
 import threading
 import time
 import unittest
+
+
+LEGACY_HANDSHAKE_FILES = frozenset(
+    {
+        "native-snapshot",
+        "display-ready",
+        "display-ready-signal",
+        "lifecycle-ready",
+        "sleep-request",
+        "sleep-ack",
+        "wake-snapshot",
+        "wake-request",
+        "wake-ack",
+        "ordinary-exit",
+    }
+)
 
 
 def _align(buf: bytearray, alignment: int) -> None:
@@ -446,147 +462,133 @@ class MockUpstartDBus:
 
 
 MOCK_IPC_APP_SCRIPT = r"""#!/usr/bin/env python3
-import os, socket, struct, sys, time
+import array, os, signal, socket, struct, sys, time
 from pathlib import Path
 
 scenario = sys.argv[1]
 log_path = Path(sys.argv[2])
+lock_dir = Path(os.environ["KINDLE_SUP_DIR"])
 
 def append(msg: str) -> None:
     with open(log_path, "a", encoding="utf-8") as f:
         f.write(msg + "\n")
         f.flush()
 
-raw_fd = os.environ.get("KINDLE_SUP_IPC_FD")
-if scenario == "no_ipc_check":
-    append(f"ipc_fd={raw_fd}")
-    sys.exit(0)
+def snapshot_lock_dir(tag: str) -> None:
+    entries = sorted(p.name for p in lock_dir.iterdir())
+    append(f"lockdir[{tag}]={','.join(entries)}")
 
+raw_fd = os.environ.get("KINDLE_SUP_IPC_FD")
 assert raw_fd is not None and raw_fd.isdigit(), f"missing KINDLE_SUP_IPC_FD: {raw_fd!r}"
 sock = socket.socket(fileno=int(raw_fd))
 sock.settimeout(5.0)
 
 def encode_msg(mtype: int, flags: int, gen: int, cycle: int = 0, payload: bytes = b"") -> bytes:
-    return struct.pack("<4sBBHQQHH", b"KIPC", 1, mtype, flags, gen, cycle, len(payload), 0) + payload
+    return struct.pack("<4sBBHQQHH", b"KIPC", 2, mtype, flags, gen, cycle, len(payload), 0) + payload
+
+def _extract_fds(ancdata) -> list[int]:
+    fds: list[int] = []
+    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+        if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+            arr = array.array("i")
+            usable = len(cmsg_data) - (len(cmsg_data) % arr.itemsize)
+            arr.frombytes(cmsg_data[:usable])
+            fds.extend(arr.tolist())
+    return fds
 
 def recv_msg():
+    cmsg_len = socket.CMSG_SPACE(array.array("i").itemsize * 8)
     if sys.platform.startswith("linux"):
-        data = sock.recv(284)
+        data, ancdata, _flags, _addr = sock.recvmsg(284, cmsg_len)
         if not data:
             return None
+        fds = _extract_fds(ancdata)
         hdr = data[:28]
         magic, ver, mtype, flags, gen, cycle, plen, res = struct.unpack("<4sBBHQQHH", hdr)
-        assert magic == b"KIPC" and ver == 1 and res == 0
+        assert magic == b"KIPC" and ver == 2 and res == 0
         payload = data[28:]
         assert len(payload) == plen
-        return (mtype, flags, gen, cycle, payload)
+        return (mtype, flags, gen, cycle, payload, fds)
+
     hdr = bytearray()
+    fds: list[int] = []
     while len(hdr) < 28:
-        chunk = sock.recv(28 - len(hdr))
+        chunk, ancdata, _flags, _addr = sock.recvmsg(28 - len(hdr), cmsg_len)
         if not chunk:
             return None
+        fds.extend(_extract_fds(ancdata))
         hdr.extend(chunk)
     magic, ver, mtype, flags, gen, cycle, plen, res = struct.unpack("<4sBBHQQHH", hdr)
-    assert magic == b"KIPC" and ver == 1 and res == 0
+    assert magic == b"KIPC" and ver == 2 and res == 0
     payload = bytearray()
     while len(payload) < plen:
-        chunk = sock.recv(plen - len(payload))
+        chunk, ancdata, _flags, _addr = sock.recvmsg(plen - len(payload), cmsg_len)
         if not chunk:
             return None
+        fds.extend(_extract_fds(ancdata))
         payload.extend(chunk)
-    return (mtype, flags, gen, cycle, bytes(payload))
+    return (mtype, flags, gen, cycle, bytes(payload), fds)
 
-# 1. HELLO_SNAPSHOT (type 1)
-mtype, flags, gen, cycle, payload = recv_msg()
+def read_and_close_fds(fds: list[int]) -> list[str]:
+    vals: list[str] = []
+    for fd in fds:
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+        except OSError:
+            pass
+        data = os.read(fd, 256).decode("utf-8", errors="replace").strip()
+        os.close(fd)
+        vals.append(data)
+    return vals
+
+# 1. HELLO_SNAPSHOT (type 1, KIPC v2)
+mtype, flags, gen, cycle, payload, hello_fds = recv_msg()
 assert mtype == 1, f"expected HELLO_SNAPSHOT, got {mtype}"
 epdc = flags & 0x0003
 portrait = (flags & 0x001C) >> 2
 fb_rot = (flags & 0x0060) >> 5
 lmode = (flags & 0x0180) >> 7
 wait_display = (flags & 0x4000) != 0
-append(f"hello gen={gen} epdc={epdc} portrait={portrait} rot={fb_rot} mode={lmode} wait={int(wait_display)}")
+has_fds = (flags & 0x8000) != 0
+fd_mask = payload[0] if (has_fds and len(payload) >= 1) else 0
+fd_texts = read_and_close_fds(hello_fds)
+append(
+    f"hello gen={gen} epdc={epdc} portrait={portrait} rot={fb_rot} "
+    f"mode={lmode} wait={int(wait_display)} fd_mask={fd_mask} fds={'|'.join(fd_texts)}"
+)
+snapshot_lock_dir("after_hello")
 
 # 2. DISPLAY_READY (type 2) if wait_display was requested
 if wait_display:
-    mtype, flags, dgen, _, _ = recv_msg()
-    assert mtype == 2 and dgen == gen, f"expected DISPLAY_READY, got {mtype} gen={dgen}"
+    mtype, flags, dgen, _, _, dfds = recv_msg()
+    assert mtype == 2 and dgen == gen and not dfds, f"expected DISPLAY_READY, got {mtype} gen={dgen}"
     append(f"display-ready gen={dgen}")
 
-# 3. LIFECYCLE_READY (type 3, FRAMEBUFFER8_CAP = 0x2000)
-sock.sendall(encode_msg(3, 0x2000, gen))
+# 3. LIFECYCLE_READY (type 3, FRAMEBUFFER8_CAP = 0x2000 unless disabled for reprobe scenario)
+fb8_cap = 0x0000 if scenario == "ipc_reprobe_wake_fds" else 0x2000
+sock.sendall(encode_msg(3, fb8_cap, gen))
 append("lifecycle-ready-sent")
 
+if scenario == "ordinary":
+    sock.sendall(encode_msg(8, 0, gen, 0, struct.pack("<I", os.getpid())))
+    append("ordinary-exit-sent")
+    sock.close()
+    sys.exit(0)
+
 if scenario == "ipc_crash":
-    # Crash abruptly without sending ORDINARY_EXIT so supervisor detects POLLHUP immediately.
     append("crashing-now")
     os._exit(42)
 
-# scenario == "ipc_sleep_wake": Do NOT install SIGUSR1/SIGUSR2 handlers; pure KIPC!
-mtype, flags, sgen, scycle, _ = recv_msg()
-assert mtype == 4 and sgen == gen, f"expected SLEEP_REQ, got {mtype}"
-allow_cover = 1 if (flags & 0x1000) else 0
-t_sleep = time.monotonic()
-append(f"sleep-req cycle={scycle} allow_cover={allow_cover}")
-# Log before sending SLEEP_ACK since the supervisor may immediately SIGSTOP us on receipt.
-append("sleep-ack-sent")
-# Reply SLEEP_ACK (type 5, COVER_PRESENTED=0x0800 | OK=0x0400)
-sock.sendall(encode_msg(5, 0x0C00 if allow_cover else 0x0400, gen, scycle))
-
-mtype, flags, wgen, wcycle, _ = recv_msg()
-assert mtype == 6 and wgen == gen and wcycle == scycle, f"expected WAKE_REQ, got {mtype}"
-w_epdc = flags & 0x0003
-w_portrait = (flags & 0x001C) >> 2
-w_rot = (flags & 0x0060) >> 5
-append(f"wake-req cycle={wcycle} epdc={w_epdc} portrait={w_portrait} rot={w_rot}")
-# Reply WAKE_ACK (type 7, OK=0x0400)
-sock.sendall(encode_msg(7, 0x0400, gen, wcycle))
-append("wake-ack-sent")
-
-# Send ORDINARY_EXIT (type 8) with 4-byte LE PID payload.
-sock.sendall(encode_msg(8, 0, gen, 0, struct.pack("<I", os.getpid())))
-append("ordinary-exit-sent")
-sock.close()
-sys.exit(0)
-"""
-
-
-MOCK_APP_SCRIPT = r"""#!/usr/bin/env python3
-import os, signal, sys, time
-from pathlib import Path
-
-scenario = sys.argv[1]
-log_path = Path(sys.argv[2])
-lock_dir = Path(os.environ["KINDLE_SUP_DIR"])
-gen = os.environ["KINDLE_SUP_GEN"]
-nonce = os.environ["KINDLE_SUP_NONCE"]
-mode = os.environ["KINDLE_SUP_MODE"]
-
-def append(msg: str) -> None:
-    with open(log_path, "a", encoding="utf-8") as f:
-        f.write(msg + "\n")
-
-def write_rec(name: str, line: str) -> None:
-    tmp = lock_dir / f".{name}.tmp.{os.getpid()}"
-    tmp.write_text(line + "\n", encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, lock_dir / name)
-
-append(f"start mode={mode} pid={os.getpid()}")
-snap = (lock_dir / "native-snapshot").read_text(encoding="utf-8").strip()
-append(f"native-snapshot={snap}")
-write_rec("lifecycle-ready", f"{gen} {nonce} framebuffer8")
-
-if scenario == "ordinary":
-    write_rec("ordinary-exit", f"{gen} {nonce} {os.getpid()}")
-    sys.exit(0)
-
 if scenario == "timeout_then_resume":
-    if mode == "resume":
+    if lmode == 1:
         append("resumed-cold-ok")
-        write_rec("ordinary-exit", f"{gen} {nonce} {os.getpid()}")
+        sock.sendall(encode_msg(8, 0, gen, 0, struct.pack("<I", os.getpid())))
+        sock.close()
         sys.exit(0)
-    # Ignore SIGUSR1 to force suspend timeout + cold restart on wake.
-    signal.signal(signal.SIGUSR1, lambda *_: append("ignored-sigusr1"))
+    # Receive SLEEP_REQ and intentionally ignore it to trigger suspend timeout + cold resume.
+    mtype, flags, sgen, scycle, _, _ = recv_msg()
+    assert mtype == 4 and sgen == gen
+    append(f"ignored-sleep-req cycle={scycle}")
     while True:
         time.sleep(0.05)
 
@@ -598,29 +600,36 @@ if scenario == "usb_exit":
     while True:
         time.sleep(0.05)
 
-# scenario == "sleep_wake"
-pending = {"suspend": False, "resume": False}
-signal.signal(signal.SIGUSR1, lambda *_: pending.__setitem__("suspend", True))
-signal.signal(signal.SIGUSR2, lambda *_: pending.__setitem__("resume", True))
+# scenario in ("ipc_sleep_wake", "ipc_reprobe_wake_fds"): pure KIPC v2, zero SIGUSR1/SIGUSR2!
+mtype, flags, sgen, scycle, _, sfds = recv_msg()
+assert mtype == 4 and sgen == gen and not sfds, f"expected SLEEP_REQ, got {mtype}"
+allow_cover = 1 if (flags & 0x1000) else 0
+append(f"sleep-req cycle={scycle} allow_cover={allow_cover}")
+snapshot_lock_dir("during_sleep_req")
+# Log before sending SLEEP_ACK since the supervisor may immediately SIGSTOP us on receipt.
+append("sleep-ack-sent")
+sock.sendall(encode_msg(5, 0x0C00 if allow_cover else 0x0400, gen, scycle))
 
-while True:
-    if pending["suspend"]:
-        pending["suspend"] = False
-        req = (lock_dir / "sleep-request").read_text(encoding="utf-8").strip()
-        parts = req.split()
-        cycle, allow_cover = parts[2], parts[3]
-        append(f"sleep-req cycle={cycle} allow_cover={allow_cover}")
-        write_rec("sleep-ack", f"{gen} {nonce} {cycle} {allow_cover} ok")
-    if pending["resume"]:
-        pending["resume"] = False
-        wreq = (lock_dir / "wake-request").read_text(encoding="utf-8").strip()
-        cycle = wreq.split()[2]
-        wsnap = (lock_dir / "wake-snapshot").read_text(encoding="utf-8").strip()
-        append(f"wake-req cycle={cycle} snap={wsnap}")
-        write_rec("wake-ack", f"{gen} {nonce} {cycle} ok")
-        write_rec("ordinary-exit", f"{gen} {nonce} {os.getpid()}")
-        sys.exit(0)
-    time.sleep(0.01)
+mtype, flags, wgen, wcycle, wpayload, wfds = recv_msg()
+assert mtype == 6 and wgen == gen and wcycle == scycle, f"expected WAKE_REQ, got {mtype}"
+w_epdc = flags & 0x0003
+w_portrait = (flags & 0x001C) >> 2
+w_rot = (flags & 0x0060) >> 5
+w_has_fds = (flags & 0x8000) != 0
+w_fd_mask = wpayload[0] if (w_has_fds and len(wpayload) >= 1) else 0
+w_fd_texts = read_and_close_fds(wfds)
+append(
+    f"wake-req cycle={wcycle} epdc={w_epdc} portrait={w_portrait} rot={w_rot} "
+    f"fd_mask={w_fd_mask} fds={'|'.join(w_fd_texts)}"
+)
+snapshot_lock_dir("after_wake_req")
+sock.sendall(encode_msg(7, 0x0400, gen, wcycle))
+append("wake-ack-sent")
+
+sock.sendall(encode_msg(8, 0, gen, 0, struct.pack("<I", os.getpid())))
+append("ordinary-exit-sent")
+sock.close()
+sys.exit(0)
 """
 
 
@@ -647,9 +656,6 @@ class SupervisorRunnerTests(unittest.TestCase):
         if not self.cli:
             self.skipTest("KINDLE_SUP_RUNNER_TEST_CLI not set")
         self.tmp = Path(tempfile.mkdtemp(prefix="kindle-sup-test-"))
-        self.app_script = self.tmp / "mock_app.py"
-        self.app_script.write_text(MOCK_APP_SCRIPT, encoding="utf-8")
-        os.chmod(self.app_script, stat.S_IRWXU)
         self.ipc_app_script = self.tmp / "mock_ipc_app.py"
         self.ipc_app_script.write_text(MOCK_IPC_APP_SCRIPT, encoding="utf-8")
         os.chmod(self.ipc_app_script, stat.S_IRWXU)
@@ -668,10 +674,31 @@ class SupervisorRunnerTests(unittest.TestCase):
         except OSError:
             pass
 
-    def test_ordinary_startup_snapshot_and_exit(self) -> None:
+    def _assert_zero_legacy_files_in_log(self, log: str) -> None:
+        checked = False
+        for line in log.splitlines():
+            if line.startswith("lockdir["):
+                checked = True
+                entries = set(line.split("=", 1)[1].split(",")) - {""}
+                overlap = entries & LEGACY_HANDSHAKE_FILES
+                self.assertEqual(
+                    overlap,
+                    set(),
+                    f"legacy handshake files found in lockdir: {sorted(overlap)} (all={sorted(entries)})",
+                )
+        self.assertTrue(checked, f"no lockdir snapshot found in log:\n{log}")
+
+    def test_ordinary_startup_snapshot_scm_rights_and_zero_legacy_files(self) -> None:
         sock = self.tmp / "dbus.sock"
         lock_dir = self.tmp / "app.lock"
         log_path = self.tmp / "app.log"
+        fb_file = self.tmp / "mock_fb0"
+        touch_file = self.tmp / "mock_touch"
+        stylus_file = self.tmp / "mock_stylus"
+        fb_file.write_text("FB0-SECRET-DATA\n", encoding="utf-8")
+        touch_file.write_text("TOUCH-SECRET-DATA\n", encoding="utf-8")
+        stylus_file.write_text("STYLUS-SECRET-DATA\n", encoding="utf-8")
+
         dbus = MockKindleDBus(sock)
         try:
             res = subprocess.run(
@@ -679,8 +706,11 @@ class SupervisorRunnerTests(unittest.TestCase):
                     self.cli,
                     "--lock-dir", str(lock_dir),
                     "--dbus-socket", str(sock),
+                    "--pass-fb-file", str(fb_file),
+                    "--pass-touch-file", str(touch_file),
+                    "--pass-stylus-file", str(stylus_file),
                     "--exe", sys.executable,
-                    "--", sys.executable, str(self.app_script), "ordinary", str(log_path),
+                    "--", sys.executable, str(self.ipc_app_script), "ordinary", str(log_path),
                 ],
                 timeout=10,
                 check=False,
@@ -688,37 +718,62 @@ class SupervisorRunnerTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0)
             self.assertFalse(lock_dir.exists())
             log = log_path.read_text(encoding="utf-8")
-            self.assertIn("start mode=normal", log)
-            self.assertIn("Y8 FIXED 0", log)
+            self.assertIn(
+                "hello gen=1 epdc=1 portrait=1 rot=0 mode=0 wait=0 fd_mask=7 "
+                "fds=FB0-SECRET-DATA|TOUCH-SECRET-DATA|STYLUS-SECRET-DATA",
+                log,
+            )
+            self.assertIn("ordinary-exit-sent", log)
+            self._assert_zero_legacy_files_in_log(log)
         finally:
             dbus.close()
 
-    def test_cover_sleep_sigstop_and_wake_calibrated_roundtrip(self) -> None:
+    def test_reprobed_wake_passes_scm_rights_device_fds(self) -> None:
         sock = self.tmp / "dbus.sock"
         lock_dir = self.tmp / "app.lock"
-        log_path = self.tmp / "app.log"
+        log_path = self.tmp / "reprobe.log"
+        fb_file = self.tmp / "mock_fb0"
+        touch_file = self.tmp / "mock_touch"
+        fb_file.write_text("FB0-REPROBED\n", encoding="utf-8")
+        touch_file.write_text("TOUCH-REPROBED\n", encoding="utf-8")
+
         dbus = MockKindleDBus(sock)
         proc = subprocess.Popen(
             [
                 self.cli,
                 "--lock-dir", str(lock_dir),
                 "--dbus-socket", str(sock),
+                "--no-cover-sleep",
+                "--pass-device-paths",
+                "--fb-path", str(fb_file),
+                "--touch-path", str(touch_file),
                 "--exe", sys.executable,
-                "--wake-retry-ms", "150",
-                "--", sys.executable, str(self.app_script), "sleep_wake", str(log_path),
+                "--", sys.executable, str(self.ipc_app_script), "ipc_reprobe_wake_fds", str(log_path),
             ]
         )
         try:
             self.assertTrue(dbus.wait_connected())
-            wait_for_log(log_path, "start mode=normal")
+            wait_for_log(log_path, "lifecycle-ready-sent", poll_interval=0.005)
             dbus.send_power_signal("goingToScreenSaver")
-            wait_for_log(log_path, "sleep-req cycle=1 allow_cover=1")
-            time.sleep(0.1)
-            dbus.send_power_signal("exitingScreenSaver")
-            log = wait_for_log(log_path, "wake-req cycle=1")
-            self.assertIn("FRAMEBUFFER CALIBRATED 0", log)
+            wait_for_log(log_path, "sleep-ack-sent", poll_interval=0.005)
+            time.sleep(0.05)
+            dbus.send_power_signal("outOfScreenSaver")
+            log = wait_for_log(log_path, "wake-ack-sent", poll_interval=0.005)
             self.assertEqual(proc.wait(timeout=5), 0)
             self.assertFalse(lock_dir.exists())
+            log = log_path.read_text(encoding="utf-8")
+            self.assertIn(
+                "hello gen=1 epdc=1 portrait=1 rot=0 mode=0 wait=0 fd_mask=3 "
+                "fds=FB0-REPROBED|TOUCH-REPROBED",
+                log,
+            )
+            self.assertIn("sleep-req cycle=1 allow_cover=0", log)
+            self.assertIn(
+                "wake-req cycle=1 epdc=1 portrait=1 rot=0 fd_mask=3 "
+                "fds=FB0-REPROBED|TOUCH-REPROBED",
+                log,
+            )
+            self._assert_zero_legacy_files_in_log(log)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -737,20 +792,21 @@ class SupervisorRunnerTests(unittest.TestCase):
                 "--dbus-socket", str(sock),
                 "--exe", sys.executable,
                 "--suspend-timeout-ms", "250",
-                "--", sys.executable, str(self.app_script), "timeout_then_resume", str(log_path),
+                "--", sys.executable, str(self.ipc_app_script), "timeout_then_resume", str(log_path),
             ]
         )
         try:
             self.assertTrue(dbus.wait_connected())
-            wait_for_log(log_path, "start mode=normal")
+            wait_for_log(log_path, "lifecycle-ready-sent")
             dbus.send_power_signal("goingToScreenSaver")
-            wait_for_log(log_path, "ignored-sigusr1")
+            wait_for_log(log_path, "ignored-sleep-req cycle=1")
             time.sleep(0.4)
             dbus.send_power_signal("exitingScreenSaver")
             log = wait_for_log(log_path, "resumed-cold-ok")
-            self.assertIn("start mode=resume", log)
+            self.assertIn("mode=1", log)
             self.assertEqual(proc.wait(timeout=5), 0)
             self.assertFalse(lock_dir.exists())
+            self._assert_zero_legacy_files_in_log(log)
         finally:
             if proc.poll() is None:
                 proc.kill()
@@ -768,27 +824,31 @@ class SupervisorRunnerTests(unittest.TestCase):
                 "--lock-dir", str(lock_dir),
                 "--dbus-socket", str(sock),
                 "--exe", sys.executable,
-                "--", sys.executable, str(self.app_script), "usb_exit", str(log_path),
+                "--", sys.executable, str(self.ipc_app_script), "usb_exit", str(log_path),
             ]
         )
         try:
             self.assertTrue(dbus.wait_connected())
-            wait_for_log(log_path, "start mode=normal")
+            wait_for_log(log_path, "lifecycle-ready-sent")
             dbus.send_power_signal("usbConfigured")
             wait_for_log(log_path, "got-sigterm")
             self.assertEqual(proc.wait(timeout=5), 0)
             self.assertFalse(lock_dir.exists())
+            self._assert_zero_legacy_files_in_log(log_path.read_text(encoding="utf-8"))
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
             dbus.close()
 
-    def test_upstart_dbus_and_seqpacket_ipc_full_lifecycle(self) -> None:
+    def test_upstart_dbus_and_kipc_v2_full_lifecycle(self) -> None:
         dbus_sock = self.tmp / "dbus.sock"
         upstart_sock = self.tmp / "upstart.sock"
         lock_dir = self.tmp / "app.lock"
         log_path = self.tmp / "ipc.log"
+        fb_file = self.tmp / "mock_fb0"
+        fb_file.write_text("FB0-FULL-CYCLE\n", encoding="utf-8")
+
         dbus = MockKindleDBus(dbus_sock)
         upstart = MockUpstartDBus(upstart_sock, initial_running=True)
         # Empty PATH proves zero `status`/`stop`/`start` shell subprocesses can run.
@@ -800,6 +860,7 @@ class SupervisorRunnerTests(unittest.TestCase):
                 "--dbus-socket", str(dbus_sock),
                 "--upstart-socket", str(upstart_sock),
                 "--wait-display-ready",
+                "--pass-fb-file", str(fb_file),
                 "--exe", sys.executable,
                 "--", sys.executable, str(self.ipc_app_script), "ipc_sleep_wake", str(log_path),
             ],
@@ -817,7 +878,7 @@ class SupervisorRunnerTests(unittest.TestCase):
                 ["status:running", "stop:wait=True", "status:waiting"],
             )
 
-            # Event-driven SLEEP_REQ -> SLEEP_ACK roundtrip with zero 20ms polling.
+            # Event-driven SLEEP_REQ -> SLEEP_ACK roundtrip with zero polling.
             t_sleep0 = time.monotonic()
             dbus.send_power_signal("goingToScreenSaver")
             wait_for_log(log_path, "sleep-ack-sent", poll_interval=0.002)
@@ -827,7 +888,7 @@ class SupervisorRunnerTests(unittest.TestCase):
             # Allow supervisor to finish SIGSTOP parking before wake.
             time.sleep(0.05)
 
-            # Event-driven WAKE_REQ -> WAKE_ACK roundtrip with zero 20ms polling.
+            # Event-driven WAKE_REQ -> WAKE_ACK roundtrip with zero polling.
             t_wake0 = time.monotonic()
             dbus.send_power_signal("exitingScreenSaver")
             wait_for_log(log_path, "wake-ack-sent", poll_interval=0.002)
@@ -838,11 +899,15 @@ class SupervisorRunnerTests(unittest.TestCase):
             self.assertFalse(lock_dir.exists())
 
             log = log_path.read_text(encoding="utf-8")
-            self.assertIn("hello gen=1 epdc=1 portrait=1 rot=0 mode=0 wait=1", log)
+            self.assertIn(
+                "hello gen=1 epdc=1 portrait=1 rot=0 mode=0 wait=1 fd_mask=1 fds=FB0-FULL-CYCLE",
+                log,
+            )
             self.assertIn("display-ready gen=1", log)
             self.assertIn("sleep-req cycle=1 allow_cover=1", log)
-            self.assertIn("wake-req cycle=1 epdc=3 portrait=2 rot=0", log)
+            self.assertIn("wake-req cycle=1 epdc=3 portrait=2 rot=0 fd_mask=0 fds=", log)
             self.assertIn("ordinary-exit-sent", log)
+            self._assert_zero_legacy_files_in_log(log)
 
             # Statusbar must have been restored via direct Upstart D-Bus on exit.
             self.assertEqual(upstart.errors, [])
@@ -858,7 +923,7 @@ class SupervisorRunnerTests(unittest.TestCase):
             dbus.close()
             upstart.close()
 
-    def test_seqpacket_ipc_crash_instant_pollhup_and_upstart_restore(self) -> None:
+    def test_kipc_v2_crash_instant_pollhup_and_upstart_restore(self) -> None:
         dbus_sock = self.tmp / "dbus.sock"
         upstart_sock = self.tmp / "upstart.sock"
         lock_dir = self.tmp / "app.lock"
@@ -897,36 +962,13 @@ class SupervisorRunnerTests(unittest.TestCase):
                 upstart.events,
                 ["status:running", "stop:wait=True", "status:waiting", "start:wait=True"],
             )
+            self._assert_zero_legacy_files_in_log(log_path.read_text(encoding="utf-8"))
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
             dbus.close()
             upstart.close()
-
-    def test_no_ipc_socket_disables_fd_env(self) -> None:
-        sock = self.tmp / "dbus.sock"
-        lock_dir = self.tmp / "app.lock"
-        log_path = self.tmp / "no_ipc.log"
-        dbus = MockKindleDBus(sock)
-        try:
-            res = subprocess.run(
-                [
-                    self.cli,
-                    "--lock-dir", str(lock_dir),
-                    "--dbus-socket", str(sock),
-                    "--no-ipc-socket",
-                    "--exe", sys.executable,
-                    "--", sys.executable, str(self.ipc_app_script), "no_ipc_check", str(log_path),
-                ],
-                timeout=10,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0)
-            self.assertFalse(lock_dir.exists())
-            self.assertEqual(log_path.read_text(encoding="utf-8").strip(), "ipc_fd=None")
-        finally:
-            dbus.close()
 
 
 if __name__ == "__main__":

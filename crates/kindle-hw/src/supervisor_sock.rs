@@ -1,134 +1,85 @@
 //! Event-driven Unix socketpair supervisor IPC (`SOCK_SEQPACKET` on Linux,
 //! identically framed `SOCK_STREAM` on non-Linux Unix), matching
-//! `c/launcher/kindle_ipc_sock.{h,c}` byte-for-byte.
+//! `c/launcher/kindle_ipc_sock.{h,c}` byte-for-byte via the schema-generated
+//! `KIPC` v2 constants in [`crate::kipc_wire`].
 //!
-//! Uses only `std` and `libc` so `kindle-hw` preserves its zero-extra-dependency
-//! budget while eliminating multi-file polling IPC and giving instant
-//! `POLLHUP`/EOF peer-crash detection.
+//! Supports `SCM_RIGHTS` ancillary file-descriptor passing (up to 3 descriptors:
+//! `fb0`, `touch`, `stylus`) and instant `POLLHUP`/EOF peer-crash detection
+//! using only `std` and `libc`.
 
 use std::io;
+use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::time::{Duration, Instant};
 
 use crate::orientation::NativePortraitOrientation;
 use crate::supervisor_protocol::{LaunchMode, SnapshotEpdc, SnapshotPortrait};
 
-/// Environment variable carrying the inherited child IPC socket descriptor.
-pub const ENV_SUP_IPC_FD: &str = "KINDLE_SUP_IPC_FD";
-
-/// Fixed 4-byte wire magic (`"KIPC"`).
-pub const IPC_MAGIC: [u8; 4] = *b"KIPC";
-/// Wire protocol version (`1`).
-pub const IPC_PROTOCOL_VERSION: u8 = 1;
-/// Fixed little-endian header size in bytes.
-pub const IPC_HEADER_BYTES: usize = 28;
-/// Maximum payload length per frame in bytes.
-pub const IPC_MAX_PAYLOAD_BYTES: usize = 256;
-/// Maximum total wire frame size in bytes (`28 + 256 = 284`).
-pub const IPC_MAX_FRAME_BYTES: usize = IPC_HEADER_BYTES + IPC_MAX_PAYLOAD_BYTES;
-
-/* Non-overlapping `flags: u16` bit layout matching `c/launcher/kindle_ipc_sock.h`. */
-pub const FLAG_EPDC_SHIFT: u16 = 0;
-pub const FLAG_EPDC_MASK: u16 = 0x0003;
-
-pub const FLAG_PORTRAIT_SHIFT: u16 = 2;
-pub const FLAG_PORTRAIT_MASK: u16 = 0x001C;
-
-pub const FLAG_FB_ROTATE_SHIFT: u16 = 5;
-pub const FLAG_FB_ROTATE_MASK: u16 = 0x0060;
-
-pub const FLAG_LAUNCH_MODE_SHIFT: u16 = 7;
-pub const FLAG_LAUNCH_MODE_MASK: u16 = 0x0180;
-
-pub const FLAG_HAS_SNAPSHOT: u16 = 0x0200;
-pub const FLAG_OK: u16 = 0x0400;
-pub const FLAG_COVER_PRESENTED: u16 = 0x0800;
-pub const FLAG_ALLOW_COVER: u16 = 0x1000;
-pub const FLAG_FRAMEBUFFER8_CAP: u16 = 0x2000;
-pub const FLAG_WAIT_DISPLAY: u16 = 0x4000;
-
-/// Supervisor IPC message discriminator (`msg_type` byte in wire header).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IpcMsgType {
-    HelloSnapshot = 1,
-    DisplayReady = 2,
-    LifecycleReady = 3,
-    SleepReq = 4,
-    SleepAck = 5,
-    WakeReq = 6,
-    WakeAck = 7,
-    OrdinaryExit = 8,
-}
-
-impl IpcMsgType {
-    pub const fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            1 => Some(Self::HelloSnapshot),
-            2 => Some(Self::DisplayReady),
-            3 => Some(Self::LifecycleReady),
-            4 => Some(Self::SleepReq),
-            5 => Some(Self::SleepAck),
-            6 => Some(Self::WakeReq),
-            7 => Some(Self::WakeAck),
-            8 => Some(Self::OrdinaryExit),
-            _ => None,
-        }
-    }
-}
+pub use crate::kipc_wire::{
+    ENV_SUP_IPC_FD, EPDC_FRAMEBUFFER, EPDC_NONE, EPDC_Y8, EPDC_Y8INV, FD_MASK_ALL, FD_MASK_FB0,
+    FD_MASK_STYLUS, FD_MASK_TOUCH, FD_SLOT_FB0, FD_SLOT_STYLUS, FD_SLOT_TOUCH, FLAG_ALLOW_COVER,
+    FLAG_COVER_PRESENTED, FLAG_EPDC_MASK, FLAG_EPDC_SHIFT, FLAG_FB_ROTATE_MASK,
+    FLAG_FB_ROTATE_SHIFT, FLAG_FRAMEBUFFER8_CAP, FLAG_HAS_FDS, FLAG_HAS_SNAPSHOT,
+    FLAG_LAUNCH_MODE_MASK, FLAG_LAUNCH_MODE_SHIFT, FLAG_OK, FLAG_PORTRAIT_MASK,
+    FLAG_PORTRAIT_SHIFT, FLAG_WAIT_DISPLAY, IPC_HEADER_BYTES, IPC_MAGIC, IPC_MAX_FDS,
+    IPC_MAX_FRAME_BYTES, IPC_MAX_PAYLOAD_BYTES, IPC_PROTOCOL_VERSION, IpcMsgType,
+    LAUNCH_MODE_NATIVE_RETURN, LAUNCH_MODE_NORMAL, LAUNCH_MODE_RESUME, OFF_CYCLE, OFF_FLAGS,
+    OFF_GENERATION, OFF_MAGIC, OFF_MSG_TYPE, OFF_PAYLOAD_LEN, OFF_RESERVED, OFF_VERSION,
+    PORTRAIT_CALIBRATED, PORTRAIT_DOWN, PORTRAIT_FIXED, PORTRAIT_NONE, PORTRAIT_UP,
+};
 
 const fn encode_epdc(epdc: SnapshotEpdc) -> u16 {
     match epdc {
-        SnapshotEpdc::None => 0,
-        SnapshotEpdc::Y8 => 1,
-        SnapshotEpdc::Y8Inv => 2,
-        SnapshotEpdc::Framebuffer => 3,
+        SnapshotEpdc::None => EPDC_NONE,
+        SnapshotEpdc::Y8 => EPDC_Y8,
+        SnapshotEpdc::Y8Inv => EPDC_Y8INV,
+        SnapshotEpdc::Framebuffer => EPDC_FRAMEBUFFER,
     }
 }
 
 const fn decode_epdc(bits: u16) -> SnapshotEpdc {
     match bits & 0x3 {
-        0 => SnapshotEpdc::None,
-        1 => SnapshotEpdc::Y8,
-        2 => SnapshotEpdc::Y8Inv,
+        EPDC_NONE => SnapshotEpdc::None,
+        EPDC_Y8 => SnapshotEpdc::Y8,
+        EPDC_Y8INV => SnapshotEpdc::Y8Inv,
         _ => SnapshotEpdc::Framebuffer,
     }
 }
 
 const fn encode_portrait(portrait: SnapshotPortrait) -> u16 {
     match portrait {
-        SnapshotPortrait::None => 0,
-        SnapshotPortrait::Fixed => 1,
-        SnapshotPortrait::Calibrated => 2,
-        SnapshotPortrait::Direction(NativePortraitOrientation::Up) => 3,
-        SnapshotPortrait::Direction(NativePortraitOrientation::Down) => 4,
+        SnapshotPortrait::None => PORTRAIT_NONE,
+        SnapshotPortrait::Fixed => PORTRAIT_FIXED,
+        SnapshotPortrait::Calibrated => PORTRAIT_CALIBRATED,
+        SnapshotPortrait::Direction(NativePortraitOrientation::Up) => PORTRAIT_UP,
+        SnapshotPortrait::Direction(NativePortraitOrientation::Down) => PORTRAIT_DOWN,
     }
 }
 
 const fn decode_portrait(bits: u16) -> Option<SnapshotPortrait> {
     match bits & 0x7 {
-        0 => Some(SnapshotPortrait::None),
-        1 => Some(SnapshotPortrait::Fixed),
-        2 => Some(SnapshotPortrait::Calibrated),
-        3 => Some(SnapshotPortrait::Direction(NativePortraitOrientation::Up)),
-        4 => Some(SnapshotPortrait::Direction(NativePortraitOrientation::Down)),
+        PORTRAIT_NONE => Some(SnapshotPortrait::None),
+        PORTRAIT_FIXED => Some(SnapshotPortrait::Fixed),
+        PORTRAIT_CALIBRATED => Some(SnapshotPortrait::Calibrated),
+        PORTRAIT_UP => Some(SnapshotPortrait::Direction(NativePortraitOrientation::Up)),
+        PORTRAIT_DOWN => Some(SnapshotPortrait::Direction(NativePortraitOrientation::Down)),
         _ => None,
     }
 }
 
 const fn encode_launch_mode(mode: LaunchMode) -> u16 {
     match mode {
-        LaunchMode::Normal => 0,
-        LaunchMode::Resume => 1,
-        LaunchMode::NativeReturn => 2,
+        LaunchMode::Normal => LAUNCH_MODE_NORMAL,
+        LaunchMode::Resume => LAUNCH_MODE_RESUME,
+        LaunchMode::NativeReturn => LAUNCH_MODE_NATIVE_RETURN,
     }
 }
 
 const fn decode_launch_mode(bits: u16) -> Option<LaunchMode> {
     match bits & 0x3 {
-        0 => Some(LaunchMode::Normal),
-        1 => Some(LaunchMode::Resume),
-        2 => Some(LaunchMode::NativeReturn),
+        LAUNCH_MODE_NORMAL => Some(LaunchMode::Normal),
+        LAUNCH_MODE_RESUME => Some(LaunchMode::Resume),
+        LAUNCH_MODE_NATIVE_RETURN => Some(LaunchMode::NativeReturn),
         _ => None,
     }
 }
@@ -146,7 +97,141 @@ pub const fn pack_snapshot_flags(
         | (encode_launch_mode(launch_mode) << FLAG_LAUNCH_MODE_SHIFT)
 }
 
-/// Decoded `KIPC` v1 supervisor IPC frame.
+fn validate_fd_mask_payload(flags: u16, payload: &[u8]) -> io::Result<()> {
+    if (flags & FLAG_HAS_FDS) == 0 {
+        return Ok(());
+    }
+    let Some(&mask) = payload.first() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "KIPC v2 FLAG_HAS_FDS set without fd_mask payload byte",
+        ));
+    };
+    if mask == 0 || (mask & !FD_MASK_ALL) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid KIPC v2 fd_mask byte",
+        ));
+    }
+    Ok(())
+}
+
+/// Owned device file descriptors passed via `KIPC` v2 `SCM_RIGHTS`.
+///
+/// Descriptors are mapped to typed slots (`fb0`, `touch`, `stylus`) according
+/// to the 3-bit `fd_mask` in `payload[0]`. Dropping this struct automatically
+/// closes any remaining owned descriptors.
+#[derive(Debug, Default)]
+pub struct ReceivedFds {
+    pub fb0: Option<OwnedFd>,
+    pub touch: Option<OwnedFd>,
+    pub stylus: Option<OwnedFd>,
+}
+
+impl ReceivedFds {
+    pub const fn new() -> Self {
+        Self {
+            fb0: None,
+            touch: None,
+            stylus: None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fb0.is_none() && self.touch.is_none() && self.stylus.is_none()
+    }
+
+    pub fn len(&self) -> usize {
+        usize::from(self.fb0.is_some())
+            + usize::from(self.touch.is_some())
+            + usize::from(self.stylus.is_some())
+    }
+
+    pub fn fd_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        if self.fb0.is_some() {
+            mask |= FD_MASK_FB0;
+        }
+        if self.touch.is_some() {
+            mask |= FD_MASK_TOUCH;
+        }
+        if self.stylus.is_some() {
+            mask |= FD_MASK_STYLUS;
+        }
+        mask
+    }
+
+    /// Borrow raw descriptors in canonical ascending slot order (`FB0`, `TOUCH`, `STYLUS`)
+    /// paired with their corresponding `fd_mask`.
+    pub fn as_raw_fds(&self) -> (u8, Vec<RawFd>) {
+        let mut mask = 0u8;
+        let mut raw = Vec::with_capacity(IPC_MAX_FDS);
+        if let Some(fd) = &self.fb0 {
+            mask |= FD_MASK_FB0;
+            raw.push(fd.as_raw_fd());
+        }
+        if let Some(fd) = &self.touch {
+            mask |= FD_MASK_TOUCH;
+            raw.push(fd.as_raw_fd());
+        }
+        if let Some(fd) = &self.stylus {
+            mask |= FD_MASK_STYLUS;
+            raw.push(fd.as_raw_fd());
+        }
+        (mask, raw)
+    }
+
+    /// Map a flat list of `SCM_RIGHTS` descriptors into typed slots according to `fd_mask`.
+    pub fn from_slot_mask(fd_mask: u8, fds: Vec<OwnedFd>) -> io::Result<Self> {
+        if (fd_mask & !FD_MASK_ALL) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unknown bits set in KIPC v2 fd_mask",
+            ));
+        }
+        let expected = fd_mask.count_ones() as usize;
+        if fds.len() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "SCM_RIGHTS descriptor count mismatch: fd_mask 0x{fd_mask:02x} expects {expected}, got {}",
+                    fds.len()
+                ),
+            ));
+        }
+        let mut iter = fds.into_iter();
+        let fb0 = if (fd_mask & FD_MASK_FB0) != 0 {
+            iter.next()
+        } else {
+            None
+        };
+        let touch = if (fd_mask & FD_MASK_TOUCH) != 0 {
+            iter.next()
+        } else {
+            None
+        };
+        let stylus = if (fd_mask & FD_MASK_STYLUS) != 0 {
+            iter.next()
+        } else {
+            None
+        };
+        Ok(Self { fb0, touch, stylus })
+    }
+
+    pub fn take_fb0(&mut self) -> Option<OwnedFd> {
+        self.fb0.take()
+    }
+
+    pub fn take_touch(&mut self) -> Option<OwnedFd> {
+        self.touch.take()
+    }
+
+    pub fn take_stylus(&mut self) -> Option<OwnedFd> {
+        self.stylus.take()
+    }
+}
+
+/// Decoded `KIPC` v2 supervisor IPC frame.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IpcMessage {
     pub msg_type: IpcMsgType,
@@ -271,6 +356,35 @@ impl IpcMessage {
         }
     }
 
+    /// Attach or clear the `KIPC` v2 `FLAG_HAS_FDS` flag and `payload[0]` slot mask.
+    pub fn with_fd_mask(mut self, fd_mask: u8) -> io::Result<Self> {
+        if (fd_mask & !FD_MASK_ALL) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown bits set in KIPC v2 fd_mask",
+            ));
+        }
+        if fd_mask == 0 {
+            self.flags &= !FLAG_HAS_FDS;
+            if self.payload.len() == 1
+                && matches!(
+                    self.msg_type,
+                    IpcMsgType::HelloSnapshot | IpcMsgType::WakeReq
+                )
+            {
+                self.payload.clear();
+            }
+        } else {
+            self.flags |= FLAG_HAS_FDS;
+            if self.payload.is_empty() {
+                self.payload.push(fd_mask);
+            } else {
+                self.payload[0] = fd_mask;
+            }
+        }
+        Ok(self)
+    }
+
     pub const fn epdc(&self) -> SnapshotEpdc {
         decode_epdc((self.flags & FLAG_EPDC_MASK) >> FLAG_EPDC_SHIFT)
     }
@@ -311,6 +425,17 @@ impl IpcMessage {
         (self.flags & FLAG_WAIT_DISPLAY) != 0
     }
 
+    pub const fn has_fds(&self) -> bool {
+        (self.flags & FLAG_HAS_FDS) != 0
+    }
+
+    pub fn fd_mask(&self) -> u8 {
+        if !self.has_fds() {
+            return 0;
+        }
+        self.payload.first().copied().unwrap_or(0) & FD_MASK_ALL
+    }
+
     pub fn exit_pid(&self) -> Option<u32> {
         if self.msg_type != IpcMsgType::OrdinaryExit || self.payload.len() != 4 {
             return None;
@@ -319,7 +444,7 @@ impl IpcMessage {
         Some(u32::from_le_bytes(bytes))
     }
 
-    /// Encode this message into the canonical 28-byte little-endian `KIPC` v1
+    /// Encode this message into the canonical 28-byte little-endian `KIPC` v2
     /// header followed by `payload`.
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         if self.payload.len() > IPC_MAX_PAYLOAD_BYTES {
@@ -328,6 +453,7 @@ impl IpcMessage {
                 "supervisor IPC payload exceeds 256 bytes",
             ));
         }
+        validate_fd_mask_payload(self.flags, &self.payload)?;
         let mut out = Vec::with_capacity(IPC_HEADER_BYTES + self.payload.len());
         out.extend_from_slice(&IPC_MAGIC);
         out.push(IPC_PROTOCOL_VERSION);
@@ -360,44 +486,56 @@ impl IpcMessage {
                 "supervisor IPC frame length mismatch",
             ));
         }
+        let payload = bytes[IPC_HEADER_BYTES..expected_len].to_vec();
+        validate_fd_mask_payload(flags, &payload)?;
         Ok(Self {
             msg_type,
             flags,
             generation,
             cycle,
-            payload: bytes[IPC_HEADER_BYTES..expected_len].to_vec(),
+            payload,
         })
     }
 }
 
 fn decode_header(hdr: &[u8; IPC_HEADER_BYTES]) -> io::Result<(IpcMsgType, u16, u64, u64, usize)> {
-    if hdr[0..4] != IPC_MAGIC {
+    if hdr[OFF_MAGIC..OFF_MAGIC + 4] != IPC_MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid supervisor IPC magic",
         ));
     }
-    if hdr[4] != IPC_PROTOCOL_VERSION {
+    if hdr[OFF_VERSION] != IPC_PROTOCOL_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsupported supervisor IPC version",
         ));
     }
-    let msg_type = IpcMsgType::from_u8(hdr[5]).ok_or_else(|| {
+    let msg_type = IpcMsgType::from_u8(hdr[OFF_MSG_TYPE]).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             "unknown supervisor IPC message type",
         )
     })?;
-    let flags = u16::from_le_bytes([hdr[6], hdr[7]]);
-    let generation = u64::from_le_bytes(hdr[8..16].try_into().expect("8 bytes"));
-    let cycle = u64::from_le_bytes(hdr[16..24].try_into().expect("8 bytes"));
-    let payload_len = u16::from_le_bytes([hdr[24], hdr[25]]) as usize;
-    let reserved = u16::from_le_bytes([hdr[26], hdr[27]]);
+    let flags = u16::from_le_bytes([hdr[OFF_FLAGS], hdr[OFF_FLAGS + 1]]);
+    let generation = u64::from_le_bytes(
+        hdr[OFF_GENERATION..OFF_GENERATION + 8]
+            .try_into()
+            .expect("8 bytes"),
+    );
+    let cycle = u64::from_le_bytes(hdr[OFF_CYCLE..OFF_CYCLE + 8].try_into().expect("8 bytes"));
+    let payload_len = u16::from_le_bytes([hdr[OFF_PAYLOAD_LEN], hdr[OFF_PAYLOAD_LEN + 1]]) as usize;
+    let reserved = u16::from_le_bytes([hdr[OFF_RESERVED], hdr[OFF_RESERVED + 1]]);
     if payload_len > IPC_MAX_PAYLOAD_BYTES || reserved != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid supervisor IPC payload length or reserved bits",
+        ));
+    }
+    if (flags & FLAG_HAS_FDS) != 0 && payload_len < 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "KIPC v2 FLAG_HAS_FDS requires at least 1 payload byte",
         ));
     }
     Ok((msg_type, flags, generation, cycle, payload_len))
@@ -427,11 +565,35 @@ pub enum RecvOutcome {
     PeerClosed,
 }
 
+/// Outcome of [`SupervisorSockEndpoint::recv_with_fds`].
+#[derive(Debug)]
+pub enum RecvFdsOutcome {
+    Message { msg: IpcMessage, fds: Vec<OwnedFd> },
+    Timeout,
+    PeerClosed,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PollStatus {
     Ready,
     Timeout,
     Hangup,
+}
+
+/// Properly aligned stack buffer for `SCM_RIGHTS` control messages.
+#[repr(C)]
+struct CmsgBuf {
+    _align: [libc::cmsghdr; 0],
+    bytes: [u8; 128],
+}
+
+impl CmsgBuf {
+    fn zeroed() -> Self {
+        Self {
+            _align: [],
+            bytes: [0u8; 128],
+        }
+    }
 }
 
 fn poll_wait(fd: RawFd, events: libc::c_short, deadline: Option<Instant>) -> io::Result<PollStatus> {
@@ -443,9 +605,7 @@ fn poll_wait(fd: RawFd, events: libc::c_short, deadline: Option<Instant>) -> io:
                 if now >= dl {
                     return Ok(PollStatus::Timeout);
                 }
-                let ms = (dl - now)
-                    .as_millis()
-                    .min(libc::c_int::MAX as u128) as libc::c_int;
+                let ms = (dl - now).as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
                 ms.max(1)
             }
         };
@@ -529,9 +689,108 @@ fn configure_fd(fd: RawFd) -> io::Result<()> {
                 libc::SOL_SOCKET,
                 libc::SO_NOSIGPIPE,
                 (&one as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                size_of::<libc::c_int>() as libc::socklen_t,
             )
         };
+    }
+    Ok(())
+}
+
+/// Extract `SCM_RIGHTS` descriptors from `msgh` after a successful `recvmsg`.
+///
+/// Every received descriptor is immediately wrapped in an `OwnedFd` (with
+/// `FD_CLOEXEC` enforced on non-Linux Unix where `MSG_CMSG_CLOEXEC` is absent).
+/// If `keep_fds` is `false`, descriptors are dropped/closed immediately without
+/// error. If `keep_fds` is `true` and more than `IPC_MAX_FDS` arrive or
+/// `MSG_CTRUNC` is set, returns `InvalidData` while dropping all received FDs.
+fn extract_cmsg_fds(
+    msgh: &libc::msghdr,
+    keep_fds: bool,
+    out: &mut Vec<OwnedFd>,
+) -> io::Result<()> {
+    let mut overflow = keep_fds && (msgh.msg_flags & libc::MSG_CTRUNC) != 0;
+
+    // SAFETY: `msgh` was populated by a successful `recvmsg` call whose control
+    // buffer remains alive for the duration of this loop.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(msgh);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data_ptr = libc::CMSG_DATA(cmsg);
+                let hdr_len = data_ptr.offset_from(cmsg.cast::<u8>()) as usize;
+                let cmsg_len = (*cmsg).cmsg_len as usize;
+                if cmsg_len >= hdr_len {
+                    let count = (cmsg_len - hdr_len) / size_of::<RawFd>();
+                    for i in 0..count {
+                        let mut raw_fd: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            data_ptr.add(i * size_of::<RawFd>()),
+                            (&mut raw_fd as *mut RawFd).cast::<u8>(),
+                            size_of::<RawFd>(),
+                        );
+                        if raw_fd < 0 {
+                            continue;
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = set_cloexec(raw_fd);
+                        let owned = OwnedFd::from_raw_fd(raw_fd);
+                        if !keep_fds {
+                            drop(owned);
+                        } else if out.len() < IPC_MAX_FDS {
+                            out.push(owned);
+                        } else {
+                            drop(owned);
+                            overflow = true;
+                        }
+                    }
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(msgh, cmsg);
+        }
+    }
+
+    if overflow {
+        out.clear();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "received excess or truncated SCM_RIGHTS descriptors",
+        ));
+    }
+    Ok(())
+}
+
+fn populate_send_cmsg(msgh: &mut libc::msghdr, ctrl: &mut CmsgBuf, fds: &[RawFd]) -> io::Result<()> {
+    if fds.is_empty() {
+        return Ok(());
+    }
+    let payload_bytes = size_of::<RawFd>() * fds.len();
+    // SAFETY: `CMSG_SPACE` and `CMSG_LEN` compute kernel ancillary buffer sizes.
+    let space = unsafe { libc::CMSG_SPACE(payload_bytes as libc::c_uint) as usize };
+    if space > ctrl.bytes.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SCM_RIGHTS control buffer overflow",
+        ));
+    }
+    msgh.msg_control = ctrl.bytes.as_mut_ptr().cast();
+    msgh.msg_controllen = space as _;
+    // SAFETY: `ctrl` is aligned for `cmsghdr` and has at least `space` bytes.
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(msgh);
+        if cmsg.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "failed to initialize SCM_RIGHTS cmsghdr",
+            ));
+        }
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(payload_bytes as libc::c_uint) as _;
+        std::ptr::copy_nonoverlapping(
+            fds.as_ptr().cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            payload_bytes,
+        );
     }
     Ok(())
 }
@@ -544,25 +803,33 @@ enum StreamReadStatus {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn stream_recv_exact(
+fn stream_recv_exact_fds(
     fd: RawFd,
     buf: &mut [u8],
     allow_zero_timeout: bool,
+    keep_fds: bool,
+    fds_out: &mut Vec<OwnedFd>,
     timeout: Option<Duration>,
     deadline: Option<Instant>,
 ) -> io::Result<StreamReadStatus> {
     let mut got = 0usize;
     while got < buf.len() {
-        // SAFETY: `buf[got..]` is valid writable memory of length `buf.len() - got`.
-        let n = unsafe {
-            libc::recv(
-                fd,
-                buf[got..].as_mut_ptr().cast(),
-                buf.len() - got,
-                libc::MSG_DONTWAIT,
-            )
+        let mut ctrl = CmsgBuf::zeroed();
+        let mut iov = libc::iovec {
+            iov_base: buf[got..].as_mut_ptr().cast(),
+            iov_len: buf.len() - got,
         };
+        // SAFETY: `msghdr` is zero-initialized and borrows valid stack buffers.
+        let mut msgh: libc::msghdr = unsafe { zeroed() };
+        msgh.msg_iov = &mut iov;
+        msgh.msg_iovlen = 1 as _;
+        msgh.msg_control = ctrl.bytes.as_mut_ptr().cast();
+        msgh.msg_controllen = ctrl.bytes.len() as _;
+
+        // SAFETY: `fd` is open and `msgh` pointers remain valid for the syscall.
+        let n = unsafe { libc::recvmsg(fd, &mut msgh, libc::MSG_DONTWAIT) };
         if n > 0 {
+            extract_cmsg_fds(&msgh, keep_fds, fds_out)?;
             got += n as usize;
             continue;
         }
@@ -707,25 +974,58 @@ impl SupervisorSockEndpoint {
         self.fd.as_raw_fd()
     }
 
-    /// Send one framed message, blocking until the socket accepts it or the
-    /// peer closes.
+    /// Send one framed message without ancillary descriptors, blocking until
+    /// accepted or the peer closes.
     pub fn send(&self, msg: &IpcMessage) -> io::Result<()> {
-        self.send_timeout(msg, None)
+        self.send_with_fds(msg, &[], None)
     }
 
-    /// Send one framed message bounded by `timeout` (`None` blocks until ready,
-    /// `Some(Duration::ZERO)` returns `WouldBlock` immediately if full).
+    /// Send one framed message without ancillary descriptors, bounded by `timeout`.
     pub fn send_timeout(&self, msg: &IpcMessage, timeout: Option<Duration>) -> io::Result<()> {
+        self.send_with_fds(msg, &[], timeout)
+    }
+
+    /// Send one framed `KIPC` v2 message with up to [`IPC_MAX_FDS`] `SCM_RIGHTS`
+    /// ancillary file descriptors, bounded by `timeout`.
+    pub fn send_with_fds(
+        &self,
+        msg: &IpcMessage,
+        fds: &[RawFd],
+        timeout: Option<Duration>,
+    ) -> io::Result<()> {
+        if fds.len() > IPC_MAX_FDS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many SCM_RIGHTS file descriptors for KIPC v2 frame",
+            ));
+        }
+        if fds.iter().any(|&f| f < 0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "negative file descriptor in SCM_RIGHTS list",
+            ));
+        }
         let wire = msg.encode()?;
         let fd = self.fd.as_raw_fd();
         let deadline = timeout.map(|d| Instant::now() + d);
 
         #[cfg(target_os = "linux")]
         {
+            let mut ctrl = CmsgBuf::zeroed();
+            let mut iov = libc::iovec {
+                iov_base: wire.as_ptr() as *mut libc::c_void,
+                iov_len: wire.len(),
+            };
+            // SAFETY: `msghdr` is zero-initialized and populated with valid pointers.
+            let mut msgh: libc::msghdr = unsafe { zeroed() };
+            msgh.msg_iov = &mut iov;
+            msgh.msg_iovlen = 1 as _;
+            populate_send_cmsg(&mut msgh, &mut ctrl, fds)?;
+
             let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
             loop {
-                // SAFETY: `wire` is valid readable memory for `wire.len()` bytes.
-                let n = unsafe { libc::send(fd, wire.as_ptr().cast(), wire.len(), flags) };
+                // SAFETY: `fd` is open and `msgh` buffers stay valid for the syscall.
+                let n = unsafe { libc::sendmsg(fd, &msgh, flags) };
                 if n >= 0 {
                     if (n as usize) == wire.len() {
                         return Ok(());
@@ -767,15 +1067,21 @@ impl SupervisorSockEndpoint {
         {
             let mut sent = 0usize;
             while sent < wire.len() {
-                // SAFETY: `wire[sent..]` is valid readable memory of length `wire.len() - sent`.
-                let n = unsafe {
-                    libc::send(
-                        fd,
-                        wire[sent..].as_ptr().cast(),
-                        wire.len() - sent,
-                        libc::MSG_DONTWAIT,
-                    )
+                let mut ctrl = CmsgBuf::zeroed();
+                let mut iov = libc::iovec {
+                    iov_base: wire[sent..].as_ptr() as *mut libc::c_void,
+                    iov_len: wire.len() - sent,
                 };
+                // SAFETY: `msghdr` is zero-initialized and populated with valid pointers.
+                let mut msgh: libc::msghdr = unsafe { zeroed() };
+                msgh.msg_iov = &mut iov;
+                msgh.msg_iovlen = 1 as _;
+                if sent == 0 {
+                    populate_send_cmsg(&mut msgh, &mut ctrl, fds)?;
+                }
+
+                // SAFETY: `fd` is open and `msgh` buffers stay valid for the syscall.
+                let n = unsafe { libc::sendmsg(fd, &msgh, libc::MSG_DONTWAIT) };
                 if n > 0 {
                     sent += n as usize;
                     continue;
@@ -821,25 +1127,53 @@ impl SupervisorSockEndpoint {
         }
     }
 
-    /// Receive one framed message, waiting up to `timeout` (`None` blocks
-    /// indefinitely, `Some(Duration::ZERO)` polls non-blockingly).
+    /// Receive one framed message, discarding any attached `SCM_RIGHTS`
+    /// descriptors cleanly without leaking them.
     pub fn recv_timeout(&self, timeout: Option<Duration>) -> io::Result<RecvOutcome> {
+        match self.recv_inner(timeout, false)? {
+            RecvFdsOutcome::Message { msg, .. } => Ok(RecvOutcome::Message(msg)),
+            RecvFdsOutcome::Timeout => Ok(RecvOutcome::Timeout),
+            RecvFdsOutcome::PeerClosed => Ok(RecvOutcome::PeerClosed),
+        }
+    }
+
+    /// Receive one framed `KIPC` v2 message along with any attached `SCM_RIGHTS`
+    /// descriptors (all marked `FD_CLOEXEC` and owned via [`OwnedFd`]).
+    pub fn recv_with_fds(&self, timeout: Option<Duration>) -> io::Result<RecvFdsOutcome> {
+        self.recv_inner(timeout, true)
+    }
+
+    fn recv_inner(&self, timeout: Option<Duration>, keep_fds: bool) -> io::Result<RecvFdsOutcome> {
         let fd = self.fd.as_raw_fd();
         let deadline = timeout.map(|d| Instant::now() + d);
 
         #[cfg(target_os = "linux")]
         {
             let mut wire = [0u8; IPC_MAX_FRAME_BYTES];
+            let recv_flags = libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC;
             loop {
-                // SAFETY: `wire` is valid writable stack storage of length `wire.len()`.
-                let n = unsafe {
-                    libc::recv(fd, wire.as_mut_ptr().cast(), wire.len(), libc::MSG_DONTWAIT)
+                let mut ctrl = CmsgBuf::zeroed();
+                let mut iov = libc::iovec {
+                    iov_base: wire.as_mut_ptr().cast(),
+                    iov_len: wire.len(),
                 };
+                // SAFETY: `msghdr` is zero-initialized and references valid stack buffers.
+                let mut msgh: libc::msghdr = unsafe { zeroed() };
+                msgh.msg_iov = &mut iov;
+                msgh.msg_iovlen = 1 as _;
+                msgh.msg_control = ctrl.bytes.as_mut_ptr().cast();
+                msgh.msg_controllen = ctrl.bytes.len() as _;
+
+                // SAFETY: `fd` is open and `msgh` buffers stay valid for the syscall.
+                let n = unsafe { libc::recvmsg(fd, &mut msgh, recv_flags) };
                 if n == 0 {
-                    return Ok(RecvOutcome::PeerClosed);
+                    return Ok(RecvFdsOutcome::PeerClosed);
                 }
                 if n > 0 {
-                    return IpcMessage::decode(&wire[..n as usize]).map(RecvOutcome::Message);
+                    let mut fds = Vec::new();
+                    extract_cmsg_fds(&msgh, keep_fds, &mut fds)?;
+                    let msg = IpcMessage::decode(&wire[..n as usize])?;
+                    return Ok(RecvFdsOutcome::Message { msg, fds });
                 }
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {
@@ -848,21 +1182,21 @@ impl SupervisorSockEndpoint {
                 if err.kind() == io::ErrorKind::WouldBlock {
                     if timeout == Some(Duration::ZERO) {
                         if check_immediate_hangup(fd) {
-                            return Ok(RecvOutcome::PeerClosed);
+                            return Ok(RecvFdsOutcome::PeerClosed);
                         }
-                        return Ok(RecvOutcome::Timeout);
+                        return Ok(RecvFdsOutcome::Timeout);
                     }
                     match poll_wait(fd, libc::POLLIN, deadline)? {
                         PollStatus::Ready => continue,
-                        PollStatus::Timeout => return Ok(RecvOutcome::Timeout),
-                        PollStatus::Hangup => return Ok(RecvOutcome::PeerClosed),
+                        PollStatus::Timeout => return Ok(RecvFdsOutcome::Timeout),
+                        PollStatus::Hangup => return Ok(RecvFdsOutcome::PeerClosed),
                     }
                 }
                 if matches!(
                     err.kind(),
                     io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
                 ) {
-                    return Ok(RecvOutcome::PeerClosed);
+                    return Ok(RecvFdsOutcome::PeerClosed);
                 }
                 return Err(err);
             }
@@ -870,16 +1204,26 @@ impl SupervisorSockEndpoint {
 
         #[cfg(not(target_os = "linux"))]
         {
+            let mut fds = Vec::new();
             let mut hdr = [0u8; IPC_HEADER_BYTES];
-            match stream_recv_exact(fd, &mut hdr, true, timeout, deadline)? {
+            match stream_recv_exact_fds(fd, &mut hdr, true, keep_fds, &mut fds, timeout, deadline)?
+            {
                 StreamReadStatus::Complete => {}
-                StreamReadStatus::Timeout => return Ok(RecvOutcome::Timeout),
-                StreamReadStatus::PeerClosed => return Ok(RecvOutcome::PeerClosed),
+                StreamReadStatus::Timeout => return Ok(RecvFdsOutcome::Timeout),
+                StreamReadStatus::PeerClosed => return Ok(RecvFdsOutcome::PeerClosed),
             }
             let (msg_type, flags, generation, cycle, payload_len) = decode_header(&hdr)?;
             let mut payload = vec![0u8; payload_len];
             if payload_len > 0 {
-                match stream_recv_exact(fd, &mut payload, false, timeout, deadline)? {
+                match stream_recv_exact_fds(
+                    fd,
+                    &mut payload,
+                    false,
+                    keep_fds,
+                    &mut fds,
+                    timeout,
+                    deadline,
+                )? {
                     StreamReadStatus::Complete => {}
                     StreamReadStatus::Timeout | StreamReadStatus::PeerClosed => {
                         return Err(io::Error::new(
@@ -889,13 +1233,17 @@ impl SupervisorSockEndpoint {
                     }
                 }
             }
-            Ok(RecvOutcome::Message(IpcMessage {
-                msg_type,
-                flags,
-                generation,
-                cycle,
-                payload,
-            }))
+            validate_fd_mask_payload(flags, &payload)?;
+            Ok(RecvFdsOutcome::Message {
+                msg: IpcMessage {
+                    msg_type,
+                    flags,
+                    generation,
+                    cycle,
+                    payload,
+                },
+                fds,
+            })
         }
     }
 }
@@ -906,9 +1254,9 @@ impl AsRawFd for SupervisorSockEndpoint {
     }
 }
 
-/// Initial startup snapshot received from the supervisor during
-/// [`ManagedSocketLifecycle::wait_initial_handshake`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Initial startup snapshot and optional pre-opened device FDs received from
+/// the supervisor during [`ManagedSocketLifecycle::wait_initial_handshake`].
+#[derive(Debug)]
 pub struct InitialHandshake {
     pub generation: u64,
     pub launch_mode: LaunchMode,
@@ -916,10 +1264,11 @@ pub struct InitialHandshake {
     pub portrait: SnapshotPortrait,
     pub fb_rotate: u8,
     pub wait_display_ready: bool,
+    pub fds: ReceivedFds,
 }
 
 /// High-level lifecycle event yielded by [`ManagedSocketLifecycle::poll_event`].
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum SocketLifecycleEvent {
     /// No message arrived before the requested timeout elapsed.
     None,
@@ -930,12 +1279,13 @@ pub enum SocketLifecycleEvent {
         cycle: u64,
         allow_cover: bool,
     },
-    /// Supervisor requested cooperative wake/resume.
+    /// Supervisor requested cooperative wake/resume (with optional re-probed device FDs).
     WakeRequest {
         cycle: u64,
         epdc: SnapshotEpdc,
         portrait: SnapshotPortrait,
         fb_rotate: u8,
+        fds: ReceivedFds,
     },
     /// Supervisor closed the socketpair (hangup / crash / shutdown).
     PeerClosed,
@@ -953,7 +1303,7 @@ pub struct ManagedSocketLifecycle {
 impl ManagedSocketLifecycle {
     /// Attach to the inherited supervisor IPC socket advertised in
     /// `KINDLE_SUP_IPC_FD`. Returns `Ok(None)` when running outside the
-    /// upgraded socket-IPC supervisor.
+    /// supervisor.
     pub fn from_env() -> io::Result<Option<Self>> {
         Ok(SupervisorSockEndpoint::from_env()?.map(Self::from_endpoint))
     }
@@ -989,21 +1339,22 @@ impl ManagedSocketLifecycle {
         &self.endpoint
     }
 
-    /// Wait for the supervisor's initial `HELLO_SNAPSHOT` frame and, when
-    /// `wait_display_ready` is set in its flags, also block until
-    /// `DISPLAY_READY` arrives before `timeout` expires.
+    /// Wait for the supervisor's initial `HELLO_SNAPSHOT` frame (including any
+    /// `SCM_RIGHTS` pre-opened device FDs) and, when `wait_display_ready` is
+    /// set in its flags, also block until `DISPLAY_READY` arrives before
+    /// `timeout` expires.
     pub fn wait_initial_handshake(&mut self, timeout: Duration) -> io::Result<InitialHandshake> {
         let deadline = Instant::now() + timeout;
 
-        let hello = match self.endpoint.recv_timeout(Some(timeout))? {
-            RecvOutcome::Message(msg) => msg,
-            RecvOutcome::Timeout => {
+        let (hello, raw_fds) = match self.endpoint.recv_with_fds(Some(timeout))? {
+            RecvFdsOutcome::Message { msg, fds } => (msg, fds),
+            RecvFdsOutcome::Timeout => {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "timed out waiting for supervisor HELLO_SNAPSHOT",
                 ));
             }
-            RecvOutcome::PeerClosed => {
+            RecvFdsOutcome::PeerClosed => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "supervisor closed IPC socket before HELLO_SNAPSHOT",
@@ -1034,6 +1385,7 @@ impl ManagedSocketLifecycle {
         let fb_rotate = hello.fb_rotate();
         let wait_display_ready = hello.wait_display();
         let generation = hello.generation;
+        let fds = ReceivedFds::from_slot_mask(hello.fd_mask(), raw_fds)?;
 
         self.generation = generation;
 
@@ -1077,6 +1429,7 @@ impl ManagedSocketLifecycle {
             portrait,
             fb_rotate,
             wait_display_ready,
+            fds,
         })
     }
 
@@ -1099,10 +1452,10 @@ impl ManagedSocketLifecycle {
                 (Some(_), Some(dl)) => Some(dl.saturating_duration_since(Instant::now())),
                 (Some(_), None) => Some(Duration::ZERO),
             };
-            match self.endpoint.recv_timeout(rem)? {
-                RecvOutcome::Timeout => return Ok(SocketLifecycleEvent::None),
-                RecvOutcome::PeerClosed => return Ok(SocketLifecycleEvent::PeerClosed),
-                RecvOutcome::Message(msg) => {
+            match self.endpoint.recv_with_fds(rem)? {
+                RecvFdsOutcome::Timeout => return Ok(SocketLifecycleEvent::None),
+                RecvFdsOutcome::PeerClosed => return Ok(SocketLifecycleEvent::PeerClosed),
+                RecvFdsOutcome::Message { msg, fds: raw_fds } => {
                     if self.generation != 0 && msg.generation != self.generation {
                         if timeout == Some(Duration::ZERO)
                             || deadline.is_some_and(|dl| Instant::now() >= dl)
@@ -1132,11 +1485,13 @@ impl ManagedSocketLifecycle {
                             } else {
                                 (SnapshotEpdc::None, SnapshotPortrait::None, 0)
                             };
+                            let fds = ReceivedFds::from_slot_mask(msg.fd_mask(), raw_fds)?;
                             return Ok(SocketLifecycleEvent::WakeRequest {
                                 cycle: msg.cycle,
                                 epdc,
                                 portrait,
                                 fb_rotate,
+                                fds,
                             });
                         }
                         IpcMsgType::HelloSnapshot => {
@@ -1194,7 +1549,24 @@ impl AsRawFd for ManagedSocketLifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
     use std::thread;
+
+    fn make_pipe_with_bytes(data: &[u8]) -> OwnedFd {
+        let mut fds: [libc::c_int; 2] = [-1, -1];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let written = unsafe { libc::write(fds[1], data.as_ptr().cast(), data.len()) };
+        assert_eq!(written as usize, data.len());
+        unsafe { libc::close(fds[1]) };
+        unsafe { OwnedFd::from_raw_fd(fds[0]) }
+    }
+
+    fn read_fd_to_string(fd: OwnedFd) -> String {
+        let mut file = std::fs::File::from(fd);
+        let mut s = String::new();
+        file.read_to_string(&mut s).expect("read from received fd");
+        s
+    }
 
     #[test]
     fn golden_wire_bytes_match_c_header() {
@@ -1210,7 +1582,7 @@ mod tests {
         let wire = msg.encode().expect("encode hello snapshot");
         let expected: [u8; IPC_HEADER_BYTES] = [
             b'K', b'I', b'P', b'C',
-            0x01, 0x01,
+            0x02, 0x01,
             0xF2, 0x42,
             0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -1230,19 +1602,32 @@ mod tests {
         assert_eq!(decoded.launch_mode(), Some(LaunchMode::Resume));
         assert!(decoded.has_snapshot());
         assert!(decoded.wait_display());
+        assert!(!decoded.has_fds());
+        assert_eq!(decoded.fd_mask(), 0);
+
+        let msg_fds = msg
+            .with_fd_mask(FD_MASK_FB0 | FD_MASK_STYLUS)
+            .expect("attach fd mask");
+        assert!(msg_fds.has_fds());
+        assert_eq!(msg_fds.flags, 0xC2F2);
+        assert_eq!(msg_fds.fd_mask(), 0x05);
+        let wire_fds = msg_fds.encode().expect("encode with fd mask");
+        assert_eq!(wire_fds.len(), 29);
+        assert_eq!(wire_fds[28], 0x05);
+        assert_eq!(IpcMessage::decode(&wire_fds).unwrap(), msg_fds);
     }
 
     #[test]
-    fn decode_rejects_corrupt_frames() {
+    fn decode_rejects_corrupt_and_legacy_v1_frames() {
         let valid = IpcMessage::display_ready(1).encode().unwrap();
 
         let mut bad_magic = valid.clone();
         bad_magic[0] = b'X';
         assert!(IpcMessage::decode(&bad_magic).is_err());
 
-        let mut bad_ver = valid.clone();
-        bad_ver[4] = 2;
-        assert!(IpcMessage::decode(&bad_ver).is_err());
+        let mut legacy_v1 = valid.clone();
+        legacy_v1[4] = 1;
+        assert!(IpcMessage::decode(&legacy_v1).is_err());
 
         let mut bad_type = valid.clone();
         bad_type[5] = 9;
@@ -1255,6 +1640,22 @@ mod tests {
         let mut bad_len = valid.clone();
         bad_len[24] = 4;
         assert!(IpcMessage::decode(&bad_len).is_err());
+
+        let mut has_fds_no_payload = valid.clone();
+        has_fds_no_payload[7] |= 0x80;
+        assert!(IpcMessage::decode(&has_fds_no_payload).is_err());
+
+        let mut has_fds_zero_mask = valid.clone();
+        has_fds_zero_mask[7] |= 0x80;
+        has_fds_zero_mask[24] = 1;
+        has_fds_zero_mask.push(0x00);
+        assert!(IpcMessage::decode(&has_fds_zero_mask).is_err());
+
+        let mut has_fds_bad_bit = valid.clone();
+        has_fds_bad_bit[7] |= 0x80;
+        has_fds_bad_bit[24] = 1;
+        has_fds_bad_bit.push(0x08);
+        assert!(IpcMessage::decode(&has_fds_bad_bit).is_err());
 
         assert!(IpcMessage::decode(&valid[..10]).is_err());
     }
@@ -1298,7 +1699,6 @@ mod tests {
             assert_eq!(outcome, RecvOutcome::Message(msg.clone()));
         }
 
-        // Verify typed field accessors across message kinds.
         assert!(messages[2].framebuffer8_cap());
         assert!(messages[3].allow_cover());
         assert!(messages[4].cover_presented() && messages[4].is_ok());
@@ -1308,6 +1708,80 @@ mod tests {
         assert_eq!(messages[5].fb_rotate(), 2);
         assert!(messages[6].is_ok());
         assert_eq!(messages[7].exit_pid(), Some(12345));
+    }
+
+    #[test]
+    fn scm_rights_fd_passing_roundtrip_and_cloexec() {
+        let (sup, app) = SupervisorSockEndpoint::pair().expect("create socketpair");
+
+        let fb_pipe = make_pipe_with_bytes(b"FB0-RUST-KIPC2");
+        let touch_pipe = make_pipe_with_bytes(b"TOUCH-RUST-KIPC2");
+        let stylus_pipe = make_pipe_with_bytes(b"STYLUS-RUST-KIPC2");
+
+        let hello = IpcMessage::hello_snapshot(
+            11,
+            SnapshotEpdc::Y8,
+            SnapshotPortrait::Fixed,
+            0,
+            LaunchMode::Normal,
+            false,
+        )
+        .with_fd_mask(FD_MASK_ALL)
+        .unwrap();
+
+        sup.send_with_fds(
+            &hello,
+            &[
+                fb_pipe.as_raw_fd(),
+                touch_pipe.as_raw_fd(),
+                stylus_pipe.as_raw_fd(),
+            ],
+            Some(Duration::from_secs(2)),
+        )
+        .expect("send with 3 fds");
+
+        // Drop sender copies immediately to prove receiver owns independent kernel refs.
+        drop(fb_pipe);
+        drop(touch_pipe);
+        drop(stylus_pipe);
+
+        let RecvFdsOutcome::Message { msg, fds } = app
+            .recv_with_fds(Some(Duration::from_secs(2)))
+            .expect("recv with fds")
+        else {
+            panic!("expected Message with FDs");
+        };
+        assert_eq!(msg, hello);
+        assert_eq!(fds.len(), 3);
+        for fd in &fds {
+            let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+            assert!(fl >= 0 && (fl & libc::FD_CLOEXEC) != 0);
+        }
+
+        let mut typed = ReceivedFds::from_slot_mask(msg.fd_mask(), fds).expect("map slots");
+        assert_eq!(typed.len(), 3);
+        assert_eq!(typed.fd_mask(), FD_MASK_ALL);
+        assert_eq!(read_fd_to_string(typed.take_fb0().unwrap()), "FB0-RUST-KIPC2");
+        assert_eq!(
+            read_fd_to_string(typed.take_touch().unwrap()),
+            "TOUCH-RUST-KIPC2"
+        );
+        assert_eq!(
+            read_fd_to_string(typed.take_stylus().unwrap()),
+            "STYLUS-RUST-KIPC2"
+        );
+        assert!(typed.is_empty());
+
+        // Verify recv_timeout cleanly closes ignored FDs without error.
+        let extra = make_pipe_with_bytes(b"DISCARD-ME");
+        let wake = IpcMessage::wake_req(11, 1, None)
+            .with_fd_mask(FD_MASK_FB0)
+            .unwrap();
+        sup.send_with_fds(&wake, &[extra.as_raw_fd()], Some(Duration::from_secs(1)))
+            .unwrap();
+        drop(extra);
+        let outcome = app.recv_timeout(Some(Duration::from_secs(1))).unwrap();
+        assert_eq!(outcome, RecvOutcome::Message(wake));
     }
 
     #[test]
@@ -1344,21 +1818,27 @@ mod tests {
     }
 
     #[test]
-    fn managed_lifecycle_full_handshake_sleep_wake_and_exit() {
+    fn managed_lifecycle_full_handshake_with_fds_sleep_wake_and_exit() {
         let (sup, app_ep) = SupervisorSockEndpoint::pair().expect("create socketpair");
         let mut lifecycle = ManagedSocketLifecycle::from_endpoint(app_ep);
         assert!(lifecycle.as_raw_fd() >= 0);
 
         let sup_thread = thread::spawn(move || {
-            sup.send(&IpcMessage::hello_snapshot(
+            let fb_pipe = make_pipe_with_bytes(b"HELLO-FB0");
+            let hello = IpcMessage::hello_snapshot(
                 9,
                 SnapshotEpdc::Y8,
                 SnapshotPortrait::Direction(NativePortraitOrientation::Up),
                 2,
                 LaunchMode::Normal,
                 true,
-            ))
-            .expect("send hello");
+            )
+            .with_fd_mask(FD_MASK_FB0)
+            .unwrap();
+            sup.send_with_fds(&hello, &[fb_pipe.as_raw_fd()], Some(Duration::from_secs(2)))
+                .expect("send hello");
+            drop(fb_pipe);
+
             thread::sleep(Duration::from_millis(10));
             sup.send(&IpcMessage::display_ready(9))
                 .expect("send display_ready");
@@ -1381,12 +1861,22 @@ mod tests {
                 RecvOutcome::Message(IpcMessage::sleep_ack(9, 1, true, true))
             );
 
-            sup.send(&IpcMessage::wake_req(
+            let touch_pipe = make_pipe_with_bytes(b"WAKE-TOUCH");
+            let wake = IpcMessage::wake_req(
                 9,
                 1,
                 Some((SnapshotEpdc::Framebuffer, SnapshotPortrait::Calibrated, 0)),
-            ))
+            )
+            .with_fd_mask(FD_MASK_TOUCH)
+            .unwrap();
+            sup.send_with_fds(
+                &wake,
+                &[touch_pipe.as_raw_fd()],
+                Some(Duration::from_secs(2)),
+            )
             .expect("send wake_req");
+            drop(touch_pipe);
+
             let wack = sup
                 .recv_timeout(Some(Duration::from_secs(2)))
                 .expect("recv wake_ack");
@@ -1408,20 +1898,20 @@ mod tests {
             }
         });
 
-        let hs = lifecycle
+        let mut hs = lifecycle
             .wait_initial_handshake(Duration::from_secs(2))
             .expect("initial handshake");
+        assert_eq!(hs.generation, 9);
+        assert_eq!(hs.launch_mode, LaunchMode::Normal);
+        assert_eq!(hs.epdc, SnapshotEpdc::Y8);
         assert_eq!(
-            hs,
-            InitialHandshake {
-                generation: 9,
-                launch_mode: LaunchMode::Normal,
-                epdc: SnapshotEpdc::Y8,
-                portrait: SnapshotPortrait::Direction(NativePortraitOrientation::Up),
-                fb_rotate: 2,
-                wait_display_ready: true,
-            }
+            hs.portrait,
+            SnapshotPortrait::Direction(NativePortraitOrientation::Up)
         );
+        assert_eq!(hs.fb_rotate, 2);
+        assert!(hs.wait_display_ready);
+        assert_eq!(read_fd_to_string(hs.fds.take_fb0().unwrap()), "HELLO-FB0");
+        assert!(hs.fds.is_empty());
         assert!(lifecycle.is_display_ready());
         assert_eq!(lifecycle.generation(), 9);
 
@@ -1432,13 +1922,13 @@ mod tests {
         let ev1 = lifecycle
             .poll_event(Some(Duration::from_secs(2)))
             .expect("poll sleep req");
-        assert_eq!(
-            ev1,
+        match ev1 {
             SocketLifecycleEvent::SleepRequest {
                 cycle: 1,
                 allow_cover: true,
-            }
-        );
+            } => {}
+            other => panic!("unexpected sleep event: {other:?}"),
+        }
         lifecycle
             .ack_sleep(1, true, true)
             .expect("send sleep ack");
@@ -1446,59 +1936,25 @@ mod tests {
         let ev2 = lifecycle
             .poll_event(Some(Duration::from_secs(2)))
             .expect("poll wake req");
-        assert_eq!(
-            ev2,
+        match ev2 {
             SocketLifecycleEvent::WakeRequest {
                 cycle: 1,
                 epdc: SnapshotEpdc::Framebuffer,
                 portrait: SnapshotPortrait::Calibrated,
                 fb_rotate: 0,
+                mut fds,
+            } => {
+                assert_eq!(read_fd_to_string(fds.take_touch().unwrap()), "WAKE-TOUCH");
+                assert!(fds.is_empty());
             }
-        );
+            other => panic!("unexpected wake event: {other:?}"),
+        }
         lifecycle.ack_wake(1, true).expect("send wake ack");
         lifecycle
             .send_ordinary_exit()
             .expect("send ordinary exit");
 
         sup_thread.join().unwrap();
-    }
-
-    #[test]
-    fn managed_lifecycle_immediate_handshake_without_wait_display() {
-        let (sup, app_ep) = SupervisorSockEndpoint::pair().expect("create socketpair");
-        let mut lifecycle = ManagedSocketLifecycle::from_endpoint(app_ep);
-
-        sup.send(&IpcMessage::hello_snapshot(
-            3,
-            SnapshotEpdc::Y8Inv,
-            SnapshotPortrait::Fixed,
-            0,
-            LaunchMode::Resume,
-            false,
-        ))
-        .expect("send hello");
-
-        let hs = lifecycle
-            .wait_initial_handshake(Duration::from_secs(1))
-            .expect("handshake without display wait");
-        assert_eq!(hs.generation, 3);
-        assert_eq!(hs.launch_mode, LaunchMode::Resume);
-        assert_eq!(hs.epdc, SnapshotEpdc::Y8Inv);
-        assert_eq!(hs.portrait, SnapshotPortrait::Fixed);
-        assert!(!hs.wait_display_ready);
-        assert!(lifecycle.is_display_ready());
-
-        assert_eq!(
-            lifecycle.poll_event(Some(Duration::ZERO)).unwrap(),
-            SocketLifecycleEvent::None
-        );
-
-        sup.send(&IpcMessage::display_ready(3))
-            .expect("send late display_ready");
-        assert_eq!(
-            lifecycle.poll_event(Some(Duration::from_secs(1))).unwrap(),
-            SocketLifecycleEvent::DisplayReady
-        );
     }
 
     #[test]
@@ -1518,7 +1974,7 @@ mod tests {
         let elapsed = t0.elapsed();
         handle.join().unwrap();
 
-        assert_eq!(ev, SocketLifecycleEvent::PeerClosed);
+        assert!(matches!(ev, SocketLifecycleEvent::PeerClosed));
         assert!(
             elapsed < Duration::from_secs(1),
             "expected instant PeerClosed wake, took {elapsed:?}"

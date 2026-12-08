@@ -19,6 +19,7 @@ pub mod frame_cache;
 pub mod frontlight;
 pub mod gestures;
 pub mod input_discovery;
+pub mod kipc_wire;
 pub mod log_sinks;
 pub mod orientation;
 pub mod power;
@@ -131,16 +132,15 @@ pub use storage_io::{
     open_regular_nofollow, read_bounded_stream, read_utf8_tail, write_file_atomic,
 };
 pub use supervisor_protocol::{
-    LaunchMode, LifecycleTick, ManagedDisplayBridge, ManagedLifecycleConfig,
-    ManagedLifecycleController, ManagedSleepHooks, NativeSnapshotRecord, PendingSignals,
-    SignalBridge, SleepAckRecord, SleepRequestRecord, SnapshotEpdc, SnapshotPortrait,
-    SupervisorContext, WakeAckRecord, WakeRequestRecord, WakeSnapshotRecord,
+    LaunchMode, NativeSnapshot, SnapshotEpdc, SnapshotPortrait, SupervisorLifecycleClient,
+    SupervisorLockIdentity,
 };
 pub use supervisor_sock::{
-    ENV_SUP_IPC_FD, IPC_HEADER_BYTES, IPC_MAGIC, IPC_MAX_FRAME_BYTES, IPC_MAX_PAYLOAD_BYTES,
+    ENV_SUP_IPC_FD, FD_MASK_ALL, FD_MASK_FB0, FD_MASK_STYLUS, FD_MASK_TOUCH, FLAG_HAS_FDS,
+    IPC_HEADER_BYTES, IPC_MAGIC, IPC_MAX_FDS, IPC_MAX_FRAME_BYTES, IPC_MAX_PAYLOAD_BYTES,
     IPC_PROTOCOL_VERSION, InitialHandshake, IpcMessage, IpcMsgType, ManagedSocketLifecycle,
-    RecvOutcome, SocketLifecycleEvent, SupervisorSockEndpoint, pack_snapshot_flags,
-    parse_fd_env_value,
+    ReceivedFds, RecvFdsOutcome, RecvOutcome, SocketLifecycleEvent, SupervisorSockEndpoint,
+    pack_snapshot_flags, parse_fd_env_value,
 };
 pub use system::{
     BoundedCommandOptions, CommandPool, ProcStatSummary, abort_own_outbound_tcp,

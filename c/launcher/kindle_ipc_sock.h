@@ -1,12 +1,15 @@
 /* Event-driven Unix socketpair supervisor IPC (`SOCK_SEQPACKET` on Linux,
  * identically framed `SOCK_STREAM` on non-Linux Unix).
  *
- * Replaces multi-file polling IPC with a single kernel-managed socketpair
- * providing instant `POLLHUP`/EOF crash detection and a fixed 28-byte
- * little-endian `KIPC` v1 wire header matching `crates/kindle-hw/src/supervisor_sock.rs`.
+ * Implements the schema-first `KIPC` v2 binary wire protocol (defined in
+ * `protocol/kipc_v2.json` and generated into `kindle_ipc_wire.h`) with
+ * `SCM_RIGHTS` ancillary file-descriptor passing and instant `POLLHUP`/EOF
+ * peer-crash detection.
  */
 #ifndef KINDLE_IPC_SOCK_H
 #define KINDLE_IPC_SOCK_H
+
+#include "kindle_ipc_wire.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -15,60 +18,6 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-#define KINDLE_SUP_IPC_FD "KINDLE_SUP_IPC_FD"
-
-#define KINDLE_IPC_MAGIC_0 ((uint8_t)'K')
-#define KINDLE_IPC_MAGIC_1 ((uint8_t)'I')
-#define KINDLE_IPC_MAGIC_2 ((uint8_t)'P')
-#define KINDLE_IPC_MAGIC_3 ((uint8_t)'C')
-#define KINDLE_IPC_PROTOCOL_VERSION 1U
-#define KINDLE_IPC_HEADER_BYTES 28U
-#define KINDLE_IPC_MAX_PAYLOAD 256U
-#define KINDLE_IPC_MAX_FRAME_BYTES (KINDLE_IPC_HEADER_BYTES + KINDLE_IPC_MAX_PAYLOAD)
-
-enum kindle_ipc_msg_type {
-    KINDLE_IPC_MSG_HELLO_SNAPSHOT = 1,
-    KINDLE_IPC_MSG_DISPLAY_READY = 2,
-    KINDLE_IPC_MSG_LIFECYCLE_READY = 3,
-    KINDLE_IPC_MSG_SLEEP_REQ = 4,
-    KINDLE_IPC_MSG_SLEEP_ACK = 5,
-    KINDLE_IPC_MSG_WAKE_REQ = 6,
-    KINDLE_IPC_MSG_WAKE_ACK = 7,
-    KINDLE_IPC_MSG_ORDINARY_EXIT = 8,
-};
-
-/* Snapshot & capability bit layout inside `flags` (uint16_t, non-overlapping). */
-#define KINDLE_IPC_EPDC_SHIFT 0U
-#define KINDLE_IPC_EPDC_MASK 0x0003U
-#define KINDLE_IPC_EPDC_NONE 0U
-#define KINDLE_IPC_EPDC_Y8 1U
-#define KINDLE_IPC_EPDC_Y8INV 2U
-#define KINDLE_IPC_EPDC_FRAMEBUFFER 3U
-
-#define KINDLE_IPC_PORTRAIT_SHIFT 2U
-#define KINDLE_IPC_PORTRAIT_MASK 0x001CU
-#define KINDLE_IPC_PORTRAIT_NONE 0U
-#define KINDLE_IPC_PORTRAIT_FIXED 1U
-#define KINDLE_IPC_PORTRAIT_CALIBRATED 2U
-#define KINDLE_IPC_PORTRAIT_UP 3U
-#define KINDLE_IPC_PORTRAIT_DOWN 4U
-
-#define KINDLE_IPC_FB_ROTATE_SHIFT 5U
-#define KINDLE_IPC_FB_ROTATE_MASK 0x0060U
-
-#define KINDLE_IPC_MODE_SHIFT 7U
-#define KINDLE_IPC_MODE_MASK 0x0180U
-#define KINDLE_IPC_MODE_NORMAL 0U
-#define KINDLE_IPC_MODE_RESUME 1U
-#define KINDLE_IPC_MODE_NATIVE_RETURN 2U
-
-#define KINDLE_IPC_FLAG_HAS_SNAPSHOT 0x0200U
-#define KINDLE_IPC_FLAG_OK 0x0400U
-#define KINDLE_IPC_FLAG_COVER_PRESENTED 0x0800U
-#define KINDLE_IPC_FLAG_ALLOW_COVER 0x1000U
-#define KINDLE_IPC_FLAG_FRAMEBUFFER8_CAP 0x2000U
-#define KINDLE_IPC_FLAG_WAIT_DISPLAY 0x4000U
 
 struct kindle_ipc_msg {
     uint8_t msg_type;
@@ -96,7 +45,7 @@ bool kindle_ipc_prepare_child_fd(int fd);
  * unset or invalid. */
 int kindle_ipc_fd_from_env(void);
 
-/* Encode `msg` into a 28-byte little-endian `KIPC` header + `payload_len` bytes. */
+/* Encode `msg` into a 28-byte little-endian `KIPC` v2 header + `payload_len` bytes. */
 bool kindle_ipc_encode(const struct kindle_ipc_msg *msg,
                        uint8_t *buf,
                        size_t cap,
@@ -105,18 +54,36 @@ bool kindle_ipc_encode(const struct kindle_ipc_msg *msg,
 /* Decode a complete wire frame (`28 + payload_len` bytes) into `*out`. */
 bool kindle_ipc_decode(const uint8_t *buf, size_t len, struct kindle_ipc_msg *out);
 
-/* Send one framed message with `timeout_ms` (< 0 blocks indefinitely, 0 is
- * non-blocking, > 0 waits up to `timeout_ms`).
+/* Send one framed message with optional `SCM_RIGHTS` ancillary file descriptors
+ * (`0 <= fd_count <= KINDLE_IPC_MAX_FDS`), bounded by `timeout_ms`
+ * (< 0 blocks indefinitely, 0 is non-blocking, > 0 waits up to `timeout_ms`).
  * Returns:  1 on success,
  *           0 on timeout,
  *          -1 on peer close (`EPIPE`/`ECONNRESET`) or error. */
-int kindle_ipc_send(int fd, const struct kindle_ipc_msg *msg, int timeout_ms);
+int kindle_ipc_send_fds(int fd,
+                        const struct kindle_ipc_msg *msg,
+                        const int *fds,
+                        size_t fd_count,
+                        int timeout_ms);
 
-/* Receive one framed message with `timeout_ms` (< 0 blocks indefinitely, 0 is
- * non-blocking, > 0 waits up to `timeout_ms`).
+/* Receive one framed message and any `SCM_RIGHTS` ancillary file descriptors.
+ * All received descriptors are marked `FD_CLOEXEC` (`MSG_CMSG_CLOEXEC` on Linux,
+ * `fcntl(FD_CLOEXEC)` on non-Linux Unix).
+ * If `fds_out == NULL`, any attached descriptors are closed cleanly without error.
+ * If `fds_out != NULL` and more than `fds_cap` descriptors arrive (or `MSG_CTRUNC`),
+ * all received descriptors are closed and `-1` is returned.
  * Returns:  1 if a valid message was written to `*out`,
  *           0 on timeout with no message available,
  *          -1 on peer close (`POLLHUP`/EOF) or protocol/socket error. */
+int kindle_ipc_recv_fds(int fd,
+                        struct kindle_ipc_msg *out,
+                        int *fds_out,
+                        size_t fds_cap,
+                        size_t *fd_count_out,
+                        int timeout_ms);
+
+/* Thin wrappers for messages without ancillary file descriptors. */
+int kindle_ipc_send(int fd, const struct kindle_ipc_msg *msg, int timeout_ms);
 int kindle_ipc_recv(int fd, struct kindle_ipc_msg *out, int timeout_ms);
 
 /* Pack snapshot display fields into the `flags` bitfield. */
@@ -124,6 +91,16 @@ uint16_t kindle_ipc_pack_snapshot_flags(uint8_t epdc,
                                         uint8_t portrait,
                                         uint8_t fb_rotate,
                                         uint8_t launch_mode);
+
+/* Set or clear the `KINDLE_IPC_FLAG_HAS_FDS` flag and `payload[0]` FD slot mask
+ * (`KINDLE_IPC_FD_MASK_*`). Returns false if `fd_mask` has unknown bits set. */
+bool kindle_ipc_msg_set_fd_mask(struct kindle_ipc_msg *msg, uint8_t fd_mask);
+
+/* Extract the FD slot mask from `msg` (returns 0 if `KINDLE_IPC_FLAG_HAS_FDS` is unset). */
+uint8_t kindle_ipc_msg_get_fd_mask(const struct kindle_ipc_msg *msg);
+
+/* Count the number of populated FD slots in `fd_mask` (`0..=KINDLE_IPC_MAX_FDS`). */
+size_t kindle_ipc_fd_mask_count(uint8_t fd_mask);
 
 /* Typed message builders. */
 void kindle_ipc_msg_hello_snapshot(struct kindle_ipc_msg *out,

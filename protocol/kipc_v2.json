@@ -1,0 +1,97 @@
+{
+  "$schema_description": "Single source of truth for the KIPC v2 C/Rust supervisor wire protocol with SCM_RIGHTS FD passing.",
+  "protocol": "KIPC",
+  "version": 2,
+  "env_fd_var": "KINDLE_SUP_IPC_FD",
+  "magic": "KIPC",
+  "header_bytes": 28,
+  "max_payload": 256,
+  "max_fds": 3,
+  "header_fields": [
+    { "name": "magic", "offset": 0, "size": 4, "type": "u8[4]" },
+    { "name": "version", "offset": 4, "size": 1, "type": "u8" },
+    { "name": "msg_type", "offset": 5, "size": 1, "type": "u8" },
+    { "name": "flags", "offset": 6, "size": 2, "type": "u16_le" },
+    { "name": "generation", "offset": 8, "size": 8, "type": "u64_le" },
+    { "name": "cycle", "offset": 16, "size": 8, "type": "u64_le" },
+    { "name": "payload_len", "offset": 24, "size": 2, "type": "u16_le" },
+    { "name": "reserved", "offset": 26, "size": 2, "type": "u16_le" }
+  ],
+  "message_types": [
+    { "name": "HELLO_SNAPSHOT", "rust_variant": "HelloSnapshot", "value": 1 },
+    { "name": "DISPLAY_READY", "rust_variant": "DisplayReady", "value": 2 },
+    { "name": "LIFECYCLE_READY", "rust_variant": "LifecycleReady", "value": 3 },
+    { "name": "SLEEP_REQ", "rust_variant": "SleepReq", "value": 4 },
+    { "name": "SLEEP_ACK", "rust_variant": "SleepAck", "value": 5 },
+    { "name": "WAKE_REQ", "rust_variant": "WakeReq", "value": 6 },
+    { "name": "WAKE_ACK", "rust_variant": "WakeAck", "value": 7 },
+    { "name": "ORDINARY_EXIT", "rust_variant": "OrdinaryExit", "value": 8 }
+  ],
+  "flag_fields": [
+    {
+      "name": "EPDC",
+      "c_prefix": "KINDLE_IPC_EPDC",
+      "rust_prefix": "FLAG_EPDC",
+      "rust_val_prefix": "EPDC",
+      "shift": 0,
+      "mask": "0x0003",
+      "values": [
+        { "name": "NONE", "value": 0 },
+        { "name": "Y8", "value": 1 },
+        { "name": "Y8INV", "value": 2 },
+        { "name": "FRAMEBUFFER", "value": 3 }
+      ]
+    },
+    {
+      "name": "PORTRAIT",
+      "c_prefix": "KINDLE_IPC_PORTRAIT",
+      "rust_prefix": "FLAG_PORTRAIT",
+      "rust_val_prefix": "PORTRAIT",
+      "shift": 2,
+      "mask": "0x001C",
+      "values": [
+        { "name": "NONE", "value": 0 },
+        { "name": "FIXED", "value": 1 },
+        { "name": "CALIBRATED", "value": 2 },
+        { "name": "UP", "value": 3 },
+        { "name": "DOWN", "value": 4 }
+      ]
+    },
+    {
+      "name": "FB_ROTATE",
+      "c_prefix": "KINDLE_IPC_FB_ROTATE",
+      "rust_prefix": "FLAG_FB_ROTATE",
+      "rust_val_prefix": "FB_ROTATE",
+      "shift": 5,
+      "mask": "0x0060",
+      "values": []
+    },
+    {
+      "name": "LAUNCH_MODE",
+      "c_prefix": "KINDLE_IPC_MODE",
+      "rust_prefix": "FLAG_LAUNCH_MODE",
+      "rust_val_prefix": "LAUNCH_MODE",
+      "shift": 7,
+      "mask": "0x0180",
+      "values": [
+        { "name": "NORMAL", "value": 0 },
+        { "name": "RESUME", "value": 1 },
+        { "name": "NATIVE_RETURN", "value": 2 }
+      ]
+    }
+  ],
+  "flag_bits": [
+    { "name": "HAS_SNAPSHOT", "bit": 9, "mask": "0x0200" },
+    { "name": "OK", "bit": 10, "mask": "0x0400" },
+    { "name": "COVER_PRESENTED", "bit": 11, "mask": "0x0800" },
+    { "name": "ALLOW_COVER", "bit": 12, "mask": "0x1000" },
+    { "name": "FRAMEBUFFER8_CAP", "bit": 13, "mask": "0x2000" },
+    { "name": "WAIT_DISPLAY", "bit": 14, "mask": "0x4000" },
+    { "name": "HAS_FDS", "bit": 15, "mask": "0x8000" }
+  ],
+  "fd_slots": [
+    { "name": "FB0", "index": 0, "mask": "0x01", "description": "Pre-opened /dev/fb0 framebuffer device" },
+    { "name": "TOUCH", "index": 1, "mask": "0x02", "description": "Pre-opened touch evdev input device" },
+    { "name": "STYLUS", "index": 2, "mask": "0x04", "description": "Pre-opened stylus/pen evdev input device" }
+  ]
+}

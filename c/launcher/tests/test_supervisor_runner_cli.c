@@ -2,9 +2,11 @@
 
 #include "../kindle_supervisor_runner.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 int main(int argc, char **argv) {
     struct kindle_supervisor_config cfg;
@@ -13,6 +15,10 @@ int main(int argc, char **argv) {
     cfg.skip_display_takeover = true;
     cfg.skip_wake_power_check = true;
     cfg.fb_rotate_override = 0;
+
+    const char *pass_fb_file = NULL;
+    const char *pass_touch_file = NULL;
+    const char *pass_stylus_file = NULL;
 
     char *app_argv_buf[16];
     size_t app_argc = 0;
@@ -24,8 +30,6 @@ int main(int argc, char **argv) {
             cfg.dbus_socket = argv[++i];
         } else if (strcmp(argv[i], "--upstart-socket") == 0 && i + 1 < argc) {
             cfg.upstart_socket = argv[++i];
-        } else if (strcmp(argv[i], "--no-ipc-socket") == 0) {
-            cfg.enable_ipc_socket = false;
         } else if (strcmp(argv[i], "--exe") == 0 && i + 1 < argc) {
             cfg.exe_path = argv[++i];
         } else if (strcmp(argv[i], "--suspend-timeout-ms") == 0 && i + 1 < argc) {
@@ -33,12 +37,26 @@ int main(int argc, char **argv) {
             cfg.cover_suspend_timeout_ms = cfg.suspend_timeout_ms;
         } else if (strcmp(argv[i], "--resume-timeout-ms") == 0 && i + 1 < argc) {
             cfg.resume_timeout_ms = (unsigned)strtoul(argv[++i], NULL, 10);
-        } else if (strcmp(argv[i], "--wake-retry-ms") == 0 && i + 1 < argc) {
-            cfg.wake_retry_interval_ms = (unsigned)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--wait-display-ready") == 0) {
             cfg.wait_display_ready = true;
         } else if (strcmp(argv[i], "--no-sigstop") == 0) {
             cfg.park_with_sigstop = false;
+        } else if (strcmp(argv[i], "--no-cover-sleep") == 0) {
+            cfg.cover_sleep_enabled = false;
+        } else if (strcmp(argv[i], "--pass-fb-file") == 0 && i + 1 < argc) {
+            pass_fb_file = argv[++i];
+        } else if (strcmp(argv[i], "--pass-touch-file") == 0 && i + 1 < argc) {
+            pass_touch_file = argv[++i];
+        } else if (strcmp(argv[i], "--pass-stylus-file") == 0 && i + 1 < argc) {
+            pass_stylus_file = argv[++i];
+        } else if (strcmp(argv[i], "--pass-device-paths") == 0) {
+            cfg.pass_device_fds = true;
+        } else if (strcmp(argv[i], "--fb-path") == 0 && i + 1 < argc) {
+            cfg.fb_path = argv[++i];
+        } else if (strcmp(argv[i], "--touch-path") == 0 && i + 1 < argc) {
+            cfg.touch_dev_path = argv[++i];
+        } else if (strcmp(argv[i], "--stylus-path") == 0 && i + 1 < argc) {
+            cfg.stylus_dev_path = argv[++i];
         } else if (strcmp(argv[i], "--") == 0) {
             for (int j = i + 1; j < argc && app_argc + 1 < 16; ++j) {
                 app_argv_buf[app_argc++] = argv[j];
@@ -50,10 +68,40 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (pass_fb_file) {
+        cfg.pass_fb_fd = open(pass_fb_file, O_RDONLY | O_CLOEXEC);
+        if (cfg.pass_fb_fd < 0) {
+            perror("open --pass-fb-file");
+            return 2;
+        }
+    }
+    if (pass_touch_file) {
+        cfg.pass_touch_fd = open(pass_touch_file, O_RDONLY | O_CLOEXEC);
+        if (cfg.pass_touch_fd < 0) {
+            perror("open --pass-touch-file");
+            if (cfg.pass_fb_fd >= 0) close(cfg.pass_fb_fd);
+            return 2;
+        }
+    }
+    if (pass_stylus_file) {
+        cfg.pass_stylus_fd = open(pass_stylus_file, O_RDONLY | O_CLOEXEC);
+        if (cfg.pass_stylus_fd < 0) {
+            perror("open --pass-stylus-file");
+            if (cfg.pass_fb_fd >= 0) close(cfg.pass_fb_fd);
+            if (cfg.pass_touch_fd >= 0) close(cfg.pass_touch_fd);
+            return 2;
+        }
+    }
+
     if (app_argc > 0) {
         app_argv_buf[app_argc] = NULL;
         cfg.app_argv = app_argv_buf;
     }
 
-    return kindle_supervisor_run(&cfg);
+    int rc = kindle_supervisor_run(&cfg);
+
+    if (cfg.pass_fb_fd >= 0) close(cfg.pass_fb_fd);
+    if (cfg.pass_touch_fd >= 0) close(cfg.pass_touch_fd);
+    if (cfg.pass_stylus_fd >= 0) close(cfg.pass_stylus_fd);
+    return rc;
 }

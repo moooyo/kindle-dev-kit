@@ -2,17 +2,18 @@
  *
  * Consolidates the common supervision lifecycle shared across Kindle apps
  * (`weread`, `legado-kindle`, `bilicomics`, `aidokuForKindle`):
- * - Atomic `0700` dirfd-pinned lock directory + 32-hex nonce + monotonic generation.
+ * - Atomic `0700` dirfd-pinned lock directory + 32-hex nonce + monotonic generation
+ *   for single-instance mutual exclusion and PID/birth ancestry safety.
  * - Optional profile/firmware allowlist preflight and `/var/local` ext3 mirroring
  *   + async `KHOT0001` hot-pages prefetch.
  * - Single shared D-Bus connection (`kindle_power_observer` + `kindle_startup_snapshot`)
  *   for zero-subprocess startup snapshot and `com.lab126.powerd` event observation.
- * - 1-hop direct child supervision (`supervisor -> app`) with optional cold-start
- *   `display-ready-signal` FIFO prewarm barrier.
- * - Unified cooperative managed-sleep protocol (`SIGUSR1` -> `sleep-ack` -> optional
+ * - Exclusive schema-first `KIPC` v2 Unix socketpair IPC (`SOCK_SEQPACKET` on Linux,
+ *   framed `SOCK_STREAM` on non-Linux Unix) with `SCM_RIGHTS` device FD passing
+ *   and instant `POLLHUP`/EOF crash detection (zero file-based state handshakes).
+ * - Cooperative managed-sleep lifecycle (`SLEEP_REQ` -> `SLEEP_ACK` -> optional
  *   `SIGSTOP` parking -> cover retention or stock release -> `powerd active` wake ->
- *   `wake-snapshot` -> `SIGCONT`+`SIGUSR2` retry loop -> `wake-ack`, with automatic
- *   cold-restart fallback on timeout).
+ *   `WAKE_REQ` + `SIGCONT` -> `WAKE_ACK`, with automatic cold-restart fallback on timeout).
  * - Optional extension hooks for app-specific behaviors (e.g. X11 frame guard,
  *   native settings handoff, catalog notification).
  */
@@ -43,23 +44,14 @@ extern "C" {
 #define KINDLE_SUP_ENV_MODE "KINDLE_SUP_MODE"
 #define KINDLE_SUP_ENV_WAIT_DISPLAY "KINDLE_SUP_WAIT_DISPLAY"
 
-/* Canonical record file names inside the pinned 0700 lock directory. */
+/* Canonical lock-directory records inside the pinned 0700 lock directory
+ * (strictly limited to single-instance locking and PID/birth ancestry). */
 #define KINDLE_SUP_REC_PID "pid"
 #define KINDLE_SUP_REC_BIRTH "birth"
 #define KINDLE_SUP_REC_NONCE "nonce"
 #define KINDLE_SUP_REC_GENERATION "generation"
 #define KINDLE_SUP_REC_APP_PID "app-pid"
 #define KINDLE_SUP_REC_APP_BIRTH "app-birth"
-#define KINDLE_SUP_REC_NATIVE_SNAPSHOT "native-snapshot"
-#define KINDLE_SUP_REC_DISPLAY_READY "display-ready"
-#define KINDLE_SUP_REC_DISPLAY_FIFO "display-ready-signal"
-#define KINDLE_SUP_REC_LIFECYCLE_READY "lifecycle-ready"
-#define KINDLE_SUP_REC_SLEEP_REQUEST "sleep-request"
-#define KINDLE_SUP_REC_SLEEP_ACK "sleep-ack"
-#define KINDLE_SUP_REC_WAKE_SNAPSHOT "wake-snapshot"
-#define KINDLE_SUP_REC_WAKE_REQUEST "wake-request"
-#define KINDLE_SUP_REC_WAKE_ACK "wake-ack"
-#define KINDLE_SUP_REC_ORDINARY_EXIT "ordinary-exit"
 
 struct kindle_supervisor_ctx;
 
@@ -121,7 +113,8 @@ struct kindle_supervisor_config {
     bool verify_epdc_stable;
     const char *passcode_marker_path; /* NULL defaults to KINDLE_DEFAULT_PASSCODE_MARKER */
 
-    /* Cold-start overlap: spawn app before `take_display` gated by `display-ready-signal`. */
+    /* Cold-start overlap: spawn app before `take_display`, then send
+     * `KINDLE_IPC_MSG_DISPLAY_READY` over `KINDLE_SUP_IPC_FD`. */
     bool wait_display_ready;
 
     /* Managed-sleep timing and parking policy (0 values select defaults). */
@@ -130,15 +123,24 @@ struct kindle_supervisor_config {
     unsigned suspend_timeout_ms;       /* default: 5000 */
     unsigned cover_suspend_timeout_ms; /* default: 10000 */
     unsigned resume_timeout_ms;        /* default: 5000 */
-    unsigned wake_retry_interval_ms;   /* default: 1000 */
-    unsigned max_wake_retries;         /* default: 5 */
     unsigned statusbar_timeout_ms;     /* default: 3000 */
 
-    /* Event-driven Unix socketpair IPC (`SOCK_SEQPACKET` on Linux) and optional
-     * Upstart D-Bus socket override (NULL = `@/com/ubuntu/upstart` on Linux,
-     * `"none"` forces legacy PATH `status`/`stop`/`start` fallback). */
-    bool enable_ipc_socket;
+    /* Optional Upstart D-Bus socket override (NULL = `@/com/ubuntu/upstart` on
+     * Linux, `"none"` forces legacy PATH `status`/`stop`/`start` fallback). */
     const char *upstart_socket;
+
+    /* Optional pre-opened device FDs passed via KIPC v2 `SCM_RIGHTS` alongside
+     * `HELLO_SNAPSHOT` (and `WAKE_REQ` when re-probed after non-calibrated wake).
+     * - Explicit fds (`>= 0`) are attached directly (caller retains ownership).
+     * - When `pass_device_fds` is true and an explicit fd is `< 0`, the supervisor
+     *   opens `fb_path` (default `/dev/fb0` on Linux), `touch_dev_path`, and
+     *   `stylus_dev_path` when available. */
+    bool pass_device_fds;
+    int pass_fb_fd;     /* < 0 = unset */
+    int pass_touch_fd;  /* < 0 = unset */
+    int pass_stylus_fd; /* < 0 = unset */
+    const char *touch_dev_path;
+    const char *stylus_dev_path;
 
     /* Optional overrides for host/offline integration tests (NULL/-1 use hardware defaults). */
     const char *dbus_socket;
