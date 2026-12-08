@@ -164,18 +164,8 @@ void kindle_sup_prefetch_run(const struct kindle_sup_prefetch_plan *plan) {
         kindle_hp_set_ioprio(plan->ioprio);
     }
 
-    size_t pcount = plan->prefix_count;
-    if (pcount > KINDLE_SUP_MAX_PREFETCH_PREFIXES) {
-        pcount = KINDLE_SUP_MAX_PREFETCH_PREFIXES;
-    }
-    for (size_t i = 0; i < pcount; ++i) {
-        const struct kindle_sup_prefix_item *item = &plan->prefixes[i];
-        if (item->path && *item->path && item->max_bytes > 0) {
-            (void)kindle_hp_prefetch_prefix(
-                item->path, item->max_bytes, KINDLE_HP_DEFAULT_CHUNK_BYTES, item->use_mincore);
-        }
-    }
-
+    /* Warm the main executable's KHOT0001 hot-pages FIRST so early .text page
+     * faults never contend with auxiliary/SQLite prefix reads on eMMC. */
     if (plan->exe_path && *plan->exe_path) {
         struct kindle_hp_stamp exe_stamp;
         if (kindle_hp_stat_file(plan->exe_path, &exe_stamp) && exe_stamp.size > 0) {
@@ -226,6 +216,18 @@ void kindle_sup_prefetch_run(const struct kindle_sup_prefetch_plan *plan) {
             }
             free(cold);
             free(runs);
+        }
+    }
+
+    size_t pcount = plan->prefix_count;
+    if (pcount > KINDLE_SUP_MAX_PREFETCH_PREFIXES) {
+        pcount = KINDLE_SUP_MAX_PREFETCH_PREFIXES;
+    }
+    for (size_t i = 0; i < pcount; ++i) {
+        const struct kindle_sup_prefix_item *item = &plan->prefixes[i];
+        if (item->path && *item->path && item->max_bytes > 0) {
+            (void)kindle_hp_prefetch_prefix(
+                item->path, item->max_bytes, KINDLE_HP_DEFAULT_CHUNK_BYTES, item->use_mincore);
         }
     }
 
