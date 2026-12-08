@@ -6,7 +6,8 @@
 use kindle_hw::epdc::{encode_native_gray, encode_native_gray_span};
 use kindle_hw::refresh::PhysicalRect;
 use kindle_imaging::blend_gray8_pixel;
-use kindle_text_layout::{LaidOutPage, LayoutConfig, extra_gap_per_break_capped};
+use kindle_text_layout::typography::{PositionedGlyph, position_line_glyphs_with};
+use kindle_text_layout::{GlyphMeasurer, LaidOutPage, LayoutConfig};
 
 use crate::display_list::{DisplayList, PaintCmd};
 use crate::font::{FontRegistry, GlyphBitmap};
@@ -721,7 +722,8 @@ impl<'a> PhysicalSurface<'a> {
     }
 
     /// Render a [`kindle_text_layout::LaidOutPage`] directly into physical
-    /// `rect` clipped to `clip`.
+    /// `rect` clipped to `clip`, using the shared print-grade CJK/Latin
+    /// typography positioning engine (`kindle_text_layout::typography`).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_text_page(
         &mut self,
@@ -742,7 +744,32 @@ impl<'a> PhysicalSurface<'a> {
         let s = scale.max(1) as f32;
         let px = (config.font_size.max(1.0) * s).max(1.0);
         let metrics = fonts.metrics(font, px);
-        let letter_spacing_px = config.letter_spacing_em.max(0.0) * px;
+
+        // Allow optical line-start opening trim and right-margin hanging
+        // punctuation to extend slightly beyond `rect` while remaining strictly
+        // inside `clip` and the framebuffer bounds.
+        let left_optical_pad = if config.punctuation_compression {
+            (px * 0.5).ceil() as i32
+        } else {
+            0
+        };
+        let right_optical_pad = if config.hanging_punctuation {
+            (px * 0.55).ceil() as i32
+        } else {
+            0
+        };
+        let glyph_clip = RectI32::new(
+            rect.x - left_optical_pad,
+            rect.y,
+            rect.w + left_optical_pad + right_optical_pad,
+            rect.h,
+        )
+        .intersect(clip)
+        .intersect(self.bounds());
+
+        let mut line_glyphs: Vec<PositionedGlyph> = Vec::with_capacity(64);
+        let descent_px = metrics.descent.ceil() as i32;
+        let ascent_px = metrics.ascent.ceil() as i32;
 
         for line in &page.lines {
             let line_text = line.text(source);
@@ -750,30 +777,32 @@ impl<'a> PhysicalSurface<'a> {
                 continue;
             }
             let baseline_y = rect.y + (line.y * s).round() as i32 + metrics.ascent.round() as i32;
-            let descent_px = metrics.descent.ceil() as i32;
-            let ascent_px = metrics.ascent.ceil() as i32;
             if baseline_y + descent_px < vis.y || baseline_y - ascent_px >= vis.bottom() {
                 continue;
             }
 
-            let char_count = line_text.chars().count();
-            let extra_gap = if line.can_justify && char_count > 1 {
-                let avail_logical = (config.width - line.indent).max(0.0);
-                extra_gap_per_break_capped(
-                    line.width,
-                    avail_logical,
-                    char_count - 1,
-                    config.font_size * 0.4,
-                ) * s
-            } else {
-                0.0
-            };
+            line_glyphs.clear();
+            {
+                let measurer = FontRegistryMeasurer {
+                    fonts,
+                    family: font,
+                    scale: s,
+                };
+                position_line_glyphs_with(
+                    line_text,
+                    line.indent,
+                    line.can_justify,
+                    config,
+                    &measurer,
+                    |g| line_glyphs.push(g),
+                );
+            }
 
-            let mut pen_x = (rect.x as f32) + line.indent * s;
-            for ch in line_text.chars() {
-                if let Some(glyph) = fonts.glyph(font, px, ch) {
-                    self.blit_glyph(pen_x.round() as i32, baseline_y, vis, &glyph, color, false);
-                    pen_x += glyph.advance_x + letter_spacing_px + extra_gap;
+            let origin_x = rect.x as f32;
+            for g in &line_glyphs {
+                if let Some(glyph) = fonts.glyph(font, px, g.ch) {
+                    let pen_x = (origin_x + g.x * s).round() as i32;
+                    self.blit_glyph(pen_x, baseline_y, glyph_clip, &glyph, color, false);
                 }
             }
         }
@@ -883,6 +912,26 @@ impl<'a> PhysicalSurface<'a> {
                 }
             }
         }
+    }
+}
+
+struct FontRegistryMeasurer<'a> {
+    fonts: &'a FontRegistry,
+    family: FontFamily,
+    scale: f32,
+}
+
+impl GlyphMeasurer for FontRegistryMeasurer<'_> {
+    #[inline]
+    fn advance(&self, ch: char, font_size: f32) -> f32 {
+        let px = (font_size * self.scale).max(1.0);
+        self.fonts.advance(self.family, px, ch) / self.scale
+    }
+
+    #[inline]
+    fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
+        let px = (font_size * self.scale).max(1.0);
+        self.fonts.kerning(self.family, px, left, right) / self.scale
     }
 }
 
@@ -1124,5 +1173,221 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn rightmost_ink_x(surf: &PhysicalSurface<'_>, y0: i32, y1: i32) -> Option<i32> {
+        let mut max_x = None;
+        for y in y0..y1 {
+            for x in 0..surf.width() as i32 {
+                if surf.get_luma(x, y).is_some_and(|l| l < 250) {
+                    max_x = Some(max_x.map_or(x, |m: i32| m.max(x)));
+                }
+            }
+        }
+        max_x
+    }
+
+    #[test]
+    fn draw_text_page_matches_typography_compression_spacing_and_hanging() {
+        use crate::font::{FallbackFont, FontFaceEngine, FontMetrics};
+        use kindle_text_layout::paginate;
+
+        let mut fonts = FontRegistry::new_fallback();
+        let rect = RectI32::new(20, 10, 200, 120);
+        let full_clip = RectI32::new(0, 0, 260, 140);
+
+        // 1. Punctuation compression narrows rendered ink span on `书》。”` vs disabled.
+        let text_punct = "书》。”";
+        let cfg_comp = LayoutConfig {
+            width: 200.0,
+            height: 120.0,
+            font_size: 20.0,
+            first_line_indent_em: 0.0,
+            justify: false,
+            punctuation_compression: true,
+            ..LayoutConfig::default()
+        };
+        let cfg_uncomp = LayoutConfig {
+            punctuation_compression: false,
+            ..cfg_comp
+        };
+        let page_comp = paginate(text_punct, &cfg_comp, &FallbackFont);
+        let page_uncomp = paginate(text_punct, &cfg_uncomp, &FallbackFont);
+
+        let mut buf_comp = vec![0u8; 260 * 140];
+        let mut buf_uncomp = vec![0u8; 260 * 140];
+        let mut s_comp = PhysicalSurface::new(&mut buf_comp, 260, 140, 260, Rotation::Deg0, false);
+        let mut s_uncomp =
+            PhysicalSurface::new(&mut buf_uncomp, 260, 140, 260, Rotation::Deg0, false);
+        s_comp.clear(Gray::WHITE);
+        s_uncomp.clear(Gray::WHITE);
+
+        s_comp.draw_text_page(
+            rect,
+            full_clip,
+            text_punct,
+            &page_comp.pages[0],
+            &cfg_comp,
+            FontFamily::Sans,
+            Gray::BLACK,
+            &mut fonts,
+            1,
+        );
+        s_uncomp.draw_text_page(
+            rect,
+            full_clip,
+            text_punct,
+            &page_uncomp.pages[0],
+            &cfg_uncomp,
+            FontFamily::Sans,
+            Gray::BLACK,
+            &mut fonts,
+            1,
+        );
+        let rx_comp = rightmost_ink_x(&s_comp, 10, 50).expect("compressed ink");
+        let rx_uncomp = rightmost_ink_x(&s_uncomp, 10, 50).expect("uncompressed ink");
+        assert!(
+            rx_comp < rx_uncomp - 15,
+            "expected punctuation compression to pull right edge left: comp={rx_comp} uncomp={rx_uncomp}"
+        );
+
+        // 2. CJK-Latin spacing widens rendered ink span on `第3章Kindle阅读` vs disabled.
+        let text_mix = "第3章Kindle阅读";
+        let cfg_sp = LayoutConfig {
+            cjk_latin_spacing: true,
+            ..cfg_comp
+        };
+        let cfg_nosp = LayoutConfig {
+            cjk_latin_spacing: false,
+            ..cfg_comp
+        };
+        let page_sp = paginate(text_mix, &cfg_sp, &FallbackFont);
+        let page_nosp = paginate(text_mix, &cfg_nosp, &FallbackFont);
+        s_comp.clear(Gray::WHITE);
+        s_uncomp.clear(Gray::WHITE);
+        s_comp.draw_text_page(
+            rect,
+            full_clip,
+            text_mix,
+            &page_sp.pages[0],
+            &cfg_sp,
+            FontFamily::Sans,
+            Gray::BLACK,
+            &mut fonts,
+            1,
+        );
+        s_uncomp.draw_text_page(
+            rect,
+            full_clip,
+            text_mix,
+            &page_nosp.pages[0],
+            &cfg_nosp,
+            FontFamily::Sans,
+            Gray::BLACK,
+            &mut fonts,
+            1,
+        );
+        let rx_sp = rightmost_ink_x(&s_comp, 10, 50).expect("spaced ink");
+        let rx_nosp = rightmost_ink_x(&s_uncomp, 10, 50).expect("unspaced ink");
+        assert!(
+            rx_sp >= rx_nosp + 12,
+            "expected CJK-Latin glue to widen span (~16px for 4 boundaries): sp={rx_sp} nosp={rx_nosp}"
+        );
+
+        // 3. Hanging punctuation ink extends past rect.right() into the page margin.
+        let text_hang = "甲乙丙丁戊己庚辛壬癸，子丑";
+        let cfg_hang = LayoutConfig {
+            width: 200.0, // exact 10 glyphs at 20px
+            height: 120.0,
+            font_size: 20.0,
+            first_line_indent_em: 0.0,
+            justify: false,
+            hanging_punctuation: true,
+            optimal_line_break: false,
+            ..LayoutConfig::default()
+        };
+        let page_hang = paginate(text_hang, &cfg_hang, &FallbackFont);
+        s_comp.clear(Gray::WHITE);
+        s_comp.draw_text_page(
+            rect,
+            full_clip,
+            text_hang,
+            &page_hang.pages[0],
+            &cfg_hang,
+            FontFamily::Sans,
+            Gray::BLACK,
+            &mut fonts,
+            1,
+        );
+        let rx_hang = rightmost_ink_x(&s_comp, 10, 38).expect("hanging line 0 ink");
+        assert!(
+            rx_hang >= rect.right(),
+            "expected hanging `，` ink past rect.right() ({}): got {rx_hang}",
+            rect.right()
+        );
+
+        // 4. Kerning from FontFaceEngine shifts `AV` closer than unkerned FallbackFont.
+        struct KernFace;
+        impl FontFaceEngine for KernFace {
+            fn advance(&self, ch: char, px: f32) -> f32 {
+                FontFaceEngine::advance(&FallbackFont, ch, px)
+            }
+            fn metrics(&self, px: f32) -> FontMetrics {
+                FontFaceEngine::metrics(&FallbackFont, px)
+            }
+            fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
+                FontFaceEngine::rasterize(&FallbackFont, ch, px)
+            }
+            fn kerning(&self, left: char, right: char, px: f32) -> f32 {
+                if left == 'A' && right == 'V' {
+                    -0.25 * px
+                } else {
+                    0.0
+                }
+            }
+        }
+        impl GlyphMeasurer for KernFace {
+            fn advance(&self, ch: char, font_size: f32) -> f32 {
+                FontFaceEngine::advance(self, ch, font_size)
+            }
+            fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
+                FontFaceEngine::kerning(self, left, right, font_size)
+            }
+        }
+
+        let mut kern_fonts = FontRegistry::new_fallback();
+        kern_fonts.set_sans(std::sync::Arc::new(KernFace));
+        let page_kern = paginate("AV", &cfg_comp, &KernFace);
+        let page_nokern = paginate("AV", &cfg_comp, &FallbackFont);
+        s_comp.clear(Gray::WHITE);
+        s_uncomp.clear(Gray::WHITE);
+        s_comp.draw_text_page(
+            rect,
+            full_clip,
+            "AV",
+            &page_kern.pages[0],
+            &cfg_comp,
+            FontFamily::Sans,
+            Gray::BLACK,
+            &mut kern_fonts,
+            1,
+        );
+        s_uncomp.draw_text_page(
+            rect,
+            full_clip,
+            "AV",
+            &page_nokern.pages[0],
+            &cfg_comp,
+            FontFamily::Sans,
+            Gray::BLACK,
+            &mut fonts,
+            1,
+        );
+        let rx_kern = rightmost_ink_x(&s_comp, 10, 50).expect("kerned AV");
+        let rx_nokern = rightmost_ink_x(&s_uncomp, 10, 50).expect("unkerned AV");
+        assert!(
+            rx_kern < rx_nokern - 3,
+            "expected kerning to tighten AV: kern={rx_kern} nokern={rx_nokern}"
+        );
     }
 }

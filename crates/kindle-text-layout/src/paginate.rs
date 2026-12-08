@@ -7,8 +7,8 @@
 
 use std::collections::VecDeque;
 
-use crate::kinsoku::{is_cjk_breakable, is_combining_mark, is_no_line_end, is_no_line_start};
 use crate::metrics::GlyphMeasurer;
+use crate::typography::{ParagraphScratch, wrap_paragraph_lines};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LayoutConfig {
@@ -34,6 +34,18 @@ pub struct LayoutConfig {
     pub prevent_orphans: bool,
     /// Additional uniform letter spacing in `em` units applied per character.
     pub letter_spacing_em: f32,
+    /// Compress adjacent fullwidth CJK punctuation by `0.5em` (GB/T 15834 / CLREQ)
+    /// and optically trim line-start opening punctuation to align with the left margin.
+    pub punctuation_compression: bool,
+    /// Insert automatic optical spacing glue (`0.20em` nominal, `0.12em..0.32em`)
+    /// at CJK–Latin and CJK–Digit boundaries.
+    pub cjk_latin_spacing: bool,
+    /// Allow line-end stop/comma punctuation (`，。、；：`) to hang optically up
+    /// to `0.5em` into the right margin.
+    pub hanging_punctuation: bool,
+    /// Use bounded-window Box-Glue-Penalty optimal paragraph line breaking
+    /// instead of greedy first-fit wrapping.
+    pub optimal_line_break: bool,
 }
 
 impl Default for LayoutConfig {
@@ -49,6 +61,10 @@ impl Default for LayoutConfig {
             justify: true,
             prevent_orphans: false,
             letter_spacing_em: 0.0,
+            punctuation_compression: true,
+            cjk_latin_spacing: true,
+            hanging_punctuation: true,
+            optimal_line_break: true,
         }
     }
 }
@@ -102,6 +118,9 @@ pub struct LaidOutLine {
     pub y: f32,
     pub indent: f32,
     pub width: f32,
+    /// Optical right-margin overhang width (in logical pixels, `0.0..=0.5em`)
+    /// when a line-end stop/comma (`，。、；：`) hangs into the right margin.
+    pub hanging_width: f32,
     pub paragraph_index: usize,
     pub is_paragraph_end: bool,
     pub can_justify: bool,
@@ -180,219 +199,6 @@ pub fn extra_gap_per_break_capped(
     extra_gap_per_break(line_width, available_width, gaps).min(max_extra_px.max(0.0))
 }
 
-#[derive(Clone, Copy)]
-struct Cluster {
-    byte_start: usize,
-    byte_end: usize,
-    first_char: char,
-    width: f32,
-    is_space: bool,
-}
-
-/// Group Unicode scalars into base + combining-mark clusters with measured width,
-/// reusing `clusters` scratch storage across paragraphs.
-fn build_clusters_into(
-    text: &str,
-    base_offset: usize,
-    font_size: f32,
-    letter_spacing_px: f32,
-    measurer: &impl GlyphMeasurer,
-    clusters: &mut Vec<Cluster>,
-) {
-    clusters.clear();
-    let approx = text.len() / 2;
-    if clusters.capacity() < approx {
-        clusters.reserve(approx - clusters.capacity());
-    }
-    for (rel_idx, ch) in text.char_indices() {
-        let start = base_offset + rel_idx;
-        let end = start + ch.len_utf8();
-        if is_combining_mark(ch)
-            && let Some(prev) = clusters.last_mut()
-        {
-            prev.byte_end = end;
-            prev.width += measurer.advance(ch, font_size);
-            continue;
-        }
-        clusters.push(Cluster {
-            byte_start: start,
-            byte_end: end,
-            first_char: ch,
-            width: (measurer.advance(ch, font_size) + letter_spacing_px).max(0.0),
-            is_space: ch == ' ' || ch == '\t',
-        });
-    }
-}
-
-#[inline]
-fn can_break_between(prev: &Cluster, next: &Cluster) -> bool {
-    if prev.is_space || next.is_space {
-        return true;
-    }
-    if prev.first_char == '-' {
-        return true;
-    }
-    is_cjk_breakable(prev.first_char)
-        || is_cjk_breakable(next.first_char)
-        || is_no_line_start(next.first_char)
-        || is_no_line_end(prev.first_char)
-}
-
-fn wrap_paragraph_into(
-    para: &str,
-    para_doc_offset: usize,
-    para_lead_bytes: usize,
-    paragraph_index: usize,
-    config: &LayoutConfig,
-    measurer: &impl GlyphMeasurer,
-    clusters: &mut Vec<Cluster>,
-    mut emit: impl FnMut(LaidOutLine),
-) {
-    let font_size = config.font_size.max(1.0);
-    let letter_spacing_px = config.letter_spacing_em.max(0.0) * font_size;
-    build_clusters_into(
-        para,
-        para_doc_offset,
-        font_size,
-        letter_spacing_px,
-        measurer,
-        clusters,
-    );
-    if clusters.is_empty() {
-        return;
-    }
-    let full_width = config.width.max(1.0);
-    let first_indent = config.first_line_indent();
-    let mut pos = 0usize;
-    let mut is_first_line = true;
-
-    while pos < clusters.len() {
-        // Skip leading spaces on wrapped continuation lines.
-        if !is_first_line {
-            while pos < clusters.len() && clusters[pos].is_space {
-                pos += 1;
-            }
-            if pos >= clusters.len() {
-                break;
-            }
-        }
-
-        let indent = if is_first_line { first_indent } else { 0.0 };
-        let max_w = (full_width - indent).max(1.0);
-
-        let mut end = pos;
-        let mut width = 0.0_f32;
-        while end < clusters.len() {
-            let cw = clusters[end].width;
-            if end > pos && width + cw > max_w {
-                break;
-            }
-            width += cw;
-            end += 1;
-        }
-        if end == pos {
-            width = clusters[pos].width;
-            end = pos + 1;
-        }
-
-        let initial_end = end;
-        if end < clusters.len() {
-            // 1. Respect Latin word boundaries if we landed inside an unbreakable run.
-            if !can_break_between(&clusters[end - 1], &clusters[end]) {
-                let mut candidate = end - 1;
-                while candidate > pos
-                    && !can_break_between(&clusters[candidate - 1], &clusters[candidate])
-                {
-                    candidate -= 1;
-                }
-                if candidate > pos {
-                    end = candidate;
-                }
-            }
-
-            // 2. Kinsoku: never start the next line with `is_no_line_start`,
-            //    and never end the current line with `is_no_line_end`.
-            let mut adjusted = end;
-            let mut pullbacks = 0usize;
-            while adjusted > pos + 1 && pullbacks < 4 {
-                let next_ch = clusters[adjusted].first_char;
-                let last_ch = clusters[adjusted - 1].first_char;
-                if is_no_line_start(next_ch) || is_no_line_end(last_ch) {
-                    adjusted -= 1;
-                    pullbacks += 1;
-                } else {
-                    break;
-                }
-            }
-            // Only commit pullback if it didn't collapse to zero progress or leave a broken opening.
-            if adjusted > pos && !is_no_line_end(clusters[adjusted - 1].first_char) {
-                end = adjusted;
-            } else if end + 1 <= clusters.len()
-                && is_no_line_start(clusters[end].first_char)
-                && adjusted == pos + 1
-            {
-                // Single-cluster edge case on ultra-narrow viewport: hang the closing mark rather than starting next line with it.
-                end += 1;
-            }
-        }
-
-        // Trim trailing spaces from the visual line while keeping byte_end accurate.
-        let mut vis_end = end;
-        while vis_end > pos && clusters[vis_end - 1].is_space {
-            vis_end -= 1;
-        }
-        if vis_end == pos {
-            vis_end = end;
-        }
-
-        let byte_start = clusters[pos].byte_start;
-        let byte_end = clusters[vis_end - 1].byte_end;
-        let line_width = if vis_end == initial_end {
-            width
-        } else if vis_end > initial_end {
-            let mut w = width;
-            for c in &clusters[initial_end..vis_end] {
-                w += c.width;
-            }
-            w
-        } else {
-            let dropped = initial_end - vis_end;
-            if dropped <= 4 && dropped < vis_end - pos {
-                let mut w = width;
-                for c in &clusters[vis_end..initial_end] {
-                    w -= c.width;
-                }
-                if w.is_finite() && w >= 0.0 {
-                    w
-                } else {
-                    clusters[pos..vis_end].iter().map(|c| c.width).sum()
-                }
-            } else {
-                clusters[pos..vis_end].iter().map(|c| c.width).sum()
-            }
-        };
-        let para_byte_start = para_lead_bytes + (byte_start - para_doc_offset);
-        let para_byte_end = para_lead_bytes + (byte_end - para_doc_offset);
-        let is_para_end = end >= clusters.len();
-
-        emit(LaidOutLine {
-            byte_start,
-            byte_end,
-            para_byte_start,
-            para_byte_end,
-            y: 0.0,
-            indent,
-            width: line_width,
-            paragraph_index,
-            is_paragraph_end: is_para_end,
-            can_justify: config.justify && !is_para_end,
-        });
-
-        pos = end;
-        is_first_line = false;
-    }
-}
-
 /// Incremental lazy paginator that wraps only enough paragraphs to emit the
 /// next [`LaidOutPage`], allowing O(1-page) first-screen layout on arbitrarily
 /// large documents.
@@ -402,7 +208,7 @@ pub struct Paginator<'a, M: GlyphMeasurer> {
     para_index: usize,
     config: LayoutConfig,
     measurer: &'a M,
-    clusters: Vec<Cluster>,
+    scratch: ParagraphScratch,
     pending_lines: VecDeque<LaidOutLine>,
     next_page_index: usize,
     emitted_any_page: bool,
@@ -434,7 +240,7 @@ impl<'a, M: GlyphMeasurer> Paginator<'a, M> {
             para_index: 0,
             config,
             measurer,
-            clusters: Vec::new(),
+            scratch: ParagraphScratch::new(),
             pending_lines: VecDeque::new(),
             next_page_index: 0,
             emitted_any_page: false,
@@ -464,14 +270,14 @@ impl<'a, M: GlyphMeasurer> Paginator<'a, M> {
                 let para_index = self.para_index;
                 self.para_index += 1;
                 let pending = &mut self.pending_lines;
-                wrap_paragraph_into(
+                wrap_paragraph_lines(
                     trimmed,
                     line_start + lead_bytes,
                     lead_bytes,
                     para_index,
                     &self.config,
                     self.measurer,
-                    &mut self.clusters,
+                    &mut self.scratch,
                     |line| pending.push_back(line),
                 );
                 if !self.pending_lines.is_empty() {
@@ -580,7 +386,7 @@ pub fn paginate_paragraphs(
     let mut pages = Vec::new();
     let mut current_lines: Vec<LaidOutLine> = Vec::with_capacity(cap);
     let mut y = 0.0_f32;
-    let mut clusters = Vec::new();
+    let mut scratch = ParagraphScratch::new();
     let mut para_lines = Vec::new();
 
     let mut doc_offset = 0usize;
@@ -595,14 +401,14 @@ pub fn paginate_paragraphs(
         let trimmed = trimmed_lead.trim_end_matches([' ', '\t', '\u{3000}']);
         if !trimmed.is_empty() {
             para_lines.clear();
-            wrap_paragraph_into(
+            wrap_paragraph_lines(
                 trimmed,
                 doc_offset + lead_bytes,
                 lead_bytes,
                 idx,
                 config,
                 measurer,
-                &mut clusters,
+                &mut scratch,
                 |line| para_lines.push(line),
             );
             let total_in_para = para_lines.len();
@@ -663,6 +469,7 @@ pub fn paginate_paragraphs(
 mod tests {
     use super::*;
     use crate::EstimateMeasurer;
+    use crate::kinsoku::{is_no_line_end, is_no_line_start};
 
     #[test]
     fn cjk_kinsoku_forbids_closing_at_line_start_and_opening_at_line_end() {

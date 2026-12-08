@@ -12,20 +12,57 @@ pub const MAX_SUBDIV_DEPTH: u8 = 8;
 /// Curve flatness tolerance in pixels.
 pub const FLATNESS_PX: f32 = 0.2;
 
-/// Compute the size-adaptive E-ink stem-darkening lookup table mapping raw
-/// linear coverage (`0..=255`) to E-ink-tuned alpha coverage (`0..=255`).
+/// Font-family-aware E-ink stem-darkening profile.
 ///
-/// - `px <= 28.0`: `gamma = 0.76` (boosts mid-coverage so thin stems stay crisp)
-/// - `29.0..=37.0`: linear taper from `0.76` toward `1.0`
-/// - `px >= 38.0`: `gamma = 1.0` (identity)
-pub fn eink_gamma_lut(px: f32) -> [u8; 256] {
-    let gamma = if !px.is_finite() || px <= 28.0 {
-        0.76_f32
-    } else if px >= 38.0 {
-        1.0_f32
-    } else {
-        let t = (px - 28.0) / 10.0;
-        0.76 + (1.0 - 0.76) * t
+/// Songti / Serif faces carry thinner horizontal hairlines and delicate serif
+/// brackets that fade disproportionately on 16-level E-ink panels at small
+/// sizes, so [`StemDarkeningProfile::Serif`] applies slightly stronger gamma
+/// darkening over a wider size taper than [`StemDarkeningProfile::Sans`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum StemDarkeningProfile {
+    /// Default Sans/Heiti profile (`gamma = 0.76` at `<= 28px`, linear taper
+    /// to `1.0` at `>= 38px`).
+    #[default]
+    Sans,
+    /// Serif/Songti profile (`gamma = 0.68` at `<= 30px`, linear taper to
+    /// `1.0` at `>= 42px`) preserving fine hairlines at small sizes.
+    Serif,
+    /// Identity linear coverage (`gamma = 1.0`, no stem darkening).
+    None,
+}
+
+impl StemDarkeningProfile {
+    #[inline]
+    pub const fn from_is_serif(is_serif: bool) -> Self {
+        if is_serif { Self::Serif } else { Self::Sans }
+    }
+}
+
+/// Compute the font-family-aware E-ink stem-darkening lookup table mapping raw
+/// linear coverage (`0..=255`) to E-ink-tuned alpha coverage (`0..=255`).
+pub fn eink_gamma_lut_profile(px: f32, profile: StemDarkeningProfile) -> [u8; 256] {
+    let gamma = match profile {
+        StemDarkeningProfile::None => 1.0_f32,
+        StemDarkeningProfile::Sans => {
+            if !px.is_finite() || px <= 28.0 {
+                0.76_f32
+            } else if px >= 38.0 {
+                1.0_f32
+            } else {
+                let t = (px - 28.0) / 10.0;
+                0.76 + (1.0 - 0.76) * t
+            }
+        }
+        StemDarkeningProfile::Serif => {
+            if !px.is_finite() || px <= 30.0 {
+                0.68_f32
+            } else if px >= 42.0 {
+                1.0_f32
+            } else {
+                let t = (px - 30.0) / 12.0;
+                0.68 + (1.0 - 0.68) * t
+            }
+        }
     };
 
     let mut lut = [0u8; 256];
@@ -43,6 +80,25 @@ pub fn eink_gamma_lut(px: f32) -> [u8; 256] {
         }
     }
     lut
+}
+
+/// Compute the font-family-aware E-ink stem-darkening LUT (`is_serif = true`
+/// selects [`StemDarkeningProfile::Serif`], `false` selects
+/// [`StemDarkeningProfile::Sans`]).
+#[inline]
+pub fn eink_gamma_lut_for(px: f32, is_serif: bool) -> [u8; 256] {
+    eink_gamma_lut_profile(px, StemDarkeningProfile::from_is_serif(is_serif))
+}
+
+/// Compute the size-adaptive E-ink stem-darkening lookup table mapping raw
+/// linear coverage (`0..=255`) to E-ink-tuned alpha coverage (`0..=255`).
+///
+/// - `px <= 28.0`: `gamma = 0.76` (boosts mid-coverage so thin stems stay crisp)
+/// - `29.0..=37.0`: linear taper from `0.76` toward `1.0`
+/// - `px >= 38.0`: `gamma = 1.0` (identity)
+#[inline]
+pub fn eink_gamma_lut(px: f32) -> [u8; 256] {
+    eink_gamma_lut_for(px, false)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -292,6 +348,16 @@ impl BoundedRasterizer {
     /// Rasterize all accumulated contours into a tightly bounded alpha mask
     /// using exact analytic scanline area coverage and [`eink_gamma_lut`].
     pub fn rasterize(&mut self, px_size: f32) -> Result<RasterizedMask, RasterError> {
+        self.rasterize_with_profile(px_size, StemDarkeningProfile::Sans)
+    }
+
+    /// Rasterize all accumulated contours using the specified font-family
+    /// [`StemDarkeningProfile`].
+    pub fn rasterize_with_profile(
+        &mut self,
+        px_size: f32,
+        profile: StemDarkeningProfile,
+    ) -> Result<RasterizedMask, RasterError> {
         if let Some(err) = self.error {
             return Err(err);
         }
@@ -425,7 +491,7 @@ impl BoundedRasterizer {
             }
         }
 
-        let lut = eink_gamma_lut(px_size);
+        let lut = eink_gamma_lut_profile(px_size, profile);
         let mut alpha = vec![0u8; (width as usize) * (height as usize)];
         for row in 0..(height as usize) {
             let row_off = row * stride;
@@ -470,6 +536,57 @@ mod tests {
         assert!(mid[128] > large[128]);
         assert_eq!(large[128], 128);
         assert_eq!(large, huge);
+    }
+
+    #[test]
+    fn serif_stem_darkening_is_stronger_than_sans_at_small_sizes_and_tapers_cleanly() {
+        let sans_small = eink_gamma_lut_for(22.0, false);
+        let serif_small = eink_gamma_lut_for(22.0, true);
+        let sans_mid = eink_gamma_lut_for(34.0, false);
+        let serif_mid = eink_gamma_lut_for(34.0, true);
+        let serif_large = eink_gamma_lut_for(42.0, true);
+        let identity = eink_gamma_lut_profile(22.0, StemDarkeningProfile::None);
+
+        assert_eq!(sans_small, eink_gamma_lut(22.0));
+        assert_eq!(serif_small[0], 0);
+        assert_eq!(serif_small[255], 255);
+        assert_eq!(identity[128], 128);
+        assert!(
+            serif_small[128] > sans_small[128],
+            "expected stronger Serif darkening ({}) > Sans ({})",
+            serif_small[128],
+            sans_small[128]
+        );
+        assert!(
+            serif_mid[128] > sans_mid[128],
+            "expected Serif mid-size darkening ({}) > Sans ({})",
+            serif_mid[128],
+            sans_mid[128]
+        );
+        assert_eq!(serif_large[128], 128);
+
+        // Verify a thin sub-pixel horizontal hairline renders darker with Serif profile.
+        let mut r_sans = BoundedRasterizer::new();
+        r_sans.move_to(0.0, 0.25);
+        r_sans.line_to(8.0, 0.25);
+        r_sans.line_to(8.0, 0.75);
+        r_sans.line_to(0.0, 0.75);
+        r_sans.close();
+        let mask_sans = r_sans
+            .rasterize_with_profile(22.0, StemDarkeningProfile::Sans)
+            .expect("sans hairline");
+
+        let mut r_serif = BoundedRasterizer::new();
+        r_serif.move_to(0.0, 0.25);
+        r_serif.line_to(8.0, 0.25);
+        r_serif.line_to(8.0, 0.75);
+        r_serif.line_to(0.0, 0.75);
+        r_serif.close();
+        let mask_serif = r_serif
+            .rasterize_with_profile(22.0, StemDarkeningProfile::Serif)
+            .expect("serif hairline");
+
+        assert!(mask_serif.alpha[0] > mask_sans.alpha[0]);
     }
 
     #[test]

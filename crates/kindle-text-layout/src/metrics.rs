@@ -6,17 +6,31 @@ use std::fmt;
 
 use crate::kinsoku::{is_cjk_breakable, is_combining_mark};
 
-/// Supplies horizontal advance width (in logical pixels) for a Unicode scalar
-/// at `font_size`. Consuming apps with `skrifa`/`ttf-parser` implement this
-/// trait (or wrap a closure with [`FnMeasurer`]) to drive exact font layout.
+/// Supplies horizontal advance width and optional pair kerning (in logical
+/// pixels) for Unicode scalars at `font_size`. Consuming apps with
+/// `skrifa`/`ttf-parser` implement this trait (or wrap a closure with
+/// [`FnMeasurer`]) to drive exact font layout.
 pub trait GlyphMeasurer {
     fn advance(&self, ch: char, font_size: f32) -> f32;
+
+    /// Horizontal pair kerning adjustment (in logical pixels, typically negative
+    /// for tight Latin pairs such as `AV` or `To`) between `left` and `right`.
+    /// Defaults to `0.0`.
+    #[inline]
+    fn kerning(&self, _left: char, _right: char, _font_size: f32) -> f32 {
+        0.0
+    }
 }
 
 impl<M: GlyphMeasurer + ?Sized> GlyphMeasurer for &M {
     #[inline]
     fn advance(&self, ch: char, font_size: f32) -> f32 {
         (**self).advance(ch, font_size)
+    }
+
+    #[inline]
+    fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
+        (**self).kerning(left, right, font_size)
     }
 }
 
@@ -65,6 +79,8 @@ impl GlyphMeasurer for EstimateMeasurer {
 
 const UNICODE_SET_COUNT: usize = 2048;
 const UNICODE_SET_MASK: usize = UNICODE_SET_COUNT - 1;
+const KERN_CACHE_COUNT: usize = 512;
+const KERN_CACHE_MASK: usize = KERN_CACHE_COUNT - 1;
 const EMPTY_CHAR_SENTINEL: u32 = u32::MAX;
 
 #[derive(Clone, Copy)]
@@ -93,11 +109,29 @@ impl CacheSet {
     };
 }
 
+#[derive(Clone, Copy)]
+struct KernEntry {
+    left: u32,
+    right: u32,
+    size_bits: u32,
+    kern: f32,
+}
+
+impl KernEntry {
+    const EMPTY: Self = Self {
+        left: EMPTY_CHAR_SENTINEL,
+        right: EMPTY_CHAR_SENTINEL,
+        size_bits: 0,
+        kern: 0.0,
+    };
+}
+
 struct GlyphCacheState {
     ascii_size_bits: u32,
     ascii_valid: [u64; 2],
     ascii: [f32; 128],
     table: Box<[CacheSet; UNICODE_SET_COUNT]>,
+    kern_table: Box<[KernEntry; KERN_CACHE_COUNT]>,
 }
 
 impl GlyphCacheState {
@@ -110,6 +144,10 @@ impl GlyphCacheState {
                 .into_boxed_slice()
                 .try_into()
                 .unwrap_or_else(|_| unreachable!()),
+            kern_table: vec![KernEntry::EMPTY; KERN_CACHE_COUNT]
+                .into_boxed_slice()
+                .try_into()
+                .unwrap_or_else(|_| unreachable!()),
         }
     }
 
@@ -117,6 +155,7 @@ impl GlyphCacheState {
         self.ascii_size_bits = u32::MAX;
         self.ascii_valid = [0; 2];
         self.table.fill(CacheSet::EMPTY);
+        self.kern_table.fill(KernEntry::EMPTY);
     }
 }
 
@@ -125,6 +164,14 @@ const fn unicode_cache_index(cp: u32, size_bits: u32) -> usize {
     let h_cp = cp.wrapping_mul(0x9E37_79B1) >> 21;
     let h_sz = size_bits.wrapping_mul(0x85EB_CA6B) >> 21;
     ((h_cp ^ h_sz) as usize) & UNICODE_SET_MASK
+}
+
+#[inline]
+const fn kern_cache_index(left: u32, right: u32, size_bits: u32) -> usize {
+    let h1 = left.wrapping_mul(0x9E37_79B1) >> 23;
+    let h2 = right.wrapping_mul(0x85EB_CA6B) >> 23;
+    let h3 = size_bits.wrapping_mul(0xC2B2_AE35) >> 23;
+    ((h1 ^ h2 ^ h3) as usize) & KERN_CACHE_MASK
 }
 
 /// Single-threaded O(1) caching adapter for any [`GlyphMeasurer`].
@@ -213,6 +260,27 @@ impl<M: GlyphMeasurer> GlyphMeasurer for CachedGlyphMeasurer<M> {
         };
         width
     }
+
+    #[inline]
+    fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
+        let lcp = left as u32;
+        let rcp = right as u32;
+        let size_bits = font_size.to_bits();
+        let idx = kern_cache_index(lcp, rcp, size_bits);
+        let mut state = self.cache.borrow_mut();
+        let entry = &mut state.kern_table[idx];
+        if entry.left == lcp && entry.right == rcp && entry.size_bits == size_bits {
+            return entry.kern;
+        }
+        let kern = self.inner.kerning(left, right, font_size);
+        *entry = KernEntry {
+            left: lcp,
+            right: rcp,
+            size_bits,
+            kern,
+        };
+        kern
+    }
 }
 
 #[cfg(test)]
@@ -244,6 +312,41 @@ mod tests {
             let base = EstimateMeasurer.advance(ch, font_size);
             base + ((ch as u32) % 17) as f32 * 0.01 * font_size
         }
+
+        fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
+            self.calls.set(self.calls.get() + 1);
+            if left == 'A' && right == 'V' {
+                -0.08 * font_size
+            } else {
+                0.0
+            }
+        }
+    }
+
+    #[test]
+    fn cached_measurer_forwards_and_caches_kerning() {
+        let cached = CachedGlyphMeasurer::new(CountingMeasurer::new());
+        let k1 = cached.kerning('A', 'V', 20.0);
+        assert!((k1 - (-1.6)).abs() < 1e-5);
+        assert_eq!(cached.inner().calls(), 1);
+
+        let k2 = cached.kerning('A', 'V', 20.0);
+        assert_eq!(k1.to_bits(), k2.to_bits());
+        assert_eq!(cached.inner().calls(), 1);
+
+        // Reference forwarding also delegates kerning.
+        let r = &cached;
+        assert_eq!(r.kerning('A', 'V', 20.0).to_bits(), k1.to_bits());
+        assert_eq!(cached.inner().calls(), 1);
+
+        // Different font size triggers a fresh lookup.
+        let k3 = cached.kerning('A', 'V', 30.0);
+        assert!((k3 - (-2.4)).abs() < 1e-5);
+        assert_eq!(cached.inner().calls(), 2);
+
+        cached.clear_cache();
+        let _ = cached.kerning('A', 'V', 20.0);
+        assert_eq!(cached.inner().calls(), 3);
     }
 
     #[test]

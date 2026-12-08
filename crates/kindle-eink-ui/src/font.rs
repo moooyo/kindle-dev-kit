@@ -9,6 +9,7 @@ use std::sync::Arc;
 use kindle_hw::{OversizePolicy, WeightedLru};
 use kindle_text_layout::GlyphMeasurer;
 
+use crate::raster::StemDarkeningProfile;
 use crate::types::FontFamily;
 
 #[cfg(feature = "skrifa-font")]
@@ -109,6 +110,25 @@ pub trait FontFaceEngine: Send + Sync {
     fn advance(&self, ch: char, px: f32) -> f32;
     fn metrics(&self, px: f32) -> FontMetrics;
     fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap>;
+
+    /// Horizontal pair kerning adjustment in pixels between `left` and `right`
+    /// at size `px` (typically negative for tight Latin pairs such as `AV`).
+    #[inline]
+    fn kerning(&self, _left: char, _right: char, _px: f32) -> f32 {
+        0.0
+    }
+
+    /// Rasterize a glyph using an explicit [`StemDarkeningProfile`] (e.g.
+    /// stronger stem darkening for Serif/Songti faces at small sizes).
+    #[inline]
+    fn rasterize_with_profile(
+        &self,
+        ch: char,
+        px: f32,
+        _profile: StemDarkeningProfile,
+    ) -> Option<GlyphBitmap> {
+        self.rasterize(ch, px)
+    }
 }
 
 /// Quantize a pixel size into Q12.4 fixed point (`1/16 px` resolution) for
@@ -168,7 +188,8 @@ impl GlyphAtlas {
             return Some(hit.clone());
         }
         self.misses = self.misses.saturating_add(1);
-        let bitmap = engine.rasterize(ch, (key.px_q4 as f32) / 16.0)?;
+        let profile = StemDarkeningProfile::from_is_serif(font_id == FontId::SERIF);
+        let bitmap = engine.rasterize_with_profile(ch, (key.px_q4 as f32) / 16.0, profile)?;
         let weight = bitmap.byte_weight();
         self.lru
             .insert(key, bitmap.clone(), weight, OversizePolicy::RemoveExisting);
@@ -544,7 +565,10 @@ mod skrifa_impl {
     use skrifa::outline::{
         DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, SmoothMode, Target,
     };
-    use skrifa::{FontRef, GlyphId, MetadataProvider};
+    use skrifa::raw::TableProvider;
+    use skrifa::raw::tables::gpos::{PairPos, PositionSubtables, ValueContext};
+    use skrifa::raw::tables::kern::SubtableKind;
+    use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
     use super::*;
 
@@ -651,6 +675,9 @@ mod skrifa_impl {
         unicode_glyphs: HashMap<char, Option<GlyphId>>,
         advances: HashMap<(u16, u32), f32>,
         metrics_by_size: HashMap<u16, FontMetrics>,
+        kern_pairs: HashMap<(u32, u32), i16>,
+        units_per_em: u16,
+        gpos_kern_lookups: Option<Vec<u16>>,
         hinter_px_q4: u16,
         hinter: Option<HintingInstance>,
         rasterizer: BoundedRasterizer,
@@ -663,6 +690,9 @@ mod skrifa_impl {
                 unicode_glyphs: HashMap::new(),
                 advances: HashMap::new(),
                 metrics_by_size: HashMap::new(),
+                kern_pairs: HashMap::new(),
+                units_per_em: 0,
+                gpos_kern_lookups: None,
                 hinter_px_q4: 0,
                 hinter: None,
                 rasterizer: BoundedRasterizer::new(),
@@ -708,6 +738,7 @@ mod skrifa_impl {
     pub struct SkrifaFace {
         backing: FontBacking,
         face_index: u32,
+        stem_profile: StemDarkeningProfile,
         cache: Mutex<SkrifaCache>,
     }
 
@@ -723,6 +754,7 @@ mod skrifa_impl {
             Ok(Self {
                 backing: FontBacking::Mmap(mmap),
                 face_index,
+                stem_profile: StemDarkeningProfile::Sans,
                 cache: Mutex::new(SkrifaCache::new()),
             })
         }
@@ -736,8 +768,16 @@ mod skrifa_impl {
             Ok(Self {
                 backing: FontBacking::Owned(bytes),
                 face_index,
+                stem_profile: StemDarkeningProfile::Sans,
                 cache: Mutex::new(SkrifaCache::new()),
             })
+        }
+
+        /// Override the default [`StemDarkeningProfile`] used when rasterizing
+        /// directly through [`FontFaceEngine::rasterize`].
+        pub fn with_stem_profile(mut self, profile: StemDarkeningProfile) -> Self {
+            self.stem_profile = profile;
+            self
         }
 
         #[inline]
@@ -805,57 +845,156 @@ mod skrifa_impl {
                 },
             }
         }
-    }
 
-    impl GlyphMeasurer for SkrifaFace {
-        #[inline]
-        fn advance(&self, ch: char, font_size: f32) -> f32 {
-            FontFaceEngine::advance(self, ch, font_size)
-        }
-    }
-
-    impl FontFaceEngine for SkrifaFace {
-        fn advance(&self, ch: char, px: f32) -> f32 {
-            if ch == '\r' || ch == '\n' {
-                return 0.0;
+        fn ensure_units_per_em(font: &FontRef<'_>, cache: &mut SkrifaCache) -> u16 {
+            if cache.units_per_em == 0 {
+                cache.units_per_em = font.head().map(|h| h.units_per_em()).unwrap_or(1000).max(1);
             }
-            let Some(font) = self.font_ref() else {
-                return FontFaceEngine::advance(&FallbackFont, ch, px);
-            };
-            let Ok(mut cache) = self.cache.lock() else {
-                return FontFaceEngine::advance(&FallbackFont, ch, px);
-            };
-            Self::lookup_advance(&font, &mut cache, ch, px)
+            cache.units_per_em
         }
 
-        fn metrics(&self, px: f32) -> FontMetrics {
-            let px_q4 = quantize_px_q4(px);
-            let Some(font) = self.font_ref() else {
-                return FontMetrics::fallback_for_px(px);
-            };
-            let Ok(mut cache) = self.cache.lock() else {
-                return FontMetrics::fallback_for_px(px);
-            };
-            if let Some(&cached) = cache.metrics_by_size.get(&px_q4) {
-                return cached;
+        fn ensure_gpos_kern_lookups<'a>(
+            font: &FontRef<'_>,
+            cache: &'a mut SkrifaCache,
+        ) -> &'a [u16] {
+            if cache.gpos_kern_lookups.is_none() {
+                let mut indices = Vec::new();
+                if let Ok(gpos) = font.gpos()
+                    && let Ok(flist) = gpos.feature_list()
+                {
+                    let kern_tag = Tag::new(b"kern");
+                    for rec in flist.feature_records() {
+                        if rec.feature_tag() != kern_tag {
+                            continue;
+                        }
+                        if let Ok(feat) = rec.feature(flist.offset_data()) {
+                            for raw_idx in feat.lookup_list_indices() {
+                                let idx = raw_idx.get();
+                                if !indices.contains(&idx) {
+                                    indices.push(idx);
+                                }
+                            }
+                        }
+                    }
+                }
+                cache.gpos_kern_lookups = Some(indices);
             }
-            let size_f = (px_q4 as f32) / 16.0;
-            let m = font.metrics(Size::new(size_f), LocationRef::default());
-            let ascent = m.ascent.max(size_f * 0.7);
-            let descent = (-m.descent).max(0.0);
-            let line_height = (ascent + descent + m.leading.max(0.0)).max(size_f * 1.2);
-            let out = FontMetrics {
-                ascent,
-                descent,
-                line_height,
-            };
-            if cache.metrics_by_size.len() < 128 {
-                cache.metrics_by_size.insert(px_q4, out);
-            }
-            out
+            cache.gpos_kern_lookups.as_deref().unwrap_or(&[])
         }
 
-        fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
+        fn query_gpos_kern_fu(
+            font: &FontRef<'_>,
+            lookups: &[u16],
+            left: GlyphId,
+            right: GlyphId,
+        ) -> Option<i16> {
+            if lookups.is_empty() {
+                return None;
+            }
+            let gpos = font.gpos().ok()?;
+            let list = gpos.lookup_list().ok()?;
+            let ctx = ValueContext::default();
+            for &lookup_idx in lookups {
+                let Ok(lookup) = list.lookups().get(lookup_idx as usize) else {
+                    continue;
+                };
+                let Ok(PositionSubtables::Pair(subtables)) = lookup.subtables() else {
+                    continue;
+                };
+                for subtable in subtables.iter().flatten() {
+                    match subtable {
+                        PairPos::Format1(f1) => {
+                            let Ok(cov) = f1.coverage() else { continue };
+                            let Some(cov_idx) = cov.get(left) else { continue };
+                            let Ok(pair_set) = f1.pair_sets().get(cov_idx as usize) else {
+                                continue;
+                            };
+                            for rec in pair_set.pair_value_records().iter().flatten() {
+                                if GlyphId::from(rec.second_glyph()) == right {
+                                    if let Some(x_adv) = rec.value_record1().x_advance() {
+                                        return Some(x_adv);
+                                    }
+                                    return Some(0);
+                                }
+                            }
+                        }
+                        PairPos::Format2(f2) => {
+                            let Ok(cov) = f2.coverage() else { continue };
+                            if cov.get(left).is_none() {
+                                continue;
+                            }
+                            let Ok(cd1) = f2.class_def1() else { continue };
+                            let Ok(cd2) = f2.class_def2() else { continue };
+                            let c1 = cd1.get(left);
+                            let c2 = cd2.get(right);
+                            if let Ok(vals) = f2.values(c1, c2, &ctx)
+                                && vals[0].x_advance != 0
+                            {
+                                return Some(vals[0].x_advance);
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+
+        fn query_legacy_kern_fu(font: &FontRef<'_>, left: GlyphId, right: GlyphId) -> Option<i16> {
+            let kern = font.kern().ok()?;
+            for sub in kern.subtables().flatten() {
+                if sub.is_vertical() || sub.is_cross_stream() {
+                    continue;
+                }
+                let val = match sub.kind() {
+                    Ok(SubtableKind::Format0(s)) => s.kerning(left, right),
+                    Ok(SubtableKind::Format2(s)) => s.kerning(left, right),
+                    Ok(SubtableKind::Format3(s)) => s.kerning(left, right),
+                    _ => None,
+                };
+                if let Some(fu) = val {
+                    return Some(fu.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16);
+                }
+            }
+            None
+        }
+
+        fn lookup_kerning_fu(
+            font: &FontRef<'_>,
+            cache: &mut SkrifaCache,
+            left: char,
+            right: char,
+        ) -> i16 {
+            let Some(lgid) = Self::lookup_glyph_id(font, cache, left) else {
+                return 0;
+            };
+            let Some(rgid) = Self::lookup_glyph_id(font, cache, right) else {
+                return 0;
+            };
+            let key = (lgid.to_u32(), rgid.to_u32());
+            if let Some(&fu) = cache.kern_pairs.get(&key) {
+                return fu;
+            }
+            let lookups_len = Self::ensure_gpos_kern_lookups(font, cache).len();
+            let fu = if lookups_len > 0 {
+                let lookups = cache.gpos_kern_lookups.as_deref().unwrap_or(&[]);
+                Self::query_gpos_kern_fu(font, lookups, lgid, rgid)
+                    .or_else(|| Self::query_legacy_kern_fu(font, lgid, rgid))
+                    .unwrap_or(0)
+            } else {
+                Self::query_legacy_kern_fu(font, lgid, rgid).unwrap_or(0)
+            };
+            if cache.kern_pairs.len() < 4096 {
+                cache.kern_pairs.insert(key, fu);
+            }
+            fu
+        }
+
+        fn rasterize_internal(
+            &self,
+            ch: char,
+            px: f32,
+            profile: StemDarkeningProfile,
+        ) -> Option<GlyphBitmap> {
             let font = self.font_ref()?;
             let mut cache = self.cache.lock().ok()?;
             let px_q4 = quantize_px_q4(px);
@@ -913,7 +1052,10 @@ mod skrifa_impl {
 
             let adjusted = draw_result.ok()?;
             let final_advance = adjusted.advance_width.unwrap_or(advance_x);
-            let mask = cache_ref.rasterizer.rasterize(px_f).ok()?;
+            let mask = cache_ref
+                .rasterizer
+                .rasterize_with_profile(px_f, profile)
+                .ok()?;
             let width = u16::try_from(mask.width).ok()?;
             let height = u16::try_from(mask.height).ok()?;
             let bearing_x = i16::try_from(mask.left).unwrap_or(0);
@@ -927,6 +1069,97 @@ mod skrifa_impl {
                 advance_x: final_advance,
                 alpha: Arc::from(mask.alpha),
             })
+        }
+    }
+
+    impl GlyphMeasurer for SkrifaFace {
+        #[inline]
+        fn advance(&self, ch: char, font_size: f32) -> f32 {
+            FontFaceEngine::advance(self, ch, font_size)
+        }
+
+        #[inline]
+        fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
+            FontFaceEngine::kerning(self, left, right, font_size)
+        }
+    }
+
+    impl FontFaceEngine for SkrifaFace {
+        fn advance(&self, ch: char, px: f32) -> f32 {
+            if ch == '\r' || ch == '\n' {
+                return 0.0;
+            }
+            let Some(font) = self.font_ref() else {
+                return FontFaceEngine::advance(&FallbackFont, ch, px);
+            };
+            let Ok(mut cache) = self.cache.lock() else {
+                return FontFaceEngine::advance(&FallbackFont, ch, px);
+            };
+            Self::lookup_advance(&font, &mut cache, ch, px)
+        }
+
+        fn kerning(&self, left: char, right: char, px: f32) -> f32 {
+            // Fast short-circuit for CJK ideograph pairs which do not carry kerning.
+            let lcp = left as u32;
+            let rcp = right as u32;
+            if (0x4E00..=0x9FFF).contains(&lcp) && (0x4E00..=0x9FFF).contains(&rcp) {
+                return 0.0;
+            }
+            if !px.is_finite() || px <= 0.0 {
+                return 0.0;
+            }
+            let Some(font) = self.font_ref() else {
+                return 0.0;
+            };
+            let Ok(mut cache) = self.cache.lock() else {
+                return 0.0;
+            };
+            let fu = Self::lookup_kerning_fu(&font, &mut cache, left, right);
+            if fu == 0 {
+                return 0.0;
+            }
+            let upem = Self::ensure_units_per_em(&font, &mut cache);
+            (f32::from(fu)) * (px / f32::from(upem))
+        }
+
+        fn metrics(&self, px: f32) -> FontMetrics {
+            let px_q4 = quantize_px_q4(px);
+            let Some(font) = self.font_ref() else {
+                return FontMetrics::fallback_for_px(px);
+            };
+            let Ok(mut cache) = self.cache.lock() else {
+                return FontMetrics::fallback_for_px(px);
+            };
+            if let Some(&cached) = cache.metrics_by_size.get(&px_q4) {
+                return cached;
+            }
+            let size_f = (px_q4 as f32) / 16.0;
+            let m = font.metrics(Size::new(size_f), LocationRef::default());
+            let ascent = m.ascent.max(size_f * 0.7);
+            let descent = (-m.descent).max(0.0);
+            let line_height = (ascent + descent + m.leading.max(0.0)).max(size_f * 1.2);
+            let out = FontMetrics {
+                ascent,
+                descent,
+                line_height,
+            };
+            if cache.metrics_by_size.len() < 128 {
+                cache.metrics_by_size.insert(px_q4, out);
+            }
+            out
+        }
+
+        fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
+            self.rasterize_internal(ch, px, self.stem_profile)
+        }
+
+        fn rasterize_with_profile(
+            &self,
+            ch: char,
+            px: f32,
+            profile: StemDarkeningProfile,
+        ) -> Option<GlyphBitmap> {
+            self.rasterize_internal(ch, px, profile)
         }
     }
 }
@@ -981,7 +1214,7 @@ impl FontRegistry {
 
     #[cfg(feature = "skrifa-font")]
     pub fn load_serif_file(&mut self, path: impl AsRef<Path>) -> Result<(), FontError> {
-        let face = SkrifaFace::from_file(path, 0)?;
+        let face = SkrifaFace::from_file(path, 0)?.with_stem_profile(StemDarkeningProfile::Serif);
         self.set_serif(Arc::new(face));
         Ok(())
     }
@@ -1004,6 +1237,13 @@ impl FontRegistry {
             return adv;
         }
         face.advance(ch, px)
+    }
+
+    /// Horizontal pair kerning adjustment in physical pixels between `left` and
+    /// `right` at pixel size `px`.
+    #[inline]
+    pub fn kerning(&self, family: FontFamily, px: f32, left: char, right: char) -> f32 {
+        self.face(family).1.kerning(left, right, px)
     }
 
     #[inline]
@@ -1140,5 +1380,23 @@ mod tests {
         let small = face.rasterize('中', 20.0).expect("20px");
         let large = face.rasterize('中', 44.0).expect("44px");
         assert!(large.height > small.height);
+
+        // Verify kerning query is finite & safe (even on subsetted CJK fonts).
+        assert!(FontFaceEngine::kerning(&face, 'A', 'V', 24.0).is_finite());
+        assert_eq!(FontFaceEngine::kerning(&face, '中', '文', 24.0), 0.0);
+
+        // Verify Serif stem darkening produces >= total alpha coverage than Sans at small sizes.
+        let sans_bmp = face
+            .rasterize_with_profile('中', 20.0, StemDarkeningProfile::Sans)
+            .expect("sans 20px");
+        let serif_bmp = face
+            .rasterize_with_profile('中', 20.0, StemDarkeningProfile::Serif)
+            .expect("serif 20px");
+        let sans_sum: u64 = sans_bmp.alpha.iter().map(|&a| u64::from(a)).sum();
+        let serif_sum: u64 = serif_bmp.alpha.iter().map(|&a| u64::from(a)).sum();
+        assert!(
+            serif_sum >= sans_sum,
+            "expected Serif stem darkening sum ({serif_sum}) >= Sans ({sans_sum})"
+        );
     }
 }
