@@ -430,6 +430,7 @@ mod linux_fb {
         file: File,
         ptr: *mut u8,
         map_len: usize,
+        shadow: Vec<u8>,
         obs: NativeFramebufferObservation,
         rotation: Rotation,
         scale_factor: u32,
@@ -478,6 +479,7 @@ mod linux_fb {
                 file,
                 ptr: mapped.cast::<u8>(),
                 map_len,
+                shadow: vec![0u8; map_len],
                 obs,
                 rotation: Rotation::from_fb_rotate(obs.rotation),
                 scale_factor: scale_factor.max(1),
@@ -699,10 +701,8 @@ mod linux_fb {
         }
 
         fn surface_mut(&mut self) -> PhysicalSurface<'_> {
-            // SAFETY: Mutable borrow of `self` grants exclusive access to mapped fb slice.
-            let slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.map_len) };
             PhysicalSurface::new(
-                slice,
+                &mut self.shadow,
                 self.obs.xres,
                 self.obs.yres,
                 self.obs.line_length as usize,
@@ -720,6 +720,28 @@ mod linux_fb {
                     .filter(|r| r.width > 0 && r.height > 0)
                     .collect()
             };
+            let stride = self.obs.line_length as usize;
+            // SAFETY: Mutable borrow of `self` grants exclusive access to the mapped `/dev/fb0` slice.
+            let fb_slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.map_len) };
+            for fb_rect in &rects {
+                let fx0 = fb_rect.x.max(0) as usize;
+                let fy0 = fb_rect.y.max(0) as usize;
+                let fw = fb_rect.width as usize;
+                let fh = fb_rect.height as usize;
+                if fx0 == 0 && fw == stride && (fy0 + fh) * stride <= self.map_len {
+                    let start = fy0 * stride;
+                    let end = (fy0 + fh) * stride;
+                    fb_slice[start..end].copy_from_slice(&self.shadow[start..end]);
+                } else {
+                    for row in fy0..(fy0 + fh) {
+                        let off = row * stride + fx0;
+                        let end = off + fw;
+                        if end <= self.map_len {
+                            fb_slice[off..end].copy_from_slice(&self.shadow[off..end]);
+                        }
+                    }
+                }
+            }
             let fd = self.file.as_raw_fd();
             let obs = self.obs;
             let rotation = self.rotation;

@@ -287,18 +287,19 @@ impl<'a> PhysicalSurface<'a> {
         let encoded = encode_native_gray(color.luma(), self.inverted_gray8);
 
         if r <= 0 {
-            if self.rotation == Rotation::Deg0 {
-                let x0 = vis.x as usize;
-                let x1 = vis.right() as usize;
-                for y in vis.y..vis.bottom() {
-                    let row = (y as usize) * self.stride;
-                    self.buf[row + x0..row + x1].fill(encoded);
-                }
+            let fb_rect = self.map_rect_to_fb(vis.to_physical_rect());
+            let fx0 = fb_rect.x as usize;
+            let fx1 = fx0 + fb_rect.width as usize;
+            let fy0 = fb_rect.y as usize;
+            let fy1 = fy0 + fb_rect.height as usize;
+            if fx0 == 0 && fx1 == self.stride && fy1 > fy0 {
+                let start = fy0 * self.stride;
+                let end = fy1 * self.stride;
+                self.buf[start..end].fill(encoded);
             } else {
-                for y in vis.y..vis.bottom() {
-                    for x in vis.x..vis.right() {
-                        self.put_luma(x, y, color.luma());
-                    }
+                for fy in fy0..fy1 {
+                    let row = fy * self.stride;
+                    self.buf[row + fx0..row + fx1].fill(encoded);
                 }
             }
             return;
