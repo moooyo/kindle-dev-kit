@@ -6,12 +6,13 @@ use std::collections::VecDeque;
 use std::io;
 use std::time::Instant;
 
+use kindle_hw::refresh::PhysicalRect;
 use kindle_hw::refresh_policy::{
     RefreshKind, RefreshPolicyConfig, RefreshPreset, RefreshReason, RefreshScheduler,
 };
 
 use crate::arena::{FrameArena, Ui};
-use crate::diff::{DamagePlan, TileDiffer};
+use crate::diff::{DamagePlan, DamageRegion, TileDiffer, rects_overlap};
 use crate::display_list::DisplayList;
 use crate::font::FontRegistry;
 use crate::input::{Gesture, GestureRecognizer, TouchEvent};
@@ -94,6 +95,11 @@ pub trait DisplayBackend {
     fn geometry(&self) -> SurfaceGeometry;
     fn surface_mut(&mut self) -> PhysicalSurface<'_>;
     fn present(&mut self, plan: &DamagePlan) -> io::Result<()>;
+    /// Submit a single pre-rasterized physical region directly to the EPDC
+    /// (used by low-latency overlays such as the Scribe EMR ink fast path).
+    fn present_direct_region(&mut self, _region: &crate::diff::DamageRegion) -> io::Result<()> {
+        Ok(())
+    }
     fn wait_for_complete(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -101,6 +107,148 @@ pub trait DisplayBackend {
     fn set_rotation(&mut self, _rotation: Rotation) {}
     /// Update hardware grayscale polarity (`Y8` vs `Y8INV`) when signaled by supervisor.
     fn set_inverted_gray8(&mut self, _inverted: bool) {}
+}
+
+/// Fixed capacity of concurrent in-flight EPDC updates tracked by [`InFlightTracker`].
+pub const MAX_IN_FLIGHT_UPDATES: usize = 8;
+
+/// Single submitted EPDC framebuffer update awaiting completion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InFlightUpdate {
+    pub marker: u32,
+    pub rect: PhysicalRect,
+}
+
+/// Spatial collision tracker for concurrent EPDC framebuffer updates.
+///
+/// Tracks up to [`MAX_IN_FLIGHT_UPDATES`] active `(marker, fb_rect)` pairs in
+/// FIFO submission order so `present()` waits only on markers whose framebuffer
+/// rectangles overlap an incoming update, allowing disjoint regions (e.g., a
+/// fast `DU` button press and a `GC16` thumbnail) to execute concurrently.
+#[derive(Clone, Debug, Default)]
+pub struct InFlightTracker {
+    slots: [Option<InFlightUpdate>; MAX_IN_FLIGHT_UPDATES],
+    len: usize,
+}
+
+impl InFlightTracker {
+    pub const fn new() -> Self {
+        Self {
+            slots: [None; MAX_IN_FLIGHT_UPDATES],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub const fn is_full(&self) -> bool {
+        self.len == MAX_IN_FLIGHT_UPDATES
+    }
+
+    /// Iterate over all currently tracked in-flight updates in submission order.
+    pub fn active(&self) -> impl Iterator<Item = InFlightUpdate> + '_ {
+        self.slots[..self.len].iter().flatten().copied()
+    }
+
+    /// Iterate over markers of in-flight updates whose rectangle overlaps `rect`.
+    pub fn overlapping_markers(&self, rect: PhysicalRect) -> impl Iterator<Item = u32> + '_ {
+        self.slots[..self.len]
+            .iter()
+            .flatten()
+            .filter(move |entry| rects_overlap(entry.rect, rect))
+            .map(|entry| entry.marker)
+    }
+
+    /// Snapshot overlapping markers into a fixed stack buffer (zero allocation).
+    pub fn collect_overlapping(&self, rect: PhysicalRect) -> ([u32; MAX_IN_FLIGHT_UPDATES], usize) {
+        let mut out = [0u32; MAX_IN_FLIGHT_UPDATES];
+        let mut count = 0usize;
+        for marker in self.overlapping_markers(rect) {
+            out[count] = marker;
+            count += 1;
+        }
+        (out, count)
+    }
+
+    /// Wait for every in-flight update whose rectangle overlaps `rect`, marking
+    /// each waited marker completed on success.
+    pub fn wait_for_overlapping<E>(
+        &mut self,
+        rect: PhysicalRect,
+        mut wait: impl FnMut(u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let (markers, count) = self.collect_overlapping(rect);
+        for &marker in &markers[..count] {
+            wait(marker)?;
+            self.mark_completed(marker);
+        }
+        Ok(())
+    }
+
+    /// Wait for all currently tracked in-flight updates in FIFO order.
+    pub fn wait_all<E>(&mut self, mut wait: impl FnMut(u32) -> Result<(), E>) -> Result<(), E> {
+        while self.len > 0 {
+            let marker = self.slots[0].expect("active in-flight slot").marker;
+            wait(marker)?;
+            self.remove_at(0);
+        }
+        Ok(())
+    }
+
+    /// Record a newly submitted `(marker, rect)` update. If all
+    /// [`MAX_IN_FLIGHT_UPDATES`] slots are occupied, the oldest slot is evicted
+    /// via `on_evict(oldest_marker)` before inserting the new entry.
+    pub fn record<E>(
+        &mut self,
+        marker: u32,
+        rect: PhysicalRect,
+        on_evict: impl FnOnce(u32) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if self.len == MAX_IN_FLIGHT_UPDATES {
+            if let Some(oldest) = self.slots[0] {
+                on_evict(oldest.marker)?;
+            }
+            self.remove_at(0);
+        }
+        self.slots[self.len] = Some(InFlightUpdate { marker, rect });
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Remove `marker` from the active set once confirmed completed.
+    pub fn mark_completed(&mut self, marker: u32) -> bool {
+        for idx in 0..self.len {
+            if self.slots[idx].is_some_and(|entry| entry.marker == marker) {
+                self.remove_at(idx);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Clear all tracked in-flight entries.
+    pub fn clear(&mut self) {
+        self.slots = [None; MAX_IN_FLIGHT_UPDATES];
+        self.len = 0;
+    }
+
+    fn remove_at(&mut self, idx: usize) {
+        debug_assert!(idx < self.len);
+        for i in idx..(self.len - 1) {
+            self.slots[i] = self.slots[i + 1];
+        }
+        self.len -= 1;
+        self.slots[self.len] = None;
+    }
 }
 
 /// Complete single-threaded Kindle E-ink UI runtime owning the reusable frame
@@ -423,7 +571,7 @@ mod linux_fb {
     use kindle_hw::epdc::{
         EpdcAbi, NativeFramebufferObservation, UpdateMarkers, probe_native_framebuffer,
     };
-    use kindle_hw::refresh::{PhysicalRect, RefreshWaveform};
+    use kindle_hw::refresh::RefreshWaveform;
 
     use super::*;
     use crate::types::SurfaceClass;
@@ -440,6 +588,7 @@ mod linux_fb {
         abi: Option<EpdcAbi>,
         night_mode_hw: bool,
         markers: UpdateMarkers,
+        in_flight: InFlightTracker,
     }
 
     impl KindleFbBackend {
@@ -489,6 +638,7 @@ mod linux_fb {
                 abi: None,
                 night_mode_hw: false,
                 markers: UpdateMarkers::default(),
+                in_flight: InFlightTracker::new(),
             })
         }
 
@@ -504,6 +654,87 @@ mod linux_fb {
             self.rotation = rotation;
         }
 
+        fn wait_marker_ioctl(fd: libc::c_int, marker: u32) -> io::Result<()> {
+            loop {
+                let mut data = UpdateMarkerData {
+                    update_marker: marker,
+                    collision_test: 0,
+                };
+                // SAFETY: Valid `UpdateMarkerData` buffer for wait ioctl.
+                let rc = unsafe {
+                    libc::ioctl(fd, MXCFB_WAIT_FOR_UPDATE_COMPLETE as _, &mut data as *mut _)
+                };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(());
+            }
+        }
+
+        fn copy_shadow_rect_to_fb(&mut self, fb_rect: PhysicalRect) {
+            let stride = self.obs.line_length as usize;
+            // SAFETY: Mutable borrow of `self` grants exclusive access to the mapped `/dev/fb0` slice.
+            let fb_slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.map_len) };
+            let fx0 = fb_rect.x.max(0) as usize;
+            let fy0 = fb_rect.y.max(0) as usize;
+            let fw = fb_rect.width as usize;
+            let fh = fb_rect.height as usize;
+            if fx0 == 0 && fw == stride && (fy0 + fh) * stride <= self.map_len {
+                let start = fy0 * stride;
+                let end = (fy0 + fh) * stride;
+                fb_slice[start..end].copy_from_slice(&self.shadow[start..end]);
+            } else {
+                for row in fy0..(fy0 + fh) {
+                    let off = row * stride + fx0;
+                    let end = off + fw;
+                    if end <= self.map_len {
+                        fb_slice[off..end].copy_from_slice(&self.shadow[off..end]);
+                    }
+                }
+            }
+        }
+
+        fn present_region(&mut self, region: &DamageRegion) -> io::Result<()> {
+            let fb_rect = {
+                let surface = self.surface_mut();
+                surface.map_rect_to_fb(region.rect)
+            };
+            if fb_rect.width == 0 || fb_rect.height == 0 {
+                return Ok(());
+            }
+
+            let fd = self.file.as_raw_fd();
+            // Wait ONLY for overlapping in-flight updates before copying shadow -> fb0.
+            self.in_flight
+                .wait_for_overlapping(fb_rect, |marker| Self::wait_marker_ioctl(fd, marker))?;
+
+            self.copy_shadow_rect_to_fb(fb_rect);
+
+            let obs = self.obs;
+            let rotation = self.rotation;
+            let night_mode_hw = self.night_mode_hw;
+            let abi_slot = &mut self.abi;
+            let marker = self.markers.submit_checked(|marker| {
+                Self::send_update_ioctl(
+                    fd,
+                    abi_slot,
+                    obs,
+                    rotation,
+                    night_mode_hw,
+                    fb_rect,
+                    region,
+                    marker,
+                )
+            })?;
+
+            self.in_flight
+                .record(marker, fb_rect, |evicted| Self::wait_marker_ioctl(fd, evicted))
+        }
+
         #[allow(clippy::too_many_arguments)]
         fn send_update_ioctl(
             fd: libc::c_int,
@@ -512,7 +743,7 @@ mod linux_fb {
             rotation: Rotation,
             night_mode_hw: bool,
             fb_rect: PhysicalRect,
-            plan: &DamagePlan,
+            region: &DamageRegion,
             marker: u32,
         ) -> io::Result<()> {
             let update_region = UpdateRect {
@@ -521,7 +752,7 @@ mod linux_fb {
                 width: fb_rect.width,
                 height: fb_rect.height,
             };
-            let update_mode = if plan.flashing {
+            let update_mode = if region.flashing {
                 UPDATE_MODE_FULL
             } else {
                 UPDATE_MODE_PARTIAL
@@ -536,7 +767,7 @@ mod linux_fb {
                     night_mode_hw,
                     update_region,
                     update_mode,
-                    plan,
+                    region,
                     marker,
                 );
             }
@@ -551,7 +782,7 @@ mod linux_fb {
                     night_mode_hw,
                     update_region,
                     update_mode,
-                    plan,
+                    region,
                     marker,
                 ) {
                     Ok(()) => {
@@ -584,16 +815,18 @@ mod linux_fb {
             night_mode_hw: bool,
             update_region: UpdateRect,
             update_mode: u32,
-            plan: &DamagePlan,
+            region: &DamageRegion,
             marker: u32,
         ) -> io::Result<()> {
-            let waveform_mode = abi.resolve_waveform(plan.waveform, night_mode_hw);
+            let waveform_mode = abi.resolve_waveform(region.waveform, night_mode_hw);
             let mut flags = 0u32;
-            if plan.max_class == SurfaceClass::Binary && plan.waveform == RefreshWaveform::Du {
+            if region.class == SurfaceClass::Binary
+                && matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2)
+            {
                 flags |= EPDC_FLAG_FORCE_MONOCHROME;
             }
             if abi == EpdcAbi::Mtk
-                && plan.max_class != SurfaceClass::Binary
+                && region.class != SurfaceClass::Binary
                 && obs.supports_hardware_y4()
             {
                 flags |= MTK_EPDC_FLAG_USE_DITHERING_Y4;
@@ -602,7 +835,7 @@ mod linux_fb {
             let rc = match abi {
                 EpdcAbi::Mtk => {
                     let mut swipe_data = SwipeData::default();
-                    if let Some(dir) = plan.animation {
+                    if let Some(dir) = region.animation {
                         let rot_dir = dir.rotated(rotation.degrees());
                         flags |= MTK_EPDC_FLAG_ENABLE_SWIPE;
                         swipe_data = SwipeData {
@@ -715,85 +948,20 @@ mod linux_fb {
         }
 
         fn present(&mut self, plan: &DamagePlan) -> io::Result<()> {
-            let mut fb_rects = [PhysicalRect {
-                x: 0,
-                y: 0,
-                width: 0,
-                height: 0,
-            }; crate::diff::MAX_DAMAGE_RECTS];
-            let mut fb_rect_count = 0usize;
-            {
-                let surface = self.surface_mut();
-                for r in plan.active_rects() {
-                    let mapped = surface.map_rect_to_fb(*r);
-                    if mapped.width > 0 && mapped.height > 0 && fb_rect_count < fb_rects.len() {
-                        fb_rects[fb_rect_count] = mapped;
-                        fb_rect_count += 1;
-                    }
-                }
-            }
-            let rects = &fb_rects[..fb_rect_count];
-            let stride = self.obs.line_length as usize;
-            // SAFETY: Mutable borrow of `self` grants exclusive access to the mapped `/dev/fb0` slice.
-            let fb_slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.map_len) };
-            for fb_rect in rects {
-                let fx0 = fb_rect.x.max(0) as usize;
-                let fy0 = fb_rect.y.max(0) as usize;
-                let fw = fb_rect.width as usize;
-                let fh = fb_rect.height as usize;
-                if fx0 == 0 && fw == stride && (fy0 + fh) * stride <= self.map_len {
-                    let start = fy0 * stride;
-                    let end = (fy0 + fh) * stride;
-                    fb_slice[start..end].copy_from_slice(&self.shadow[start..end]);
-                } else {
-                    for row in fy0..(fy0 + fh) {
-                        let off = row * stride + fx0;
-                        let end = off + fw;
-                        if end <= self.map_len {
-                            fb_slice[off..end].copy_from_slice(&self.shadow[off..end]);
-                        }
-                    }
-                }
-            }
-            let fd = self.file.as_raw_fd();
-            let obs = self.obs;
-            let rotation = self.rotation;
-            let night_mode_hw = self.night_mode_hw;
-            let abi_slot = &mut self.abi;
-            for &fb_rect in rects {
-                self.markers.submit(|marker| {
-                    Self::send_update_ioctl(
-                        fd,
-                        abi_slot,
-                        obs,
-                        rotation,
-                        night_mode_hw,
-                        fb_rect,
-                        plan,
-                        marker,
-                    )
-                })?;
+            for region in plan.active_regions() {
+                self.present_region(region)?;
             }
             Ok(())
         }
 
+        fn present_direct_region(&mut self, region: &DamageRegion) -> io::Result<()> {
+            self.present_region(region)
+        }
+
         fn wait_for_complete(&mut self) -> io::Result<()> {
             let fd = self.file.as_raw_fd();
-            self.markers.wait_for_last_submitted(|marker| {
-                let mut data = UpdateMarkerData {
-                    update_marker: marker,
-                    collision_test: 0,
-                };
-                // SAFETY: Valid `UpdateMarkerData` buffer for wait ioctl.
-                let rc = unsafe {
-                    libc::ioctl(fd, MXCFB_WAIT_FOR_UPDATE_COMPLETE as _, &mut data as *mut _)
-                };
-                if rc < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(())
-                }
-            })
+            self.in_flight
+                .wait_all(|marker| Self::wait_marker_ioctl(fd, marker))
         }
 
         fn set_rotation(&mut self, rotation: Rotation) {
@@ -808,3 +976,157 @@ mod linux_fb {
 
 #[cfg(target_os = "linux")]
 pub use linux_fb::KindleFbBackend;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> PhysicalRect {
+        PhysicalRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn in_flight_tracker_allows_disjoint_concurrent_submits_with_zero_waits() {
+        let mut tracker = InFlightTracker::new();
+        assert!(tracker.is_empty());
+
+        let r1 = rect(0, 0, 200, 100);
+        let r2 = rect(400, 400, 300, 300);
+        let r3 = rect(900, 0, 200, 200);
+        let adjacent_to_r3 = rect(1100, 0, 100, 200);
+
+        let mut waits: Vec<u32> = Vec::new();
+        tracker
+            .record(1, r1, |_| -> Result<(), ()> { panic!("unexpected evict") })
+            .unwrap();
+        tracker
+            .wait_for_overlapping(r2, |m| -> Result<(), ()> {
+                waits.push(m);
+                Ok(())
+            })
+            .unwrap();
+        assert!(waits.is_empty(), "disjoint r2 must not wait on r1");
+        tracker
+            .record(2, r2, |_| -> Result<(), ()> { panic!("unexpected evict") })
+            .unwrap();
+
+        tracker
+            .wait_for_overlapping(r3, |m| -> Result<(), ()> {
+                waits.push(m);
+                Ok(())
+            })
+            .unwrap();
+        assert!(waits.is_empty(), "disjoint r3 must not wait on r1/r2");
+        tracker
+            .record(3, r3, |_| -> Result<(), ()> { panic!("unexpected evict") })
+            .unwrap();
+        assert_eq!(tracker.len(), 3);
+
+        // Edge-touching rectangle must NOT be treated as overlapping.
+        tracker
+            .wait_for_overlapping(adjacent_to_r3, |m| -> Result<(), ()> {
+                waits.push(m);
+                Ok(())
+            })
+            .unwrap();
+        assert!(waits.is_empty(), "edge-touching rect must not wait");
+
+        // Incoming rect overlapping r1 and r2 (but NOT r3) waits ONLY on [1, 2].
+        let overlaps_1_2 = rect(150, 50, 300, 400);
+        let preview: Vec<u32> = tracker.overlapping_markers(overlaps_1_2).collect();
+        assert_eq!(preview, vec![1, 2]);
+
+        tracker
+            .wait_for_overlapping(overlaps_1_2, |m| -> Result<(), ()> {
+                waits.push(m);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(waits, vec![1, 2]);
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(
+            tracker.active().collect::<Vec<_>>(),
+            vec![InFlightUpdate {
+                marker: 3,
+                rect: r3,
+            }]
+        );
+    }
+
+    #[test]
+    fn in_flight_tracker_evicts_oldest_when_full_and_wait_all_drains_fifo() {
+        let mut tracker = InFlightTracker::new();
+        let mut evicted: Vec<u32> = Vec::new();
+
+        for i in 1..=(MAX_IN_FLIGHT_UPDATES as u32) {
+            let r = rect((i as i32) * 100, 0, 64, 64);
+            tracker
+                .record(i, r, |old| -> Result<(), ()> {
+                    evicted.push(old);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert!(tracker.is_full());
+        assert!(evicted.is_empty());
+
+        // 9th and 10th inserts evict markers 1 and 2 in FIFO order.
+        tracker
+            .record(9, rect(1200, 0, 64, 64), |old| -> Result<(), ()> {
+                evicted.push(old);
+                Ok(())
+            })
+            .unwrap();
+        tracker
+            .record(10, rect(1300, 0, 64, 64), |old| -> Result<(), ()> {
+                evicted.push(old);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(evicted, vec![1, 2]);
+        assert_eq!(tracker.len(), MAX_IN_FLIGHT_UPDATES);
+
+        // Explicitly completing marker 5 removes it cleanly.
+        assert!(tracker.mark_completed(5));
+        assert!(!tracker.mark_completed(5));
+        assert_eq!(tracker.len(), MAX_IN_FLIGHT_UPDATES - 1);
+
+        // wait_all drains remaining markers in FIFO submission order.
+        let mut drained = Vec::new();
+        tracker
+            .wait_all(|m| -> Result<(), ()> {
+                drained.push(m);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(drained, vec![3, 4, 6, 7, 8, 9, 10]);
+        assert!(tracker.is_empty());
+    }
+
+    #[test]
+    fn in_flight_tracker_preserves_failed_marker_and_clear_resets() {
+        let mut tracker = InFlightTracker::new();
+        tracker
+            .record(10, rect(0, 0, 100, 100), |_| -> Result<(), ()> { Ok(()) })
+            .unwrap();
+        tracker
+            .record(20, rect(50, 0, 100, 100), |_| -> Result<(), ()> { Ok(()) })
+            .unwrap();
+
+        let err = tracker.wait_for_overlapping(rect(25, 0, 80, 80), |m| {
+            if m == 20 { Err("wait failed") } else { Ok(()) }
+        });
+        assert_eq!(err, Err("wait failed"));
+        // Marker 10 completed and was removed; marker 20 stays tracked after failure.
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(tracker.active().next().unwrap().marker, 20);
+
+        tracker.clear();
+        assert!(tracker.is_empty());
+    }
+}

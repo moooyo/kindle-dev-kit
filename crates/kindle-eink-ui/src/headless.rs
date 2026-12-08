@@ -11,10 +11,11 @@ use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh::RefreshWaveform;
 
 use crate::arena::FrameArena;
-use crate::diff::DamagePlan;
+use crate::diff::{DamagePlan, DamageRegion};
 use crate::runtime::DisplayBackend;
 use crate::surface::{PhysicalSurface, Rotation, SurfaceGeometry};
 use crate::theme::ThemeMetrics;
+use crate::types::SurfaceClass;
 
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const MAX_STORED_BLOCK: usize = 65_535;
@@ -25,8 +26,8 @@ pub struct RecordedFrame {
     pub frame_index: u64,
     pub plan: DamagePlan,
     pub dirty_ratio: f32,
-    /// `true` iff every framebuffer pixel inside `plan.active_rects()` is
-    /// strictly `0x00` or `0xFF` at the time of `present()`.
+    /// `true` iff every framebuffer pixel inside `Binary + (DU|A2)` regions of
+    /// `plan.active_regions()` is strictly `0x00` or `0xFF` at `present()` time.
     pub dirty_pixels_strictly_binary: bool,
 }
 
@@ -129,18 +130,33 @@ impl HeadlessBackend {
         (out, cw, ch)
     }
 
-    /// E-ink protocol audit: panic if any recorded `DU` or `A2` update
-    /// contained non-binary (`!= 0x00 && != 0xFF`) pixels in its dirty rects.
+    /// E-ink protocol audit: panic if any recorded `DU` or `A2` region
+    /// contained non-binary (`!= 0x00 && != 0xFF`) pixels or a non-binary
+    /// surface class.
     pub fn assert_du_updates_strictly_binary(&self) {
         for frame in &self.history {
-            if matches!(
-                frame.plan.waveform,
-                RefreshWaveform::Du | RefreshWaveform::A2
-            ) {
+            let has_binary_waveform = frame
+                .plan
+                .active_regions()
+                .iter()
+                .any(|r| matches!(r.waveform, RefreshWaveform::Du | RefreshWaveform::A2));
+            if has_binary_waveform {
+                for region in frame.plan.active_regions() {
+                    if matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2) {
+                        assert_eq!(
+                            region.class,
+                            SurfaceClass::Binary,
+                            "E-ink protocol violation on frame {}: {:?} region had non-binary class {:?}",
+                            frame.frame_index,
+                            region.waveform,
+                            region.class
+                        );
+                    }
+                }
                 assert!(
                     frame.dirty_pixels_strictly_binary,
-                    "E-ink protocol violation on frame {}: {:?} update contained non-binary grayscale pixels",
-                    frame.frame_index, frame.plan.waveform
+                    "E-ink protocol violation on frame {}: DU/A2 region contained non-binary grayscale pixels",
+                    frame.frame_index
                 );
             }
         }
@@ -200,11 +216,13 @@ impl HeadlessBackend {
     }
 
     /// Render the current upright Gray8 framebuffer as an RGB8 image overlaid
-    /// with translucent color-coded dirty rectangles from `plan` (or the latest
-    /// recorded frame when `plan` is `None`):
+    /// with translucent color-coded dirty regions from `plan` (or the latest
+    /// recorded frame when `plan` is `None`), coloring each [`DamageRegion`]
+    /// according to its own `(waveform, flashing)`:
     /// - Green tint + border: `DU` / `A2`
     /// - Blue tint + border: `GL16` / `REAGL` / `Auto`
-    /// - Red tint + border: `GC16` (brighter thicker border when `flashing == true`)
+    /// - Orange tint + border: `GC16` non-flashing
+    /// - Red tint + thicker border: `GC16` flashing
     pub fn render_waveform_heatmap_rgb(&self, plan: Option<&DamagePlan>) -> (Vec<u8>, u32, u32) {
         let (gray, cw, ch) = self.snapshot_upright_luma();
         let mut rgb = Vec::with_capacity(gray.len() * 3);
@@ -216,8 +234,10 @@ impl HeadlessBackend {
 
         let active_plan = plan.copied().or_else(|| self.last_frame().map(|f| f.plan));
         if let Some(p) = active_plan {
-            let (tint, border, border_px) = waveform_heatmap_colors(p.waveform, p.flashing);
-            for rect in p.active_rects() {
+            for region in p.active_regions() {
+                let (tint, border, border_px) =
+                    waveform_heatmap_colors(region.waveform, region.flashing);
+                let rect = region.rect;
                 let x0 = rect.x.max(0) as u32;
                 let y0 = rect.y.max(0) as u32;
                 let x1 = x0.saturating_add(rect.width).min(cw);
@@ -226,7 +246,8 @@ impl HeadlessBackend {
                     continue;
                 }
                 for y in y0..y1 {
-                    let on_y_edge = y.saturating_sub(y0) < border_px || y1.saturating_sub(y) <= border_px;
+                    let on_y_edge =
+                        y.saturating_sub(y0) < border_px || y1.saturating_sub(y) <= border_px;
                     let row_base = (y as usize) * (cw as usize) * 3;
                     for x in x0..x1 {
                         let on_x_edge =
@@ -273,7 +294,13 @@ impl HeadlessBackend {
     fn verify_dirty_binary(&self, plan: &DamagePlan) -> bool {
         let geom = self.geometry();
         let (cw, ch) = geom.canvas_size();
-        for rect in plan.active_rects() {
+        for region in plan.active_regions() {
+            if region.class != SurfaceClass::Binary
+                || !matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2)
+            {
+                continue;
+            }
+            let rect = region.rect;
             let x0 = rect.x.max(0) as u32;
             let y0 = rect.y.max(0) as u32;
             let x1 = x0.saturating_add(rect.width).min(cw);
@@ -342,6 +369,14 @@ impl DisplayBackend for HeadlessBackend {
         Ok(())
     }
 
+    fn present_direct_region(&mut self, region: &DamageRegion) -> io::Result<()> {
+        if region.rect.width == 0 || region.rect.height == 0 {
+            return Ok(());
+        }
+        let plan = DamagePlan::from_regions(&[*region]);
+        self.present(&plan)
+    }
+
     fn set_rotation(&mut self, rotation: Rotation) {
         self.rotation = rotation;
     }
@@ -356,7 +391,11 @@ impl DisplayBackend for HeadlessBackend {
     }
 }
 
-/// Map an EPDC [`RefreshWaveform`] + `flashing` flag to `(interior_tint, border_rgb, border_px)`.
+/// Map an EPDC [`RefreshWaveform`] + `flashing` flag to `(interior_tint, border_rgb, border_px)`:
+/// - `GC16` flashing: Red
+/// - `GC16` non-flashing: Orange
+/// - `GL16` / `Reagl` / `Auto`: Blue
+/// - `DU` / `A2`: Green
 pub fn waveform_heatmap_colors(waveform: RefreshWaveform, flashing: bool) -> ([u8; 3], [u8; 3], u32) {
     match waveform {
         RefreshWaveform::Du | RefreshWaveform::A2 => ([0, 220, 80], [0, 185, 55], 4),
@@ -364,7 +403,7 @@ pub fn waveform_heatmap_colors(waveform: RefreshWaveform, flashing: bool) -> ([u
             if flashing {
                 ([255, 60, 40], [255, 16, 16], 6)
             } else {
-                ([220, 70, 70], [195, 32, 32], 4)
+                ([255, 165, 30], [235, 120, 16], 4)
             }
         }
         RefreshWaveform::Gl16 | RefreshWaveform::Reagl | RefreshWaveform::Auto => {
@@ -600,8 +639,34 @@ mod tests {
         let baseline_pixels = runtime.backend().pixels().to_vec();
 
         // Frame 1: toggle chrome ON (ReaderHeader + ReaderToolbar).
+        // Per-region scheduling separates pure-UI chrome tiles (GL16) from
+        // photo-straddling boundary tiles (GC16) across strictly disjoint bands.
         let p1 = runtime.dispatch(ReaderAction::ToggleChrome).unwrap();
-        assert_eq!(p1.rect_count, 2, "expected 2 disjoint damage bands (top & bottom)");
+        assert!(
+            p1.region_count >= 2 && p1.region_count <= crate::diff::MAX_DAMAGE_RECTS,
+            "expected 2..=4 disjoint damage regions across top & bottom chrome, got {}",
+            p1.region_count
+        );
+        for r in p1.active_regions() {
+            let in_top = r.rect.y + (r.rect.height as i32) <= 256;
+            let in_bottom = r.rect.y >= 2240;
+            assert!(
+                in_top || in_bottom,
+                "chrome damage region leaked into center page: {r:?}"
+            );
+        }
+        assert!(
+            p1.active_regions()
+                .iter()
+                .any(|r| r.waveform == RefreshWaveform::Gl16),
+            "expected pure-UI chrome region scheduled on GL16"
+        );
+        assert!(
+            p1.active_regions()
+                .iter()
+                .any(|r| r.waveform == RefreshWaveform::Gc16),
+            "expected photo-boundary region scheduled on GC16"
+        );
         runtime.backend().assert_dirty_ratio_below(1, 0.20);
         runtime.backend().assert_min_touch_targets(runtime.arena());
 
@@ -695,11 +760,131 @@ mod tests {
         let (_, gc_border, gc_w) = waveform_heatmap_colors(RefreshWaveform::Gc16, false);
         let (_, gc_flash_border, gc_flash_w) = waveform_heatmap_colors(RefreshWaveform::Gc16, true);
 
-        // Green for DU, Blue for GL16, Red for GC16, brighter + thicker border for flashing GC16.
+        // Green for DU, Blue for GL16, Orange for non-flashing GC16, Red + thicker border for flashing GC16.
         assert!(du_border[1] > du_border[0] && du_border[1] > du_border[2]);
         assert!(gl_border[2] > gl_border[0] && gl_border[2] > gl_border[1]);
-        assert!(gc_border[0] > gc_border[1] && gc_border[0] > gc_border[2]);
-        assert!(gc_flash_border[0] > gc_border[0]);
+        assert!(gc_border[0] > gc_border[1] && gc_border[1] > gc_border[2] && gc_border[1] >= 100);
+        assert!(gc_flash_border[0] > gc_border[0] && gc_flash_border[1] < gc_border[1]);
         assert!(gc_flash_w > gc_w && gc_w == du_w);
+    }
+
+    #[test]
+    fn waveform_heatmap_colors_each_region_independently_and_audits_mixed_du_regions() {
+        use kindle_hw::refresh::PhysicalRect;
+
+        let mut backend = HeadlessBackend::new_kpw6();
+        let du_rect = PhysicalRect {
+            x: 64,
+            y: 64,
+            width: 128,
+            height: 128,
+        };
+        let gl_rect = PhysicalRect {
+            x: 320,
+            y: 64,
+            width: 128,
+            height: 128,
+        };
+        let gc_rect = PhysicalRect {
+            x: 64,
+            y: 320,
+            width: 192,
+            height: 192,
+        };
+        let flash_rect = PhysicalRect {
+            x: 384,
+            y: 320,
+            width: 192,
+            height: 192,
+        };
+
+        // Paint strictly binary black inside du_rect and mid-gray inside gc_rect.
+        {
+            let mut surf = backend.surface_mut();
+            let du_i32 = crate::types::RectI32::from_physical_rect(du_rect);
+            let gc_i32 = crate::types::RectI32::from_physical_rect(gc_rect);
+            surf.fill_rect(du_i32, du_i32, Gray::BLACK, 0);
+            surf.fill_rect(gc_i32, gc_i32, Gray(128), 0);
+        }
+
+        let plan = DamagePlan::from_regions(&[
+            DamageRegion {
+                rect: du_rect,
+                class: SurfaceClass::Binary,
+                waveform: RefreshWaveform::Du,
+                flashing: false,
+                animation: None,
+            },
+            DamageRegion {
+                rect: gl_rect,
+                class: SurfaceClass::UiGray,
+                waveform: RefreshWaveform::Gl16,
+                flashing: false,
+                animation: None,
+            },
+            DamageRegion {
+                rect: gc_rect,
+                class: SurfaceClass::PhotoRaw,
+                waveform: RefreshWaveform::Gc16,
+                flashing: false,
+                animation: None,
+            },
+            DamageRegion {
+                rect: flash_rect,
+                class: SurfaceClass::PhotoRaw,
+                waveform: RefreshWaveform::Gc16,
+                flashing: true,
+                animation: None,
+            },
+        ]);
+
+        backend.present(&plan).unwrap();
+        // Mixed frame with mid-gray PhotoRaw GC16 region MUST pass binary audit
+        // because the Binary + DU region itself is strictly binary!
+        backend.assert_du_updates_strictly_binary();
+
+        let (rgb, w, _h) = backend.render_waveform_heatmap_rgb(None);
+        let pixel_at = |x: i32, y: i32| -> [u8; 3] {
+            let off = ((y as usize) * (w as usize) + (x as usize)) * 3;
+            [rgb[off], rgb[off + 1], rgb[off + 2]]
+        };
+
+        let du_px = pixel_at(du_rect.x, du_rect.y);
+        let gl_px = pixel_at(gl_rect.x, gl_rect.y);
+        let gc_px = pixel_at(gc_rect.x, gc_rect.y);
+        let flash_px = pixel_at(flash_rect.x, flash_rect.y);
+        let untouched = pixel_at(0, 0);
+
+        // DU -> Green, GL16 -> Blue, GC16 non-flashing -> Orange, GC16 flashing -> Red.
+        assert!(du_px[1] > du_px[0] && du_px[1] > du_px[2], "DU={du_px:?}");
+        assert!(gl_px[2] > gl_px[0] && gl_px[2] > gl_px[1], "GL16={gl_px:?}");
+        assert!(
+            gc_px[0] > gc_px[1] && gc_px[1] > gc_px[2] && gc_px[1] >= 100,
+            "GC16 orange={gc_px:?}"
+        );
+        assert!(
+            flash_px[0] > gc_px[0] && flash_px[1] < gc_px[1],
+            "GC16 flash red={flash_px:?}"
+        );
+        assert_eq!(untouched[0], untouched[1]);
+        assert_eq!(untouched[1], untouched[2]);
+
+        // Exercise direct-region presentation hook (e.g. Scribe EMR ink fast path).
+        let ink_region = DamageRegion {
+            rect: PhysicalRect {
+                x: 64,
+                y: 64,
+                width: 64,
+                height: 64,
+            },
+            class: SurfaceClass::Binary,
+            waveform: RefreshWaveform::A2,
+            flashing: false,
+            animation: None,
+        };
+        backend.present_direct_region(&ink_region).unwrap();
+        assert_eq!(backend.history().len(), 2);
+        assert_eq!(backend.last_frame().unwrap().plan.active_regions(), &[ink_region]);
+        backend.assert_du_updates_strictly_binary();
     }
 }

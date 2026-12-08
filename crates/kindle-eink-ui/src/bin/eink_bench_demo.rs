@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use kindle_eink_ui::arena::Ui;
-use kindle_eink_ui::diff::DamagePlan;
+use kindle_eink_ui::diff::{DamagePlan, DamageRegion};
 use kindle_eink_ui::font::FontRegistry;
 use kindle_eink_ui::headless::HeadlessBackend;
 use kindle_eink_ui::icons::IconId;
@@ -651,6 +651,13 @@ impl<B: DisplayBackend> DisplayBackend for TimedBackend<B> {
         res
     }
 
+    fn present_direct_region(&mut self, region: &DamageRegion) -> io::Result<()> {
+        let t0 = Instant::now();
+        let res = self.inner.present_direct_region(region);
+        self.last_present_us = t0.elapsed().as_micros();
+        res
+    }
+
     fn wait_for_complete(&mut self) -> io::Result<()> {
         self.inner.wait_for_complete()
     }
@@ -824,28 +831,57 @@ fn run_step<B: DisplayBackend>(
     }
 }
 
+fn format_plan_waveforms(plan: &DamagePlan) -> String {
+    let regions = plan.active_regions();
+    if regions.is_empty() {
+        return format!("{:?}", plan.waveform);
+    }
+    let first = (regions[0].waveform, regions[0].flashing);
+    let uniform = regions
+        .iter()
+        .all(|r| (r.waveform, r.flashing) == first);
+    if uniform {
+        format!(
+            "{:?}{}",
+            plan.waveform,
+            if plan.flashing { " [FLASH]" } else { "" }
+        )
+    } else {
+        let parts: Vec<String> = regions
+            .iter()
+            .map(|r| {
+                if r.flashing {
+                    format!("{:?}*", r.waveform)
+                } else {
+                    format!("{:?}", r.waveform)
+                }
+            })
+            .collect();
+        format!("[{}]", parts.join(", "))
+    }
+}
+
 fn print_stage(t: &StageTiming, phys_w: u32, phys_h: u32, show_epdc: bool) {
+    let wf = format_plan_waveforms(&t.plan);
     if show_epdc {
         println!(
-            "  {:18} render={:6.2} ms | epdc_submit={:5.2} ms | wait_complete={:6.2} ms | rects={} | dirty={:5.1}% | {:?}{}",
+            "  {:18} render={:6.2} ms | epdc_submit={:5.2} ms | wait_complete={:6.2} ms | regions={} | dirty={:5.1}% | {}",
             format!("{}:", t.name),
             (t.render_us as f64) / 1000.0,
             (t.submit_us as f64) / 1000.0,
             (t.wait_us as f64) / 1000.0,
-            t.plan.rect_count,
+            t.plan.region_count,
             t.plan.dirty_ratio(phys_w, phys_h) * 100.0,
-            t.plan.waveform,
-            if t.plan.flashing { " [FLASH]" } else { "" },
+            wf,
         );
     } else {
         println!(
-            "  {:18} {:6} us | rects={} | dirty={:5.1}% | {:?}{}",
+            "  {:18} {:6} us | regions={} | dirty={:5.1}% | {}",
             format!("{}:", t.name),
             t.render_us + t.submit_us,
-            t.plan.rect_count,
+            t.plan.region_count,
             t.plan.dirty_ratio(phys_w, phys_h) * 100.0,
-            t.plan.waveform,
-            if t.plan.flashing { " [FLASH]" } else { "" },
+            wf,
         );
     }
 }

@@ -27,11 +27,45 @@ const EMPTY_RECT: PhysicalRect = PhysicalRect {
     height: 0,
 };
 
-/// Arbitrated physical damage rectangles and EPDC waveform plan for one frame.
+const EMPTY_REGION: DamageRegion = DamageRegion {
+    rect: EMPTY_RECT,
+    class: SurfaceClass::Binary,
+    waveform: RefreshWaveform::Auto,
+    flashing: false,
+    animation: None,
+};
+
+const MAX_SPLIT_REGIONS: usize = 16;
+
+/// Single disjoint physical damage region paired with its own arbitrated EPDC
+/// surface class, waveform, flashing mode, and optional swipe animation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DamageRegion {
+    pub rect: PhysicalRect,
+    pub class: SurfaceClass,
+    pub waveform: RefreshWaveform,
+    pub flashing: bool,
+    pub animation: Option<SwipeDirection>,
+}
+
+impl DamageRegion {
+    pub const fn empty() -> Self {
+        EMPTY_REGION
+    }
+
+    #[inline]
+    pub const fn area(&self) -> u64 {
+        (self.rect.width as u64) * (self.rect.height as u64)
+    }
+}
+
+/// Arbitrated physical damage regions and per-region EPDC waveform plan for one frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DamagePlan {
     pub rects: [PhysicalRect; MAX_DAMAGE_RECTS],
     pub rect_count: usize,
+    pub regions: [DamageRegion; MAX_DAMAGE_RECTS],
+    pub region_count: usize,
     pub max_class: SurfaceClass,
     pub waveform: RefreshWaveform,
     pub flashing: bool,
@@ -43,10 +77,51 @@ impl DamagePlan {
         Self {
             rects: [EMPTY_RECT; MAX_DAMAGE_RECTS],
             rect_count: 0,
+            regions: [EMPTY_REGION; MAX_DAMAGE_RECTS],
+            region_count: 0,
             max_class: SurfaceClass::Binary,
             waveform: RefreshWaveform::Auto,
             flashing: false,
             animation: None,
+        }
+    }
+
+    /// Construct a [`DamagePlan`] from up to [`MAX_DAMAGE_RECTS`] disjoint
+    /// [`DamageRegion`]s, keeping summary fields synchronized as mirrors.
+    pub fn from_regions(input: &[DamageRegion]) -> Self {
+        let count = input.len().min(MAX_DAMAGE_RECTS);
+        if count == 0 {
+            return Self::empty();
+        }
+        let mut rects = [EMPTY_RECT; MAX_DAMAGE_RECTS];
+        let mut regions = [EMPTY_REGION; MAX_DAMAGE_RECTS];
+        let mut max_class = SurfaceClass::Binary;
+        let mut waveform = input[0].waveform;
+        let mut flashing = false;
+        let mut animation = None;
+
+        for (idx, &region) in input.iter().take(count).enumerate() {
+            regions[idx] = region;
+            rects[idx] = region.rect;
+            max_class = max_class.max(region.class);
+            if waveform_fidelity(region.waveform) > waveform_fidelity(waveform) {
+                waveform = region.waveform;
+            }
+            flashing |= region.flashing;
+            if animation.is_none() {
+                animation = region.animation;
+            }
+        }
+
+        Self {
+            rects,
+            rect_count: count,
+            regions,
+            region_count: count,
+            max_class,
+            waveform,
+            flashing,
+            animation,
         }
     }
 
@@ -56,8 +131,13 @@ impl DamagePlan {
     }
 
     #[inline]
+    pub fn active_regions(&self) -> &[DamageRegion] {
+        &self.regions[..self.region_count]
+    }
+
+    #[inline]
     pub const fn is_empty(&self) -> bool {
-        self.rect_count == 0
+        self.region_count == 0
     }
 
     /// Total physical pixels covered across all disjoint damage rectangles.
@@ -75,6 +155,19 @@ impl DamagePlan {
             return 0.0;
         }
         (self.dirty_area() as f32) / (total as f32)
+    }
+}
+
+/// Fidelity rank for EPDC waveforms: `A2 < DU < Auto < GL16 < Reagl < GC16`.
+#[inline]
+pub(crate) const fn waveform_fidelity(waveform: RefreshWaveform) -> u8 {
+    match waveform {
+        RefreshWaveform::A2 => 0,
+        RefreshWaveform::Du => 1,
+        RefreshWaveform::Auto => 2,
+        RefreshWaveform::Gl16 => 3,
+        RefreshWaveform::Reagl => 4,
+        RefreshWaveform::Gc16 => 5,
     }
 }
 
@@ -243,70 +336,52 @@ impl TileDiffer {
             self.has_prev = true;
 
             let (waveform, flashing) = arbitrate_waveform(intent, max_class, first_frame);
-            let mut rects = [EMPTY_RECT; MAX_DAMAGE_RECTS];
-            rects[0] = PhysicalRect {
-                x: 0,
-                y: 0,
-                width: self.width,
-                height: self.height,
-            };
-            return DamagePlan {
-                rects,
-                rect_count: usize::from(self.width > 0 && self.height > 0),
-                max_class,
+            if self.width == 0 || self.height == 0 {
+                return DamagePlan::empty();
+            }
+            let full_region = DamageRegion {
+                rect: PhysicalRect {
+                    x: 0,
+                    y: 0,
+                    width: self.width,
+                    height: self.height,
+                },
+                class: max_class,
                 waveform,
                 flashing,
                 animation,
             };
+            return DamagePlan::from_regions(&[full_region]);
         }
 
-        let mut any_dirty = false;
-        let mut max_class = SurfaceClass::Binary;
-        for i in 0..self.curr_hashes.len() {
-            if self.curr_hashes[i] != self.prev_hashes[i] {
-                any_dirty = true;
-                max_class = max_class.max(self.curr_classes[i]);
-            }
-        }
+        let any_dirty = self
+            .curr_hashes
+            .iter()
+            .zip(self.prev_hashes.iter())
+            .any(|(c, p)| c != p);
 
         if !any_dirty {
             std::mem::swap(&mut self.prev_hashes, &mut self.curr_hashes);
             return DamagePlan::empty();
         }
 
-        let mut clusters = self.cluster_dirty_tiles();
-        if max_class == SurfaceClass::PhotoRaw {
-            for r in &mut clusters {
-                *r = align_rect_4px(*r, self.width, self.height);
-            }
-            merge_overlapping(&mut clusters);
-        }
-        reduce_to_max_rects(&mut clusters, MAX_DAMAGE_RECTS);
+        let mut regions = self.cluster_dirty_tiles(intent, animation);
+        resolve_non_overlapping_regions(&mut regions, self.width, self.height, MAX_DAMAGE_RECTS);
 
         std::mem::swap(&mut self.prev_hashes, &mut self.curr_hashes);
-
-        let (waveform, flashing) = arbitrate_waveform(intent, max_class, false);
-        let mut rects = [EMPTY_RECT; MAX_DAMAGE_RECTS];
-        let rect_count = clusters.len().min(MAX_DAMAGE_RECTS);
-        for (slot, rect) in rects.iter_mut().zip(clusters.iter().take(rect_count)) {
-            *slot = *rect;
-        }
-        DamagePlan {
-            rects,
-            rect_count,
-            max_class,
-            waveform,
-            flashing,
-            animation,
-        }
+        DamagePlan::from_regions(&regions)
     }
 
-    fn cluster_dirty_tiles(&mut self) -> Vec<PhysicalRect> {
+    fn cluster_dirty_tiles(
+        &mut self,
+        intent: RefreshIntent,
+        animation: Option<SwipeDirection>,
+    ) -> Vec<DamageRegion> {
         self.visited.fill(false);
         let tx_count = self.tiles_x as usize;
         let ty_count = self.tiles_y as usize;
         let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
-        let mut boxes: Vec<PhysicalRect> = Vec::new();
+        let mut regions: Vec<DamageRegion> = Vec::new();
 
         for ty in 0..ty_count {
             for tx in 0..tx_count {
@@ -315,6 +390,7 @@ impl TileDiffer {
                 {
                     continue;
                 }
+                let seed_class = self.curr_classes[start_idx];
                 self.visited[start_idx] = true;
                 queue.push_back((tx, ty));
                 let mut min_tx = tx;
@@ -322,6 +398,9 @@ impl TileDiffer {
                 let mut min_ty = ty;
                 let mut max_ty = ty;
 
+                // Class-homogeneous 4-neighbor BFS so distinct SurfaceClasses
+                // (e.g. a Binary button press and a PhotoRaw thumbnail) form
+                // independent clusters with their own optimal waveforms.
                 while let Some((cx, cy)) = queue.pop_front() {
                     min_tx = min_tx.min(cx);
                     max_tx = max_tx.max(cx);
@@ -339,9 +418,26 @@ impl TileDiffer {
                             let nidx = ny * tx_count + nx;
                             if !self.visited[nidx]
                                 && self.curr_hashes[nidx] != self.prev_hashes[nidx]
+                                && self.curr_classes[nidx] == seed_class
                             {
                                 self.visited[nidx] = true;
                                 queue.push_back((nx, ny));
+                            }
+                        }
+                    }
+                }
+
+                // If a non-convex cluster's bounding box encloses higher-class
+                // tiles (e.g., a Binary outline surrounding a PhotoRaw cover),
+                // upgrade this region's class so DU never sweeps grayscale pixels.
+                let mut cluster_class = seed_class;
+                if cluster_class != SurfaceClass::PhotoRaw {
+                    'scan: for by in min_ty..=max_ty {
+                        let row_off = by * tx_count;
+                        for bx in min_tx..=max_tx {
+                            cluster_class = cluster_class.max(self.curr_classes[row_off + bx]);
+                            if cluster_class == SurfaceClass::PhotoRaw {
+                                break 'scan;
                             }
                         }
                     }
@@ -352,19 +448,61 @@ impl TileDiffer {
                 let x1 = ((max_tx as u32 + 1) * TILE_SIZE).min(self.width);
                 let y1 = ((max_ty as u32 + 1) * TILE_SIZE).min(self.height);
                 if x1 > x0 && y1 > y0 {
-                    boxes.push(PhysicalRect {
+                    let mut rect = PhysicalRect {
                         x: x0 as i32,
                         y: y0 as i32,
                         width: x1 - x0,
                         height: y1 - y0,
+                    };
+                    if cluster_class == SurfaceClass::PhotoRaw {
+                        rect = align_rect_4px(rect, self.width, self.height);
+                    }
+                    let (waveform, flashing) = arbitrate_waveform(intent, cluster_class, false);
+                    regions.push(DamageRegion {
+                        rect,
+                        class: cluster_class,
+                        waveform,
+                        flashing,
+                        animation,
                     });
                 }
             }
         }
 
-        merge_overlapping(&mut boxes);
-        boxes
+        regions
     }
+}
+
+/// Enforce strict pairwise non-overlapping geometry across `regions`, reduce to
+/// at most `max_regions` via minimal-waste merges, and priority-sort so fast
+/// interactive waveforms (`A2`, `DU`) are submitted before heavier grayscale
+/// waveforms (`GL16`, `GC16`), breaking ties by smaller area first.
+pub fn resolve_non_overlapping_regions(
+    regions: &mut Vec<DamageRegion>,
+    max_w: u32,
+    max_h: u32,
+    max_regions: usize,
+) {
+    for r in regions.iter_mut() {
+        if r.class == SurfaceClass::PhotoRaw && r.rect.width > 0 && r.rect.height > 0 {
+            r.rect = align_rect_4px(r.rect, max_w, max_h);
+        }
+    }
+    resolve_overlaps(regions, max_w, max_h, true);
+    if max_regions > 0 {
+        reduce_to_max_regions(regions, max_regions, max_w, max_h);
+    } else {
+        regions.clear();
+    }
+    regions.sort_by_key(|r| {
+        (
+            waveform_fidelity(r.waveform),
+            r.flashing,
+            rect_area(r.rect),
+            r.rect.y,
+            r.rect.x,
+        )
+    });
 }
 
 #[inline]
@@ -384,7 +522,10 @@ fn align_rect_4px(rect: PhysicalRect, max_w: u32, max_h: u32) -> PhysicalRect {
 }
 
 #[inline]
-fn rects_overlap(a: PhysicalRect, b: PhysicalRect) -> bool {
+pub(crate) fn rects_overlap(a: PhysicalRect, b: PhysicalRect) -> bool {
+    if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
+        return false;
+    }
     let ax1 = i64::from(a.x) + i64::from(a.width);
     let ay1 = i64::from(a.y) + i64::from(a.height);
     let bx1 = i64::from(b.x) + i64::from(b.width);
@@ -392,44 +533,250 @@ fn rects_overlap(a: PhysicalRect, b: PhysicalRect) -> bool {
     i64::from(a.x) < bx1 && i64::from(b.x) < ax1 && i64::from(a.y) < by1 && i64::from(b.y) < ay1
 }
 
-fn merge_overlapping(rects: &mut Vec<PhysicalRect>) {
+#[inline]
+fn rect_area(r: PhysicalRect) -> u64 {
+    u64::from(r.width) * u64::from(r.height)
+}
+
+#[inline]
+fn rect_intersect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    if a.width == 0 || a.height == 0 || b.width == 0 || b.height == 0 {
+        return EMPTY_RECT;
+    }
+    let x0 = i64::from(a.x).max(i64::from(b.x));
+    let y0 = i64::from(a.y).max(i64::from(b.y));
+    let x1 = (i64::from(a.x) + i64::from(a.width)).min(i64::from(b.x) + i64::from(b.width));
+    let y1 = (i64::from(a.y) + i64::from(a.height)).min(i64::from(b.y) + i64::from(b.height));
+    if x1 <= x0 || y1 <= y0 {
+        EMPTY_RECT
+    } else {
+        PhysicalRect {
+            x: x0 as i32,
+            y: y0 as i32,
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+        }
+    }
+}
+
+#[inline]
+fn region_fidelity_key(r: DamageRegion) -> (u8, bool, u8) {
+    (waveform_fidelity(r.waveform), r.flashing, r.class as u8)
+}
+
+fn merge_regions(a: DamageRegion, b: DamageRegion, max_w: u32, max_h: u32) -> DamageRegion {
+    let class = a.class.max(b.class);
+    let waveform = if waveform_fidelity(a.waveform) >= waveform_fidelity(b.waveform) {
+        a.waveform
+    } else {
+        b.waveform
+    };
+    let flashing = a.flashing || b.flashing;
+    let animation = a.animation.or(b.animation);
+    let mut rect = a.rect.union(b.rect);
+    if class == SurfaceClass::PhotoRaw {
+        rect = align_rect_4px(rect, max_w, max_h);
+    }
+    DamageRegion {
+        rect,
+        class,
+        waveform,
+        flashing,
+        animation,
+    }
+}
+
+/// Subtract `cut` from `subject`, yielding 0..=4 pairwise-disjoint rectangles
+/// whose union is exactly `subject \ cut`.
+fn subtract_rect(subject: PhysicalRect, cut: PhysicalRect) -> ([PhysicalRect; 4], usize) {
+    let mut out = [EMPTY_RECT; 4];
+    let inter = rect_intersect(subject, cut);
+    if inter.width == 0 || inter.height == 0 {
+        if subject.width > 0 && subject.height > 0 {
+            out[0] = subject;
+            return (out, 1);
+        }
+        return (out, 0);
+    }
+
+    let sx0 = i64::from(subject.x);
+    let sy0 = i64::from(subject.y);
+    let sx1 = sx0 + i64::from(subject.width);
+    let sy1 = sy0 + i64::from(subject.height);
+
+    let ix0 = i64::from(inter.x);
+    let iy0 = i64::from(inter.y);
+    let ix1 = ix0 + i64::from(inter.width);
+    let iy1 = iy0 + i64::from(inter.height);
+
+    let mut count = 0usize;
+    // Top strip (full width of subject, above intersection).
+    if iy0 > sy0 {
+        out[count] = PhysicalRect {
+            x: sx0 as i32,
+            y: sy0 as i32,
+            width: (sx1 - sx0) as u32,
+            height: (iy0 - sy0) as u32,
+        };
+        count += 1;
+    }
+    // Bottom strip (full width of subject, below intersection).
+    if sy1 > iy1 {
+        out[count] = PhysicalRect {
+            x: sx0 as i32,
+            y: iy1 as i32,
+            width: (sx1 - sx0) as u32,
+            height: (sy1 - iy1) as u32,
+        };
+        count += 1;
+    }
+    // Left strip (between iy0 and iy1, left of intersection).
+    if ix0 > sx0 {
+        out[count] = PhysicalRect {
+            x: sx0 as i32,
+            y: iy0 as i32,
+            width: (ix0 - sx0) as u32,
+            height: (iy1 - iy0) as u32,
+        };
+        count += 1;
+    }
+    // Right strip (between iy0 and iy1, right of intersection).
+    if sx1 > ix1 {
+        out[count] = PhysicalRect {
+            x: ix1 as i32,
+            y: iy0 as i32,
+            width: (sx1 - ix1) as u32,
+            height: (iy1 - iy0) as u32,
+        };
+        count += 1;
+    }
+    (out, count)
+}
+
+fn resolve_overlaps(
+    regions: &mut Vec<DamageRegion>,
+    max_w: u32,
+    max_h: u32,
+    allow_split: bool,
+) {
+    regions.retain(|r| r.rect.width > 0 && r.rect.height > 0);
     let mut changed = true;
     while changed {
         changed = false;
-        'outer: for i in 0..rects.len() {
-            for j in (i + 1)..rects.len() {
-                if rects_overlap(rects[i], rects[j]) {
-                    rects[i] = rects[i].union(rects[j]);
-                    rects.swap_remove(j);
+
+        // Pass 1: merge all overlapping regions sharing identical (waveform, flashing).
+        'same: for i in 0..regions.len() {
+            for j in (i + 1)..regions.len() {
+                if regions[i].waveform == regions[j].waveform
+                    && regions[i].flashing == regions[j].flashing
+                    && rects_overlap(regions[i].rect, regions[j].rect)
+                {
+                    regions[i] = merge_regions(regions[i], regions[j], max_w, max_h);
+                    regions.swap_remove(j);
                     changed = true;
-                    break 'outer;
+                    break 'same;
                 }
+            }
+        }
+        if changed {
+            continue;
+        }
+
+        // Pass 2: resolve overlapping regions with different (waveform, flashing).
+        'diff: for i in 0..regions.len() {
+            for j in (i + 1)..regions.len() {
+                if !rects_overlap(regions[i].rect, regions[j].rect) {
+                    continue;
+                }
+                let inter = rect_intersect(regions[i].rect, regions[j].rect);
+                let inter_area = rect_area(inter);
+                let min_area = rect_area(regions[i].rect).min(rect_area(regions[j].rect));
+
+                // Higher-fidelity region keeps the overlapping pixels so grayscale
+                // pixels are never downgraded onto a faster binary waveform.
+                let (hi_idx, lo_idx) =
+                    if region_fidelity_key(regions[i]) >= region_fidelity_key(regions[j]) {
+                        (i, j)
+                    } else {
+                        (j, i)
+                    };
+
+                let high_overlap =
+                    min_area == 0 || inter_area.saturating_mul(100) > min_area.saturating_mul(30);
+                let lo_is_photo = regions[lo_idx].class == SurfaceClass::PhotoRaw;
+
+                if high_overlap || lo_is_photo {
+                    regions[i] = merge_regions(regions[i], regions[j], max_w, max_h);
+                    regions.swap_remove(j);
+                    changed = true;
+                    break 'diff;
+                }
+
+                let (pieces, piece_count) =
+                    subtract_rect(regions[lo_idx].rect, regions[hi_idx].rect);
+                let can_emit = piece_count <= 1
+                    || (allow_split && regions.len() + piece_count - 1 <= MAX_SPLIT_REGIONS);
+
+                if !can_emit {
+                    regions[i] = merge_regions(regions[i], regions[j], max_w, max_h);
+                    regions.swap_remove(j);
+                    changed = true;
+                    break 'diff;
+                }
+
+                let lo_template = regions[lo_idx];
+                if piece_count == 0 {
+                    regions.swap_remove(lo_idx);
+                } else {
+                    regions[lo_idx].rect = pieces[0];
+                    for &piece in &pieces[1..piece_count] {
+                        regions.push(DamageRegion {
+                            rect: piece,
+                            ..lo_template
+                        });
+                    }
+                }
+                changed = true;
+                break 'diff;
             }
         }
     }
 }
 
-fn reduce_to_max_rects(rects: &mut Vec<PhysicalRect>, max_count: usize) {
-    while rects.len() > max_count {
+fn reduce_to_max_regions(
+    regions: &mut Vec<DamageRegion>,
+    max_count: usize,
+    max_w: u32,
+    max_h: u32,
+) {
+    while regions.len() > max_count {
         let mut best_pair = (0usize, 1usize);
-        let mut best_waste = u64::MAX;
-        for i in 0..rects.len() {
-            let ai = u64::from(rects[i].width) * u64::from(rects[i].height);
-            for j in (i + 1)..rects.len() {
-                let aj = u64::from(rects[j].width) * u64::from(rects[j].height);
-                let u = rects[i].union(rects[j]);
-                let au = u64::from(u.width) * u64::from(u.height);
+        let mut best_key = (u64::MAX, u8::MAX);
+        for i in 0..regions.len() {
+            let ai = rect_area(regions[i].rect);
+            for j in (i + 1)..regions.len() {
+                let aj = rect_area(regions[j].rect);
+                let mut u = regions[i].rect.union(regions[j].rect);
+                if regions[i].class.max(regions[j].class) == SurfaceClass::PhotoRaw {
+                    u = align_rect_4px(u, max_w, max_h);
+                }
+                let au = rect_area(u);
                 let waste = au.saturating_sub(ai + aj);
-                if waste < best_waste {
-                    best_waste = waste;
+                let diff_wf = u8::from(
+                    regions[i].waveform != regions[j].waveform
+                        || regions[i].flashing != regions[j].flashing,
+                );
+                let key = (waste, diff_wf);
+                if key < best_key {
+                    best_key = key;
                     best_pair = (i, j);
                 }
             }
         }
         let (i, j) = best_pair;
-        rects[i] = rects[i].union(rects[j]);
-        rects.swap_remove(j);
-        merge_overlapping(rects);
+        regions[i] = merge_regions(regions[i], regions[j], max_w, max_h);
+        regions.swap_remove(j);
+        resolve_overlaps(regions, max_w, max_h, false);
     }
 }
 
@@ -635,10 +982,350 @@ mod tests {
         assert_eq!(plan.waveform, RefreshWaveform::Gc16);
         assert_eq!(plan.max_class, SurfaceClass::PhotoRaw);
         assert_eq!(plan.rect_count, 1);
+        assert_eq!(plan.region_count, 1);
         let r = plan.rects[0];
+        assert_eq!(r, plan.active_regions()[0].rect);
         assert_eq!(r.x % 4, 0);
         assert_eq!(r.y % 4, 0);
         assert_eq!(r.width % 4, 0);
         assert_eq!(r.height % 4, 0);
+    }
+
+    #[test]
+    fn mixed_binary_press_and_photo_produces_two_disjoint_priority_ordered_regions() {
+        for intent in [RefreshIntent::FastPress, RefreshIntent::Auto] {
+            let mut differ = TileDiffer::new(1860, 2480);
+            let mut dl = DisplayList::new();
+            let screen = RectI32::new(0, 0, 1860, 2480);
+
+            // Baseline white Binary frame.
+            dl.push(TaggedCmd {
+                cmd: PaintCmd::FillRect {
+                    rect: screen,
+                    color: Gray::WHITE,
+                    radius: 0,
+                },
+                bounds: screen,
+                clip: screen,
+                class: SurfaceClass::Binary,
+            });
+            let _ = differ.diff(&dl, RefreshIntent::Auto, true);
+
+            // Frame 1: Binary button press + PhotoRaw thumbnail on the same frame.
+            let btn_rect = RectI32::new(64, 64, 192, 128);
+            dl.push(TaggedCmd {
+                cmd: PaintCmd::FillRect {
+                    rect: btn_rect,
+                    color: Gray::BLACK,
+                    radius: 0,
+                },
+                bounds: btn_rect,
+                clip: screen,
+                class: SurfaceClass::Binary,
+            });
+            let img = GrayImageRef::from_vec(vec![120u8; 256 * 256], 256, 256, 1, SurfaceClass::PhotoRaw);
+            let photo_rect = RectI32::new(640, 896, 256, 256);
+            dl.push(TaggedCmd {
+                cmd: PaintCmd::DrawImage {
+                    dst: photo_rect,
+                    src_crop: RectI32::new(0, 0, 256, 256),
+                    image: img,
+                },
+                bounds: photo_rect,
+                clip: screen,
+                class: SurfaceClass::PhotoRaw,
+            });
+
+            let plan = differ.diff(&dl, intent, false);
+            assert_eq!(plan.region_count, 2, "intent={intent:?}");
+            assert_eq!(plan.rect_count, 2, "intent={intent:?}");
+
+            let regions = plan.active_regions();
+            // Priority order: Binary -> DU first, PhotoRaw -> GC16 second.
+            assert_eq!(regions[0].class, SurfaceClass::Binary);
+            assert_eq!(regions[0].waveform, RefreshWaveform::Du);
+            assert!(!regions[0].flashing);
+            assert_eq!(regions[0].rect, btn_rect.to_physical_rect());
+
+            assert_eq!(regions[1].class, SurfaceClass::PhotoRaw);
+            assert_eq!(regions[1].waveform, RefreshWaveform::Gc16);
+            assert!(!regions[1].flashing);
+            assert_eq!(regions[1].rect, photo_rect.to_physical_rect());
+            assert_eq!(regions[1].rect.x % 4, 0);
+            assert_eq!(regions[1].rect.y % 4, 0);
+            assert_eq!(regions[1].rect.width % 4, 0);
+            assert_eq!(regions[1].rect.height % 4, 0);
+
+            assert!(!rects_overlap(regions[0].rect, regions[1].rect));
+            // Legacy summary mirrors stay consistent.
+            assert_eq!(plan.active_rects(), &[regions[0].rect, regions[1].rect]);
+            assert_eq!(plan.max_class, SurfaceClass::PhotoRaw);
+            assert_eq!(plan.waveform, RefreshWaveform::Gc16);
+            assert!(!plan.flashing);
+        }
+    }
+
+    #[test]
+    fn non_overlapping_resolver_trims_small_overlap_and_upgrades_large_overlap() {
+        // Case 1: 10% overlap (<= 30%) trims lower-fidelity Binary strip away from PhotoRaw.
+        let mut small = vec![
+            DamageRegion {
+                rect: PhysicalRect {
+                    x: 0,
+                    y: 128,
+                    width: 640,
+                    height: 64,
+                },
+                class: SurfaceClass::Binary,
+                waveform: RefreshWaveform::Du,
+                flashing: false,
+                animation: None,
+            },
+            DamageRegion {
+                rect: PhysicalRect {
+                    x: 576,
+                    y: 128,
+                    width: 256,
+                    height: 256,
+                },
+                class: SurfaceClass::PhotoRaw,
+                waveform: RefreshWaveform::Gc16,
+                flashing: false,
+                animation: None,
+            },
+        ];
+        resolve_non_overlapping_regions(&mut small, 1860, 2480, MAX_DAMAGE_RECTS);
+        assert_eq!(small.len(), 2);
+        assert_eq!(small[0].waveform, RefreshWaveform::Du);
+        assert_eq!(
+            small[0].rect,
+            PhysicalRect {
+                x: 0,
+                y: 128,
+                width: 576,
+                height: 64,
+            }
+        );
+        assert_eq!(small[1].waveform, RefreshWaveform::Gc16);
+        assert_eq!(
+            small[1].rect,
+            PhysicalRect {
+                x: 576,
+                y: 128,
+                width: 256,
+                height: 256,
+            }
+        );
+        assert!(!rects_overlap(small[0].rect, small[1].rect));
+
+        // Case 2: 75% overlap (> 30%) merges and upgrades to higher-fidelity PhotoRaw GC16.
+        let mut large = vec![
+            DamageRegion {
+                rect: PhysicalRect {
+                    x: 100,
+                    y: 100,
+                    width: 128,
+                    height: 128,
+                },
+                class: SurfaceClass::Binary,
+                waveform: RefreshWaveform::Du,
+                flashing: false,
+                animation: None,
+            },
+            DamageRegion {
+                rect: PhysicalRect {
+                    x: 132,
+                    y: 100,
+                    width: 256,
+                    height: 256,
+                },
+                class: SurfaceClass::PhotoRaw,
+                waveform: RefreshWaveform::Gc16,
+                flashing: false,
+                animation: None,
+            },
+        ];
+        resolve_non_overlapping_regions(&mut large, 1860, 2480, MAX_DAMAGE_RECTS);
+        assert_eq!(large.len(), 1);
+        assert_eq!(large[0].class, SurfaceClass::PhotoRaw);
+        assert_eq!(large[0].waveform, RefreshWaveform::Gc16);
+        assert_eq!(large[0].rect.x % 4, 0);
+        assert_eq!(large[0].rect.y % 4, 0);
+        assert_eq!(large[0].rect.width % 4, 0);
+        assert_eq!(large[0].rect.height % 4, 0);
+    }
+
+    #[test]
+    fn non_overlapping_invariant_holds_under_arbitrary_multi_class_inputs() {
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next_u32 = || -> u32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 32) as u32
+        };
+
+        let classes = [SurfaceClass::Binary, SurfaceClass::UiGray, SurfaceClass::PhotoRaw];
+        let waveforms = [
+            RefreshWaveform::A2,
+            RefreshWaveform::Du,
+            RefreshWaveform::Gl16,
+            RefreshWaveform::Gc16,
+        ];
+
+        for case in 0..64 {
+            let count = 2 + (next_u32() as usize % 10);
+            let mut input = Vec::with_capacity(count);
+            for _ in 0..count {
+                let x = (next_u32() % 1600) as i32;
+                let y = (next_u32() % 2200) as i32;
+                let w = 16 + (next_u32() % 240);
+                let h = 16 + (next_u32() % 240);
+                let cls = classes[(next_u32() as usize) % classes.len()];
+                let wf = match cls {
+                    SurfaceClass::PhotoRaw => RefreshWaveform::Gc16,
+                    SurfaceClass::UiGray => RefreshWaveform::Gl16,
+                    SurfaceClass::Binary => waveforms[(next_u32() as usize) % waveforms.len()],
+                };
+                let flashing = wf == RefreshWaveform::Gc16 && (next_u32() % 5 == 0);
+                input.push(DamageRegion {
+                    rect: PhysicalRect {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                    },
+                    class: cls,
+                    waveform: wf,
+                    flashing,
+                    animation: None,
+                });
+            }
+
+            let mut resolved = input.clone();
+            resolve_non_overlapping_regions(&mut resolved, 1860, 2480, MAX_DAMAGE_RECTS);
+
+            assert!(
+                resolved.len() <= MAX_DAMAGE_RECTS,
+                "case {case}: len {} > MAX_DAMAGE_RECTS",
+                resolved.len()
+            );
+
+            // 1. Strict pairwise non-overlap and 4px PhotoRaw alignment.
+            for i in 0..resolved.len() {
+                assert!(resolved[i].rect.width > 0 && resolved[i].rect.height > 0);
+                if resolved[i].class == SurfaceClass::PhotoRaw {
+                    assert_eq!(resolved[i].rect.x % 4, 0);
+                    assert_eq!(resolved[i].rect.y % 4, 0);
+                    assert_eq!(resolved[i].rect.width % 4, 0);
+                    assert_eq!(resolved[i].rect.height % 4, 0);
+                }
+                for j in (i + 1)..resolved.len() {
+                    assert!(
+                        !rects_overlap(resolved[i].rect, resolved[j].rect),
+                        "case {case}: overlap between {:?} and {:?}",
+                        resolved[i],
+                        resolved[j]
+                    );
+                }
+            }
+
+            // 2. Priority ordering: fast waveforms before heavier, smaller area first on ties.
+            for pair in resolved.windows(2) {
+                let k0 = (waveform_fidelity(pair[0].waveform), pair[0].flashing, pair[0].area());
+                let k1 = (waveform_fidelity(pair[1].waveform), pair[1].flashing, pair[1].area());
+                assert!(k0 <= k1, "case {case}: unsorted pair {pair:?}");
+            }
+
+            // 3. Every input corner/center pixel remains covered at >= original fidelity & class.
+            for orig in &input {
+                let samples = [
+                    (orig.rect.x, orig.rect.y),
+                    (
+                        orig.rect.x + (orig.rect.width as i32) - 1,
+                        orig.rect.y + (orig.rect.height as i32) - 1,
+                    ),
+                    (
+                        orig.rect.x + (orig.rect.width as i32) / 2,
+                        orig.rect.y + (orig.rect.height as i32) / 2,
+                    ),
+                ];
+                for (px, py) in samples {
+                    let cover = resolved.iter().find(|r| {
+                        px >= r.rect.x
+                            && py >= r.rect.y
+                            && px < r.rect.x + r.rect.width as i32
+                            && py < r.rect.y + r.rect.height as i32
+                    });
+                    let cov = cover.unwrap_or_else(|| {
+                        panic!("case {case}: pixel ({px},{py}) from {orig:?} lost in {resolved:?}")
+                    });
+                    assert!(
+                        waveform_fidelity(cov.waveform) >= waveform_fidelity(orig.waveform),
+                        "case {case}: pixel ({px},{py}) downgraded waveform from {:?} to {:?}",
+                        orig.waveform,
+                        cov.waveform
+                    );
+                    assert!(
+                        cov.class >= orig.class,
+                        "case {case}: pixel ({px},{py}) downgraded class from {:?} to {:?}",
+                        orig.class,
+                        cov.class
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hollow_binary_outline_enclosing_photo_upgrades_to_photo_gc16() {
+        let mut differ = TileDiffer::new(512, 512);
+        let mut dl = DisplayList::new();
+        let screen = RectI32::new(0, 0, 512, 512);
+        dl.push(TaggedCmd {
+            cmd: PaintCmd::FillRect {
+                rect: screen,
+                color: Gray::WHITE,
+                radius: 0,
+            },
+            bounds: screen,
+            clip: screen,
+            class: SurfaceClass::Binary,
+        });
+        let img = GrayImageRef::from_vec(vec![128u8; 64 * 64], 64, 64, 1, SurfaceClass::PhotoRaw);
+        let inner_photo = RectI32::new(128, 128, 64, 64);
+        dl.push(TaggedCmd {
+            cmd: PaintCmd::DrawImage {
+                dst: inner_photo,
+                src_crop: RectI32::new(0, 0, 64, 64),
+                image: img,
+            },
+            bounds: inner_photo,
+            clip: screen,
+            class: SurfaceClass::PhotoRaw,
+        });
+        let _ = differ.diff(&dl, RefreshIntent::Auto, true);
+
+        // Draw a Binary border wrapping around the static PhotoRaw tile without touching it.
+        let frame = RectI32::new(64, 64, 192, 192);
+        dl.push(TaggedCmd {
+            cmd: PaintCmd::StrokeRect {
+                rect: frame,
+                color: Gray::BLACK,
+                width: 4,
+                radius: 0,
+                dashed: false,
+                dash_len: 0,
+                dash_gap: 0,
+            },
+            bounds: frame,
+            clip: screen,
+            class: SurfaceClass::Binary,
+        });
+
+        let plan = differ.diff(&dl, RefreshIntent::FastPress, false);
+        assert_eq!(plan.region_count, 1);
+        assert_eq!(plan.active_regions()[0].class, SurfaceClass::PhotoRaw);
+        assert_eq!(plan.active_regions()[0].waveform, RefreshWaveform::Gc16);
     }
 }
