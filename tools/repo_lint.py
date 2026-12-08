@@ -73,7 +73,7 @@ CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
 MAX_APP_LAUNCH_SH_LINES = 300
 MAX_STAGED_APP_FONT_BYTES = 2 * 1024 * 1024
 _APP_SKIP_DIRS: frozenset[str] = frozenset(
-    {".git", "target", "third_party", "vendor", "node_modules"}
+    {".git", "target", "third_party", "upstream", "vendor", "node_modules"}
 )
 _APP_STAGING_FONT_DIRS: frozenset[str] = frozenset({"packaging", "dist", "release"})
 _FONT_EXTS: frozenset[str] = frozenset({".otf", ".ttf", ".ttc"})
