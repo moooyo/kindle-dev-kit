@@ -45,14 +45,16 @@ pub const EVDEV_READ_BATCH: usize = 32;
 pub const MAX_MT_SLOTS: usize = 4;
 
 /// Delay in milliseconds after a `RefreshIntent::FastFirstScreen { fast_text: true }`
-/// Frame #0 `A2` flush before automatically firing a silent non-flashing `GL16`
-/// refinement pass to restore anti-aliased text crispness.
-pub const FAST_FIRST_SCREEN_REFINE_DELAY_MS: u64 = 180;
+/// Frame #0 `DU` flush before automatically firing a silent non-flashing `GL16`
+/// refinement pass to restore anti-aliased text crispness. Set above Scribe's
+/// ~212 ms hardware `DU` completion time so the refinement never collides with
+/// the in-flight `DU` waveform.
+pub const FAST_FIRST_SCREEN_REFINE_DELAY_MS: u64 = 260;
 
-/// Debounce delay in milliseconds after the last `RefreshIntent::FastUi` (`A2`
+/// Debounce delay in milliseconds after the last `RefreshIntent::FastUi` (`DU`
 /// fast burst on lists, shelf pagination, touch keyboards, or sliders) before
 /// automatically firing ONE merged silent non-flashing `GL16` refinement pass.
-pub const FAST_UI_REFINE_DELAY_MS: u64 = 200;
+pub const FAST_UI_REFINE_DELAY_MS: u64 = 260;
 
 // Linux `evdev` event type & code constants (defined explicitly for zero extra deps).
 pub const EV_SYN: u16 = 0x00;
@@ -1794,12 +1796,15 @@ where
     pub fn poll_timers(&mut self, now: Instant) -> io::Result<Vec<DamagePlan>> {
         let mut plans = Vec::new();
 
-        // 0. Due silent post-Frame-0 GL16 refinement for `FastFirstScreen { fast_text: true }`.
+        // 0. Due silent post-DU GL16 refinement (`FastFirstScreen` / `FastUi`).
+        // Always drain active waveform completion BEFORE submitting the full-region
+        // GL16 refine so MTK hwtcon_v2 never collides with an in-flight DU waveform.
         if self.phase == LifecyclePhase::Active
             && let Some(refine) = self.first_screen_refine
             && now >= refine.deadline
         {
             self.first_screen_refine = None;
+            self.runtime.backend_mut().wait_for_complete()?;
             self.runtime.backend_mut().present(&refine.plan)?;
             self.notify_ui_rendered_over_ink(&refine.plan)?;
             plans.push(refine.plan);
@@ -4127,16 +4132,16 @@ mod tests {
         assert_eq!(p2.waveform, RefreshWaveform::Du);
         assert_ne!(p2.force_monochrome_mask, 0);
 
-        // At t0 + 210ms (200ms after first tap, only 120ms after second tap): must NOT fire yet!
+        // At t0 + 90 + (FAST_UI_REFINE_DELAY_MS - 1): must NOT fire yet!
         assert!(
-            core.poll_timers(t0 + Duration::from_millis(210))
+            core.poll_timers(t0 + Duration::from_millis(90 + FAST_UI_REFINE_DELAY_MS - 1))
                 .unwrap()
                 .is_empty()
         );
-        // At t0 + 290ms (200ms after second tap): fires ONE silent non-flashing GL16 refine pass
+        // At t0 + 90 + FAST_UI_REFINE_DELAY_MS: fires ONE silent non-flashing GL16 refine pass
         // with `force_full_mask` set so MTK hwtcon_v2 unconditionally re-drives unchanged pixels!
         let refined = core
-            .poll_timers(t0 + Duration::from_millis(290))
+            .poll_timers(t0 + Duration::from_millis(90 + FAST_UI_REFINE_DELAY_MS))
             .unwrap();
         assert_eq!(refined.len(), 1);
         assert_eq!(refined[0].waveform, RefreshWaveform::Gl16);

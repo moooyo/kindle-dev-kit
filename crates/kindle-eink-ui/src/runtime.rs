@@ -1196,22 +1196,30 @@ mod linux_fb {
             }
 
             let fd = self.file.as_raw_fd();
-            // Wait ONLY for overlapping in-flight updates to copy `/dev/fb0` into
-            // the EPDC working buffer before writing shadow -> fb0.
-            let sub_supported = &mut self.submission_wait_supported;
-            let pending_complete = &mut self.pending_complete;
-            let collision_count = &mut self.collision_count;
-            let last_collision_test = &mut self.last_collision_test;
-            self.in_flight.wait_for_overlapping(fb_rect, |marker| {
-                Self::wait_for_buffer_reuse(
-                    fd,
-                    marker,
-                    sub_supported,
-                    pending_complete,
-                    collision_count,
-                    last_collision_test,
-                )
-            })?;
+            if force_full {
+                // Full-region re-drive (e.g. silent post-DU GL16 refinement) must wait
+                // for prior overlapping waveforms to FINISH driving the panel, not just
+                // copy `/dev/fb0`, or MTK hwtcon_v2 will report an LUT collision and
+                // drop/corrupt the refinement pass.
+                self.wait_for_complete()?;
+            } else {
+                // Wait ONLY for overlapping in-flight updates to copy `/dev/fb0` into
+                // the EPDC working buffer before writing shadow -> fb0.
+                let sub_supported = &mut self.submission_wait_supported;
+                let pending_complete = &mut self.pending_complete;
+                let collision_count = &mut self.collision_count;
+                let last_collision_test = &mut self.last_collision_test;
+                self.in_flight.wait_for_overlapping(fb_rect, |marker| {
+                    Self::wait_for_buffer_reuse(
+                        fd,
+                        marker,
+                        sub_supported,
+                        pending_complete,
+                        collision_count,
+                        last_collision_test,
+                    )
+                })?;
+            }
 
             self.copy_shadow_rect_to_fb(fb_rect);
 
@@ -1253,7 +1261,6 @@ mod linux_fb {
             Ok(())
         }
 
-        #[allow(clippy::too_many_arguments)]
         #[allow(clippy::too_many_arguments)]
         fn send_update_ioctl(
             fd: libc::c_int,
