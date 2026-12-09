@@ -915,7 +915,7 @@ mod tests {
             .render_frame(RefreshIntent::FastFirstScreen { fast_text: true })
             .unwrap();
         assert_eq!(plan.region_count, 1);
-        assert_eq!(plan.active_regions()[0].waveform, RefreshWaveform::A2);
+        assert_eq!(plan.active_regions()[0].waveform, RefreshWaveform::Du);
         assert_eq!(plan.active_regions()[0].class, SurfaceClass::UiGray);
         assert!(plan.region_force_monochrome(0));
         rt.backend().assert_du_updates_strictly_binary();

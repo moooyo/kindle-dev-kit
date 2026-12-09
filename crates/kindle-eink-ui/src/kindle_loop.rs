@@ -1505,9 +1505,11 @@ where
                     ch,
                     crate::diff::MAX_DAMAGE_RECTS,
                 );
+                let count = refine_regions.len().min(crate::diff::MAX_DAMAGE_RECTS);
+                let full_mask = if count >= 8 { 0xFF } else { (1u8 << count) - 1 };
                 self.first_screen_refine = Some(PendingFirstScreenRefine {
                     deadline: now + Duration::from_millis(delay_ms),
-                    plan: DamagePlan::from_regions(&refine_regions),
+                    plan: DamagePlan::from_regions_with_masks(&refine_regions, 0, full_mask),
                 });
             }
             return;
@@ -4042,11 +4044,11 @@ mod tests {
         assert_eq!(core.runtime().frame_count(), 0);
         assert!(!prepared.plan.is_empty());
 
-        // Committing after DISPLAY_READY presents Frame #0 in fast A2 with force_monochrome.
+        // Committing after DISPLAY_READY presents Frame #0 in fast DU with force_monochrome.
         let frame0 = core.commit_initial_frame_at(prepared, now).unwrap();
         assert_eq!(core.runtime().backend().history().len(), 1);
         assert_eq!(core.runtime().frame_count(), 1);
-        assert_eq!(frame0.waveform, RefreshWaveform::A2);
+        assert_eq!(frame0.waveform, RefreshWaveform::Du);
         assert!(!frame0.flashing);
         assert_ne!(frame0.force_monochrome_mask, 0);
 
@@ -4112,17 +4114,17 @@ mod tests {
         let t0 = Instant::now();
         let _ = core.render_initial_frame_at(t0).unwrap();
 
-        // Rapid burst: 2 fast typing updates 80 ms apart stay on instant A2 + debounce deadline.
+        // Rapid burst: 2 fast typing updates 80 ms apart stay on instant DU + debounce deadline.
         let p1 = core
             .dispatch_action_at(BurstAct::Type("AB".into()), t0 + Duration::from_millis(10))
             .unwrap();
-        assert_eq!(p1.waveform, RefreshWaveform::A2);
+        assert_eq!(p1.waveform, RefreshWaveform::Du);
         assert_ne!(p1.force_monochrome_mask, 0);
 
         let p2 = core
             .dispatch_action_at(BurstAct::Type("ABC".into()), t0 + Duration::from_millis(90))
             .unwrap();
-        assert_eq!(p2.waveform, RefreshWaveform::A2);
+        assert_eq!(p2.waveform, RefreshWaveform::Du);
         assert_ne!(p2.force_monochrome_mask, 0);
 
         // At t0 + 210ms (200ms after first tap, only 120ms after second tap): must NOT fire yet!
@@ -4131,13 +4133,15 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        // At t0 + 290ms (200ms after second tap): fires ONE silent non-flashing GL16 refine pass!
+        // At t0 + 290ms (200ms after second tap): fires ONE silent non-flashing GL16 refine pass
+        // with `force_full_mask` set so MTK hwtcon_v2 unconditionally re-drives unchanged pixels!
         let refined = core
             .poll_timers(t0 + Duration::from_millis(290))
             .unwrap();
         assert_eq!(refined.len(), 1);
         assert_eq!(refined[0].waveform, RefreshWaveform::Gl16);
         assert!(!refined[0].flashing);
+        assert!(refined[0].region_force_full(0));
         core.runtime().backend().assert_du_updates_strictly_binary();
     }
 }

@@ -1165,6 +1165,7 @@ mod linux_fb {
             &mut self,
             region: &DamageRegion,
             force_monochrome: bool,
+            force_full: bool,
             skip_binary_guard: bool,
         ) -> io::Result<()> {
             self.sync_shadow_if_stale();
@@ -1227,6 +1228,7 @@ mod linux_fb {
                     night_mode_hw,
                     fb_rect,
                     &effective,
+                    force_full,
                     marker,
                 )
             })?;
@@ -1252,6 +1254,7 @@ mod linux_fb {
         }
 
         #[allow(clippy::too_many_arguments)]
+        #[allow(clippy::too_many_arguments)]
         fn send_update_ioctl(
             fd: libc::c_int,
             abi_slot: &mut Option<EpdcAbi>,
@@ -1260,6 +1263,7 @@ mod linux_fb {
             night_mode_hw: bool,
             fb_rect: PhysicalRect,
             region: &DamageRegion,
+            force_full: bool,
             marker: u32,
         ) -> io::Result<()> {
             let update_region = UpdateRect {
@@ -1268,7 +1272,7 @@ mod linux_fb {
                 width: fb_rect.width,
                 height: fb_rect.height,
             };
-            let update_mode = if region.flashing {
+            let update_mode = if region.flashing || force_full {
                 UPDATE_MODE_FULL
             } else {
                 UPDATE_MODE_PARTIAL
@@ -1467,7 +1471,12 @@ mod linux_fb {
 
         fn present(&mut self, plan: &DamagePlan) -> io::Result<()> {
             for (idx, region) in plan.active_regions().iter().enumerate() {
-                self.present_region(region, plan.region_force_monochrome(idx), false)?;
+                self.present_region(
+                    region,
+                    plan.region_force_monochrome(idx),
+                    plan.region_force_full(idx),
+                    false,
+                )?;
             }
             Ok(())
         }
@@ -1475,7 +1484,8 @@ mod linux_fb {
         fn present_direct_region(&mut self, region: &DamageRegion) -> io::Result<()> {
             let skip_binary_guard =
                 matches!(region.waveform, RefreshWaveform::A2 | RefreshWaveform::Du);
-            self.present_region(region, skip_binary_guard, skip_binary_guard)
+            let force_full = region.waveform == RefreshWaveform::Gl16;
+            self.present_region(region, skip_binary_guard, force_full, skip_binary_guard)
         }
 
         fn present_direct_scanout(
@@ -1565,6 +1575,7 @@ mod linux_fb {
             let rotation = self.rotation;
             let night_mode_hw = self.night_mode_hw;
             let abi_slot = &mut self.abi;
+            let force_full = plan.region_force_full(0);
             let marker = self.markers.submit_checked(|marker| {
                 Self::send_update_ioctl(
                     fd,
@@ -1574,6 +1585,7 @@ mod linux_fb {
                     night_mode_hw,
                     fb_rect,
                     &region,
+                    force_full,
                     marker,
                 )
             })?;

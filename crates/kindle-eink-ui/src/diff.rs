@@ -72,8 +72,13 @@ pub struct DamagePlan {
     pub animation: Option<SwipeDirection>,
     /// Bitmask (`1 << idx`) marking regions intentionally scheduled with
     /// hardware `EPDC_FLAG_FORCE_MONOCHROME` (e.g. `FastFirstScreen { fast_text: true }`
-    /// routing `UiGray` text bands to fast `DU`).
+    /// or `FastUi` routing `UiGray`/`PhotoRaw` regions to fast `DU`).
     pub force_monochrome_mask: u8,
+    /// Bitmask (`1 << idx`) marking non-flashing refinement regions (such as
+    /// post-`DU` silent `GL16` refinement) that must pass `UPDATE_MODE_FULL` so
+    /// MTK `hwtcon_v2` unconditionally re-drives unchanged framebuffer bytes
+    /// into full 16-level grayscale without flashing.
+    pub force_full_mask: u8,
 }
 
 impl DamagePlan {
@@ -88,21 +93,32 @@ impl DamagePlan {
             flashing: false,
             animation: None,
             force_monochrome_mask: 0,
+            force_full_mask: 0,
         }
     }
 
     /// Construct a [`DamagePlan`] from up to [`MAX_DAMAGE_RECTS`] disjoint
     /// [`DamageRegion`]s, keeping summary fields synchronized as mirrors.
     pub fn from_regions(input: &[DamageRegion]) -> Self {
-        Self::from_regions_with_force_mono(input, 0)
+        Self::from_regions_with_masks(input, 0, 0)
     }
 
     /// Construct a [`DamagePlan`] with an explicit per-region
     /// `force_monochrome_mask` (`1 << idx` for intentional `EPDC_FLAG_FORCE_MONOCHROME`
-    /// regions such as `FastFirstScreen { fast_text: true }`).
+    /// regions such as `FastFirstScreen { fast_text: true }` and `FastUi`).
     pub fn from_regions_with_force_mono(
         input: &[DamageRegion],
         force_monochrome_mask: u8,
+    ) -> Self {
+        Self::from_regions_with_masks(input, force_monochrome_mask, 0)
+    }
+
+    /// Construct a [`DamagePlan`] with explicit `force_monochrome_mask` and
+    /// `force_full_mask` (`UPDATE_MODE_FULL` re-drive without flashing waveform).
+    pub fn from_regions_with_masks(
+        input: &[DamageRegion],
+        force_monochrome_mask: u8,
+        force_full_mask: u8,
     ) -> Self {
         let count = input.len().min(MAX_DAMAGE_RECTS);
         if count == 0 {
@@ -139,14 +155,23 @@ impl DamagePlan {
             flashing,
             animation,
             force_monochrome_mask: force_monochrome_mask & valid_bits,
+            force_full_mask: force_full_mask & valid_bits,
         }
     }
 
     /// Return `true` iff region `idx` is explicitly marked for hardware
-    /// `EPDC_FLAG_FORCE_MONOCHROME` (`FastFirstScreen { fast_text: true }`).
+    /// `EPDC_FLAG_FORCE_MONOCHROME` (`FastFirstScreen { fast_text: true }` / `FastUi`).
     #[inline]
     pub const fn region_force_monochrome(&self, idx: usize) -> bool {
         idx < self.region_count && (self.force_monochrome_mask & (1u8 << idx)) != 0
+    }
+
+    /// Return `true` iff region `idx` must pass `UPDATE_MODE_FULL` to force an
+    /// unconditional EPDC re-drive over unchanged framebuffer bytes (e.g. silent
+    /// post-`DU` `GL16` refinement on MTK `hwtcon_v2`).
+    #[inline]
+    pub const fn region_force_full(&self, idx: usize) -> bool {
+        idx < self.region_count && (self.force_full_mask & (1u8 << idx)) != 0
     }
 
     #[inline]
@@ -207,15 +232,19 @@ pub const fn arbitrate_waveform(
     first_frame: bool,
 ) -> (RefreshWaveform, bool) {
     if let RefreshIntent::FastFirstScreen { fast_text } = intent {
+        // Use DU (16->2 LUT) rather than A2 (2->2 LUT): Frame 0 paints over
+        // arbitrary 16-level grayscale Kindle Home pixels where A2 drops gray->black
+        // transitions and tears strokes. Silent GL16 UPDATE_MODE_FULL refinement
+        // restores crisp 16-level anti-aliasing & covers 180 ms later.
         return match max_class {
             SurfaceClass::PhotoRaw | SurfaceClass::UiGray => {
                 if fast_text {
-                    (RefreshWaveform::A2, false)
+                    (RefreshWaveform::Du, false)
                 } else {
                     (RefreshWaveform::Gl16, false)
                 }
             }
-            SurfaceClass::Binary => (RefreshWaveform::A2, false),
+            SurfaceClass::Binary => (RefreshWaveform::Du, false),
         };
     }
 
@@ -225,13 +254,13 @@ pub const fn arbitrate_waveform(
 
     match max_class {
         SurfaceClass::PhotoRaw => match intent {
-            RefreshIntent::FastUi => (RefreshWaveform::A2, false),
+            RefreshIntent::FastUi => (RefreshWaveform::Du, false),
             RefreshIntent::FastPageTurn => (RefreshWaveform::Gl16, false),
             _ => (RefreshWaveform::Gc16, false),
         },
         SurfaceClass::UiGray => match intent {
             RefreshIntent::CleanFlash => (RefreshWaveform::Gc16, true),
-            RefreshIntent::FastUi => (RefreshWaveform::A2, false),
+            RefreshIntent::FastUi => (RefreshWaveform::Du, false),
             RefreshIntent::Auto
             | RefreshIntent::FastPress
             | RefreshIntent::UiNormal
@@ -240,8 +269,8 @@ pub const fn arbitrate_waveform(
             | RefreshIntent::FastFirstScreen { .. } => (RefreshWaveform::Gl16, false),
         },
         SurfaceClass::Binary => match intent {
-            RefreshIntent::FastUi => (RefreshWaveform::A2, false),
-            RefreshIntent::FastPress
+            RefreshIntent::FastUi
+            | RefreshIntent::FastPress
             | RefreshIntent::Auto
             | RefreshIntent::FastFirstScreen { .. } => (RefreshWaveform::Du, false),
             RefreshIntent::UiNormal
@@ -1510,14 +1539,14 @@ mod tests {
             class: SurfaceClass::PhotoRaw,
         });
 
-        // `fast_text: false` splits binary bands (A2) from grayscale/PhotoRaw bands (GL16):
-        // top UiGray (GL16), upper Binary gap (A2), middle PhotoRaw cover (GL16), bottom Binary (A2).
+        // `fast_text: false` splits binary bands (DU) from grayscale/PhotoRaw bands (GL16):
+        // top UiGray (GL16), upper Binary gap (DU), middle PhotoRaw cover (GL16), bottom Binary (DU).
         let plan = differ.diff(&dl, RefreshIntent::FastFirstScreen { fast_text: false }, true);
         let regions = plan.active_regions();
-        assert_eq!(regions.len(), 4, "expected 2 A2 binary bands and 2 GL16 gray/photo bands");
-        // A2 bands must be priority-sorted BEFORE GL16 bands!
-        assert_eq!(regions[0].waveform, RefreshWaveform::A2);
-        assert_eq!(regions[1].waveform, RefreshWaveform::A2);
+        assert_eq!(regions.len(), 4, "expected 2 DU binary bands and 2 GL16 gray/photo bands");
+        // DU bands must be priority-sorted BEFORE GL16 bands!
+        assert_eq!(regions[0].waveform, RefreshWaveform::Du);
+        assert_eq!(regions[1].waveform, RefreshWaveform::Du);
         assert_eq!(regions[2].waveform, RefreshWaveform::Gl16);
         assert_eq!(regions[3].waveform, RefreshWaveform::Gl16);
         assert!(regions[2..].iter().any(|r| r.class == SurfaceClass::PhotoRaw));
@@ -1544,12 +1573,12 @@ mod tests {
         assert_eq!(pr.height % 4, 0);
 
         // `fast_text: true` bursts the entire shelf (including PhotoRaw covers) in a single
-        // full-panel A2 + force_monochrome region, relying on the 180ms silent GL16 refine.
+        // full-panel DU + force_monochrome region, relying on the 180ms silent GL16 refine.
         let mut differ_fast = TileDiffer::new(1860, 2480);
         let fast_cover_plan =
             differ_fast.diff(&dl, RefreshIntent::FastFirstScreen { fast_text: true }, true);
         assert_eq!(fast_cover_plan.region_count, 1);
-        assert_eq!(fast_cover_plan.active_regions()[0].waveform, RefreshWaveform::A2);
+        assert_eq!(fast_cover_plan.active_regions()[0].waveform, RefreshWaveform::Du);
         assert_eq!(fast_cover_plan.active_regions()[0].class, SurfaceClass::PhotoRaw);
         assert!(fast_cover_plan.region_force_monochrome(0));
         assert!(!fast_cover_plan.flashing);
@@ -1571,12 +1600,12 @@ mod tests {
         let text_plan =
             differ2.diff(&dl_text, RefreshIntent::FastFirstScreen { fast_text: true }, true);
         assert_eq!(text_plan.region_count, 1);
-        assert_eq!(text_plan.active_regions()[0].waveform, RefreshWaveform::A2);
+        assert_eq!(text_plan.active_regions()[0].waveform, RefreshWaveform::Du);
         assert!(!text_plan.flashing);
         assert_eq!(text_plan.dirty_area(), 1860 * 2480);
         assert!(text_plan.region_force_monochrome(0));
 
-        // Incremental RefreshIntent::FastUi on UiGray routes to A2 + force_monochrome.
+        // Incremental RefreshIntent::FastUi on UiGray routes to DU + force_monochrome.
         let mut dl_next = DisplayList::new();
         dl_next.push(TaggedCmd {
             cmd: PaintCmd::FillRect {
@@ -1590,7 +1619,7 @@ mod tests {
         });
         let fast_ui_plan = differ2.diff(&dl_next, RefreshIntent::FastUi, false);
         assert!(!fast_ui_plan.is_empty());
-        assert_eq!(fast_ui_plan.waveform, RefreshWaveform::A2);
+        assert_eq!(fast_ui_plan.waveform, RefreshWaveform::Du);
         assert!(!fast_ui_plan.flashing);
         assert!(fast_ui_plan.region_force_monochrome(0));
     }
