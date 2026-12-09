@@ -23,9 +23,8 @@ use kindle_hw::frontlight::{
     FRONTLIGHT_MAX_LEVEL, LightBackend, LightCapabilities, LightKind, LightReply, LightRequest,
     LightResult, LightState, LightWorker, clamp_level,
 };
-use kindle_hw::orientation::NativePortraitOrientation;
 use kindle_hw::refresh::RefreshWaveform;
-use kindle_hw::supervisor_protocol::{SnapshotEpdc, SnapshotPortrait};
+use kindle_hw::supervisor_protocol::SnapshotEpdc;
 use kindle_hw::supervisor_sock::{IpcMessage, IpcMsgType};
 use kindle_hw::wake_pipe::{WakePipe, poke_pipe};
 
@@ -1984,15 +1983,13 @@ where
     }
 
     fn apply_snapshot_geometry(&mut self, msg: &IpcMessage) {
-        // Portrait-only UI contract: sensors may report multiple orientations,
-        // but the UI strictly renders upright (`Deg0`) or upside-down (`Deg180`)
-        // portrait inside the kernel-rotated `/dev/fb0` (`xres x yres`).
-        let rotation = match msg.portrait() {
-            Some(SnapshotPortrait::Direction(NativePortraitOrientation::Down)) => Rotation::Deg180,
-            _ => Rotation::Deg0,
-        };
+        // Portrait-only UI contract: Kindle's `winmgr` / EPDC driver already
+        // applies hardware scanout rotation (`fb0/rotate`) for both upright
+        // (`U`) and upside-down (`D`) portrait before handing `/dev/fb0` over.
+        // Software must render upright (`Deg0`) inside `/dev/fb0` and never
+        // double-rotate by `fb_rotate` or baseline portrait direction.
         let backend = self.runtime.backend_mut();
-        backend.set_rotation(rotation);
+        backend.set_rotation(Rotation::Deg0);
         match msg.epdc() {
             SnapshotEpdc::Y8 => backend.set_inverted_gray8(false),
             SnapshotEpdc::Y8Inv => backend.set_inverted_gray8(true),
@@ -3348,7 +3345,7 @@ mod tests {
         assert_eq!(wake_ack.msg_type, IpcMsgType::WakeAck);
         assert!(wake_ack.is_ok());
         assert_eq!(core.phase(), LifecyclePhase::Active);
-        assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg180);
+        assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg0);
         assert!(core.runtime().backend().geometry().inverted_gray8);
         assert!(!core.runtime().theme().landscape);
         assert!(core.runtime().backend().last_frame().unwrap().plan.flashing);
