@@ -2060,6 +2060,41 @@ where
         self.baseline_portrait
     }
 
+    /// Current physical holding portrait orientation (`Up` / `Down`), if known.
+    #[inline]
+    pub const fn current_portrait(&self) -> Option<NativePortraitOrientation> {
+        self.current_portrait
+    }
+
+    /// Rotation applied when mapping raw evdev touch and stylus coordinates
+    /// into upright logical UI coordinates.
+    ///
+    /// On Kindle hardware with an accelerometer (e.g. Scribe), the raw touch
+    /// (`pt_mt`) and EMR stylus (`WacomDigitizer`) digitizers are physically
+    /// fixed to the panel's `Up` (`0°`) orientation and do NOT rotate with
+    /// `/dev/fb0/rotate` (`scanout`). Therefore input mapping depends strictly
+    /// on the current physical holding orientation (`Up -> Deg0`,
+    /// `Down -> Deg180`), independent of the framebuffer's `scanout` baseline.
+    /// Fixed-orientation devices without a portrait sensor (`current_portrait
+    /// == None`, e.g. KPW6) fall back to the display backend rotation.
+    #[inline]
+    pub fn input_rotation(&self) -> Rotation {
+        match self.current_portrait {
+            Some(NativePortraitOrientation::Up) => Rotation::Deg0,
+            Some(NativePortraitOrientation::Down) => Rotation::Deg180,
+            None => self.runtime.backend().geometry().rotation,
+        }
+    }
+
+    /// Surface geometry with `rotation` set to [`Self::input_rotation`] for
+    /// decoding raw touch and stylus coordinates into upright logical UI space.
+    #[inline]
+    pub fn input_geometry(&self) -> SurfaceGeometry {
+        let mut geom = self.runtime.backend().geometry();
+        geom.rotation = self.input_rotation();
+        geom
+    }
+
     /// Seed the baseline portrait orientation if `HelloSnapshot` / `WakeReq`
     /// did not supply one (e.g. standalone launch without supervisor IPC).
     pub fn seed_baseline_portrait(&mut self, dir: NativePortraitOrientation) {
@@ -3110,15 +3145,14 @@ mod linux_runner {
         } else {
             None
         };
-        if core.baseline_portrait().is_none() {
-            let fallback_base = portrait_accel
-                .as_ref()
-                .and_then(EvdevPortraitAccelReader::query_current_pose)
-                .or(match obs.rotation {
-                    3 => Some(NativePortraitOrientation::Up),
-                    1 => Some(NativePortraitOrientation::Down),
-                    _ => None,
-                });
+        if core.baseline_portrait().is_none()
+            && let Some(accel) = portrait_accel.as_ref()
+        {
+            let fallback_base = accel.query_current_pose().or(match obs.rotation {
+                3 => Some(NativePortraitOrientation::Up),
+                1 => Some(NativePortraitOrientation::Down),
+                _ => None,
+            });
             if let Some(dir) = fallback_base {
                 core.seed_baseline_portrait(dir);
             }
@@ -3260,17 +3294,27 @@ mod linux_runner {
             if let (Some(accel), Some(slot)) = (portrait_accel.as_mut(), accel_slot)
                 && (pfds[slot].revents & libc::POLLIN) != 0
                 && let Ok(Some(dir)) = accel.read_latest_pose()
+                && core.handle_portrait_orientation(dir)?.is_some()
             {
-                let _ = core.handle_portrait_orientation(dir)?;
+                // Drop any in-flight bezel contact from gripping the device
+                // during the 180-degree rotation so it cannot fire a stray tap.
+                if let Some(reader) = touch.as_deref_mut() {
+                    reader.reset();
+                }
+                if let Some(reader) = stylus.as_deref_mut() {
+                    reader.reset();
+                }
             }
 
             // Drain EMR stylus BEFORE capacitive touch so palm rejection updates
             // immediately when pen hover and palm contact arrive in the same wakeup.
+            // Both digitizers use `core.input_geometry()` (`holding` orientation),
+            // which stays aligned even when `/dev/fb0` scanout started in `Down`.
             if let (Some(reader), Some(slot)) = (stylus.as_deref_mut(), stylus_slot)
                 && (pfds[slot].revents & libc::POLLIN) != 0
             {
                 stylus_events.clear();
-                let geom = core.runtime().backend().geometry();
+                let geom = core.input_geometry();
                 let _ = reader.read_batch(geom, &mut stylus_events)?;
                 for ev in stylus_events.drain(..) {
                     core.handle_stylus(ev)?;
@@ -3284,7 +3328,7 @@ mod linux_runner {
                 && (pfds[slot].revents & libc::POLLIN) != 0
             {
                 touch_events.clear();
-                let geom = core.runtime().backend().geometry();
+                let geom = core.input_geometry();
                 let _ = reader.read_batch(geom, &mut touch_events)?;
                 for ev in touch_events.drain(..) {
                     let _ = core.handle_touch(ev)?;
@@ -3707,41 +3751,52 @@ mod tests {
             Some(NativePortraitOrientation::Up)
         );
 
-        // Live 0 <-> 180 degree flips relative to `Up` baseline.
+        // Live 0 <-> 180 degree flips relative to `Up` baseline (scanout=Up).
         let mut core = make_core(RefreshPolicyConfig::default());
         core.seed_baseline_portrait(NativePortraitOrientation::Up);
         assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg0);
+        assert_eq!(core.input_geometry().rotation, Rotation::Deg0);
 
         // Same direction -> no-op.
         assert!(core.handle_portrait_orientation(NativePortraitOrientation::Up).unwrap().is_none());
         assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg0);
+        assert_eq!(core.input_geometry().rotation, Rotation::Deg0);
 
-        // Flip to Down -> Deg180 + CleanFlash full repaint, stays portrait (!landscape).
+        // Flip to Down -> render=Deg180, input=Deg180, CleanFlash full repaint, stays portrait.
         let plan = core
             .handle_portrait_orientation(NativePortraitOrientation::Down)
             .unwrap()
             .expect("flip to Deg180 should repaint");
         assert!(plan.flashing);
         assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg180);
+        assert_eq!(core.input_geometry().rotation, Rotation::Deg180);
         assert!(!core.runtime().theme().landscape);
 
-        // Flip back to Up -> Deg0 + CleanFlash full repaint.
+        // Flip back to Up -> render=Deg0, input=Deg0, CleanFlash full repaint.
         let plan_back = core
             .handle_portrait_orientation(NativePortraitOrientation::Up)
             .unwrap()
             .expect("flip back to Deg0 should repaint");
         assert!(plan_back.flashing);
         assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg0);
+        assert_eq!(core.input_geometry().rotation, Rotation::Deg0);
 
-        // Starting from `Down` baseline: Down stays Deg0, Up flips to Deg180.
+        // Starting from `Down` baseline (scanout=Down, fb0/rotate=1):
+        // - holding=Down: render=Deg0 (fb0 already hardware-flipped), input=Deg180 (raw touch fixed to Up).
+        // - holding=Up:   render=Deg180 (software-cancels fb0 flip), input=Deg0 (raw touch fixed to Up).
         let mut core_down = make_core(RefreshPolicyConfig::default());
         core_down.seed_baseline_portrait(NativePortraitOrientation::Down);
+        assert_eq!(core_down.runtime().backend().geometry().rotation, Rotation::Deg0);
+        assert_eq!(core_down.input_geometry().rotation, Rotation::Deg180);
         assert!(core_down.handle_portrait_orientation(NativePortraitOrientation::Down).unwrap().is_none());
         assert_eq!(core_down.runtime().backend().geometry().rotation, Rotation::Deg0);
+        assert_eq!(core_down.input_geometry().rotation, Rotation::Deg180);
         assert!(core_down.handle_portrait_orientation(NativePortraitOrientation::Up).unwrap().is_some());
         assert_eq!(core_down.runtime().backend().geometry().rotation, Rotation::Deg180);
+        assert_eq!(core_down.input_geometry().rotation, Rotation::Deg0);
         assert!(core_down.handle_portrait_orientation(NativePortraitOrientation::Down).unwrap().is_some());
         assert_eq!(core_down.runtime().backend().geometry().rotation, Rotation::Deg0);
+        assert_eq!(core_down.input_geometry().rotation, Rotation::Deg180);
     }
 
     #[test]
