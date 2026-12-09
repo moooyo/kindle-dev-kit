@@ -1,0 +1,120 @@
+"""Unit tests for Wave 1 declarative build, sync, shared CA bundle, and extended repo_lint."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+
+TOOLS_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(TOOLS_DIR))
+
+import build_app  # type: ignore[import-not-found]
+import build_shared_assets  # type: ignore[import-not-found]
+import repo_lint  # type: ignore[import-not-found]
+import sync_apps  # type: ignore[import-not-found]
+
+
+class Wave1ToolsTests(unittest.TestCase):
+    def test_build_app_manifest_and_declarative_kual_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            toml_path = root / "kindle-app.toml"
+            toml_path.write_text(
+                '[app]\n'
+                'id = "sample"\n'
+                'name = "Sample Reader"\n'
+                'bin = "sample"\n'
+                'version = "0.2.0"\n'
+                '[build]\n'
+                'features = ["kindle"]\n'
+                'default_args = ["--kindle"]\n'
+                '[kual]\n'
+                'enabled = true\n',
+                encoding="utf-8",
+            )
+            manifest = build_app.load_app_manifest(toml_path)
+            self.assertEqual(manifest.app_id, "sample")
+            self.assertEqual(manifest.cargo_features, ("kindle",))
+
+            staging = root / "staging"
+            build_app.stage_declarative_files(manifest, staging)
+            launch_sh = staging / "sample" / "launch.sh"
+            set_prof = staging / "extensions" / "sample" / "set-profile.sh"
+            menu = json.loads((staging / "extensions" / "sample" / "menu.json").read_text(encoding="utf-8"))
+            self.assertTrue(launch_sh.is_file())
+            self.assertTrue(set_prof.is_file())
+            self.assertEqual(len(menu["items"][0]["items"]), 3)
+
+            # Verify POSIX sh syntax and pw6 acceptance.
+            subprocess.run(["sh", "-n", str(launch_sh)], check=True)
+            subprocess.run(["sh", "-n", str(set_prof)], check=True)
+            env = {"SAMPLE_HOME": str(root / "home"), "PATH": "/usr/bin:/bin"}
+            subprocess.run(["sh", str(set_prof), "pw6"], check=True, env=env)
+            self.assertEqual(
+                (root / "home" / "data" / "device-profile").read_text(encoding="utf-8").strip(),
+                "pw6",
+            )
+
+    def test_build_shared_assets_supports_ca_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ca = root / "ca-bundle.pem"
+            ca.write_text("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", encoding="utf-8")
+            out = root / "shared.tar.gz"
+            manifest = build_shared_assets.build_shared_asset_bundle(
+                out,
+                ca_bundle=ca,
+                version="1.1.0",
+            )
+            self.assertEqual(manifest["version"], "1.1.0")
+            relpaths = [a["relpath"] for a in manifest["assets"]]  # type: ignore[index]
+            self.assertIn("certs/ca-bundle.pem", relpaths)
+            with tarfile.open(out, "r:gz") as tf:
+                names = tf.getnames()
+                self.assertIn("certs/ca-bundle.pem", names)
+                self.assertIn("manifest.json", names)
+
+    def test_repo_lint_enforces_wave1_profile_and_forbidden_deps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "bad-app"
+            (app / "src").mkdir(parents=True)
+            (app / "src" / "main.rs").write_text("fn main() { kindle_hot_pages::record(); }\n", encoding="utf-8")
+            (app / "Cargo.toml").write_text(
+                '[package]\nname = "bad-app"\nversion = "0.1.0"\n'
+                '[dependencies]\n'
+                'owned_ttf_parser = "0.25"\n'
+                'kindle-eink-ui = { path = "../kdk" }\n'
+                '[profile.release]\n'
+                'lto = "thin"\n'
+                'codegen-units = 16\n',
+                encoding="utf-8",
+            )
+            (app / "kindle-app.toml").write_text('[app]\nid = "bad-app"\n', encoding="utf-8")
+            errs = repo_lint.check_app(app)
+            joined = "\n".join(errs)
+            self.assertIn("owned_ttf_parser", joined)
+            self.assertIn('lto = "fat"', joined)
+            self.assertIn('panic = "abort"', joined)
+            self.assertIn("kindle-eink-ui", joined)
+            self.assertIn("kindle-app.toml", joined)
+
+    def test_sync_apps_reports_missing_repo_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = sync_apps.audit_apps(
+                TOOLS_DIR.parent,
+                Path(tmp),
+                apps=("nonexistent-app",),
+                target_sha="0000000000000000000000000000000000000000",
+            )
+            self.assertEqual(len(rows), 1)
+            self.assertFalse(rows[0].aligned)
+            self.assertTrue(rows[0].lint_errors)
+
+
+if __name__ == "__main__":
+    unittest.main()

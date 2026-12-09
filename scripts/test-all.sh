@@ -283,6 +283,33 @@ if command -v zig >/dev/null 2>&1; then
         -o "$TMP_BIN/starter_app_launcher.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/starter_app_launcher.arm"
     echo "ARMv7 musl static starter app_launcher link + ELF check OK: $(ls -lh "$TMP_BIN/starter_app_launcher.arm" | awk '{print $5}')"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static "${CFLAGS[@]}" \
+        -I "$ROOT/c/launcher" \
+        "$TMP_BIN/kindle_hot_pages.arm.o" \
+        "$TMP_BIN/kindle_dbus.arm.o" "$TMP_BIN/kindle_upstart_dbus.arm.o" \
+        "$TMP_BIN/kindle_power_observer.arm.o" \
+        "$TMP_BIN/kindle_evdev_probe.arm.o" "$TMP_BIN/kindle_native_query.arm.o" \
+        "$TMP_BIN/kindle_startup_snapshot.arm.o" \
+        "$TMP_BIN/kindle_launcher.arm.o" "$TMP_BIN/kindle_ipc_sock.arm.o" \
+        "$TMP_BIN/kindle_display_ctl.arm.o" \
+        "$TMP_BIN/kindle_cover_sleep.arm.o" "$TMP_BIN/kindle_supervisor.arm.o" \
+        "$TMP_BIN/kindle_supervisor_runner.arm.o" \
+        "$ROOT/c/launcher/kindle_generic_launcher.c" \
+        -o "$TMP_BIN/kindle_generic_launcher.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/kindle_generic_launcher.arm"
+    echo "ARMv7 musl static kindle_generic_launcher link + ELF check OK: $(ls -lh "$TMP_BIN/kindle_generic_launcher.arm" | awk '{print $5}')"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -mfpu=neon -static -UNDEBUG "${CFLAGS[@]}" \
+        "$ROOT/c/imaging_neon/kindle_imaging_neon.c" \
+        "$ROOT/c/imaging_neon/tests/test_imaging_neon.c" \
+        -lm -o "$TMP_BIN/test_imaging_neon.arm"
+    QEMU_ARM="$(command -v qemu-arm || true)"
+    if [ -z "$QEMU_ARM" ] && [ -x /opt/kindle-toolchain/ubuntu/usr/bin/qemu-arm ]; then
+        QEMU_ARM=/opt/kindle-toolchain/ubuntu/usr/bin/qemu-arm
+    fi
+    if [ -n "$QEMU_ARM" ]; then
+        echo "==> QEMU ARMv7 NEON parity tests ($QEMU_ARM)"
+        "$QEMU_ARM" "$TMP_BIN/test_imaging_neon.arm"
+    fi
     zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
         "${CFLAGS[@]}" -fPIE -pie \
         '-DKINDLE_CATALOG_DOCUMENT_PATH="/mnt/us/documents/Sample.sh"' \

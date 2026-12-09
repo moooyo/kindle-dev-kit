@@ -27,6 +27,14 @@ FORBIDDEN_SLINT_DEPS: tuple[str, ...] = (
     "slint-build",
     "slint-backend-kindle",
 )
+FORBIDDEN_LEGACY_APP_DEPS: tuple[str, ...] = (
+    "owned_ttf_parser",
+)
+REQUIRED_HOT_OPT3_CRATES: tuple[str, ...] = (
+    "kindle-eink-ui",
+    "kindle-hw",
+    "kindle-imaging",
+)
 
 # Allowed `[dependencies]` keys per crate (crate dir name -> (required_allowed, optional_allowed)).
 CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
@@ -463,7 +471,7 @@ def check_app(app_root: Path) -> list[str]:
     ]
     combined_rust = "\n".join(src for _, src in stripped_sources)
 
-    # 1. Zero Slint dependencies + 2. No unused clap in [dependencies].
+    # 1. Zero Slint / forbidden legacy dependencies + 2. No unused clap in [dependencies].
     clap_declared_in: list[Path] = []
     for manifest in manifests:
         rel = manifest.relative_to(root)
@@ -473,8 +481,38 @@ def check_app(app_root: Path) -> list[str]:
                 for pkg in FORBIDDEN_SLINT_DEPS:
                     if pkg in deps:
                         errors.append(f"{rel}: [{sec_name}] forbidden Slint dependency {pkg!r}")
+                for pkg in FORBIDDEN_LEGACY_APP_DEPS:
+                    if pkg in deps:
+                        errors.append(f"{rel}: [{sec_name}] forbidden legacy dependency {pkg!r}")
             if _is_runtime_dep_section(sec_name) and "clap" in deps:
                 clap_declared_in.append(manifest)
+
+        # 7. Root release profile & hot-crate -O3 governance (when [profile.release] exists).
+        if manifest == root / "Cargo.toml" and "profile.release" in sections:
+            rel_prof = sections["profile.release"]
+            if rel_prof.get("lto") != '"fat"':
+                errors.append(f"{rel}: [profile.release] must set lto = \"fat\"")
+            if rel_prof.get("codegen-units") != "1":
+                errors.append(f"{rel}: [profile.release] must set codegen-units = 1")
+            if rel_prof.get("panic") != '"abort"':
+                errors.append(f"{rel}: [profile.release] must set panic = \"abort\"")
+            runtime_deps = sections.get("dependencies", {})
+            for hot in REQUIRED_HOT_OPT3_CRATES:
+                if hot in runtime_deps:
+                    pkg_sec = sections.get(f"profile.release.package.{hot}", {})
+                    if pkg_sec.get("opt-level") != "3":
+                        errors.append(
+                            f"{rel}: [profile.release.package.{hot}] must set opt-level = 3"
+                        )
+
+    # 8. Declarative kindle-app.toml schema validation (when present).
+    app_toml = root / "kindle-app.toml"
+    if app_toml.is_file() and not app_toml.is_symlink():
+        app_sections = _parse_simple_toml(app_toml.read_text(encoding="utf-8"))
+        app_sec = app_sections.get("app", {})
+        for req_key in ("id", "name", "version"):
+            if not app_sec.get(req_key):
+                errors.append(f"kindle-app.toml: [app] missing required key {req_key!r}")
 
     if clap_declared_in and not _CLAP_REF_RE.search(combined_rust):
         for manifest in clap_declared_in:

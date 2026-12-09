@@ -12,6 +12,7 @@
 //!   with size-adaptive E-ink stem-darkening gamma LUT and optional `skrifa` +
 //!   `mmap` font backend.
 
+pub mod app_runner;
 pub mod arena;
 pub mod diff;
 pub mod display_list;
@@ -31,6 +32,7 @@ pub mod theme;
 pub mod types;
 pub mod widgets;
 
+pub use app_runner::{StandardCliArgs, parse_device_profile, parse_standard_args};
 pub use arena::{FrameArena, HitBox, NodeId, TextPagePayload, Ui};
 pub use diff::{
     DamagePlan, DamageRegion, MAX_DAMAGE_RECTS, TILE_SIZE, TileDiffer, arbitrate_waveform,
@@ -69,6 +71,7 @@ pub use layout::{
 };
 pub use preview::{
     PreviewConfig, PreviewResponse, PreviewSession, serve_preview, serve_preview_with_actions,
+    serve_preview_with_event_loop,
 };
 pub use raster::{
     BoundedRasterizer, FLATNESS_PX, MAX_EDGE, MAX_SEGMENTS, MAX_SUBDIV_DEPTH, RasterError,

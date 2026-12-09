@@ -8,15 +8,18 @@
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kindle_hw::profile::DeviceProfile;
 
+use crate::app_runner::parse_device_profile;
 use crate::diff::DamagePlan;
 use crate::font::FontRegistry;
 use crate::headless::HeadlessBackend;
 use crate::input::TouchEvent;
+use crate::kindle_loop::EventLoopCore;
 use crate::runtime::{DisplayBackend, EinkApp, EinkRuntime};
+use crate::stylus::{StylusEvent, StylusSample, StylusTool};
 use crate::surface::Rotation;
 use crate::theme::ThemeMetrics;
 use crate::types::RefreshIntent;
@@ -208,16 +211,45 @@ impl<App: EinkApp> PreviewSession<App> {
             }
             ("POST", "/api/profile") => {
                 let dev = query_param(query, "device").unwrap_or("ksc");
-                let profile = if dev.eq_ignore_ascii_case("kpw6") {
-                    DeviceProfile::Paperwhite6
-                } else {
-                    DeviceProfile::Scribe
+                let Some(profile) = parse_device_profile(dev) else {
+                    return PreviewResponse {
+                        status: "400 Bad Request",
+                        content_type: "text/plain; charset=utf-8",
+                        body: b"unknown device profile (expected pw5|pw6|kpw6|scribe|ksc|scribe2|scribe3|scribe3-nofrontlight)".to_vec(),
+                    };
                 };
                 let _ = self.switch_profile(profile);
                 PreviewResponse {
                     status: "200 OK",
                     content_type: "application/json; charset=utf-8",
                     body: self.state_json().into_bytes(),
+                }
+            }
+            ("POST", "/api/stylus") => {
+                let kind = query_param(query, "kind").unwrap_or("down");
+                let x = query_param(query, "x").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                let y = query_param(query, "y").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                let t = query_param(query, "t").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                let ev = match kind {
+                    "down" => Some(TouchEvent::Down { x, y, time_ms: t }),
+                    "move" => Some(TouchEvent::Move { x, y, time_ms: t }),
+                    "up" => Some(TouchEvent::Up { x, y, time_ms: t }),
+                    "hover_end" => Some(TouchEvent::Cancel),
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    let _ = self.runtime.handle_touch(ev);
+                    PreviewResponse {
+                        status: "200 OK",
+                        content_type: "application/json; charset=utf-8",
+                        body: self.state_json().into_bytes(),
+                    }
+                } else {
+                    PreviewResponse {
+                        status: "400 Bad Request",
+                        content_type: "text/plain; charset=utf-8",
+                        body: b"invalid stylus kind (expected down|move|up|hover_end)".to_vec(),
+                    }
                 }
             }
             ("POST", "/api/dark") => {
@@ -294,9 +326,10 @@ impl<App: EinkApp> PreviewSession<App> {
         };
 
         format!(
-            "{{\"frame\":{},\"profile\":\"{}\",\"logical_w\":{},\"logical_h\":{},\"physical_w\":{},\"physical_h\":{},\"dark\":{},\"landscape\":{},\"heatmap\":{},\"dirty_pct\":{:.1},\"regions\":{}}}",
+            "{{\"frame\":{},\"profile\":\"{}\",\"profile_id\":\"{}\",\"logical_w\":{},\"logical_h\":{},\"physical_w\":{},\"physical_h\":{},\"dark\":{},\"landscape\":{},\"heatmap\":{},\"dirty_pct\":{:.1},\"regions\":{}}}",
             self.runtime.frame_count(),
             profile_str,
+            self.profile.id(),
             theme.logical_width,
             theme.logical_height,
             theme.physical_width,
@@ -353,6 +386,313 @@ pub fn serve_preview_with_actions<App: EinkApp>(
         }
     }
     Ok(())
+}
+
+/// High-parity desktop preview server backed by [`EventLoopCore`], pumping both
+/// `AppProxy` background worker completions and `TimerQueue` expirations
+/// alongside non-blocking HTTP requests.
+pub fn serve_preview_with_event_loop<App, Setup>(
+    app: App,
+    fonts: FontRegistry,
+    config: PreviewConfig,
+    setup: Setup,
+) -> io::Result<()>
+where
+    App: EinkApp,
+    App::Action: Send + 'static,
+    Setup: FnOnce(&mut EventLoopCore<App, HeadlessBackend>),
+{
+    let listener = TcpListener::bind(&config.bind_addr)?;
+    listener.set_nonblocking(true)?;
+    let addr = listener.local_addr()?;
+
+    let rotation = if config.initial_landscape {
+        Rotation::Deg90
+    } else {
+        Rotation::Deg0
+    };
+    let backend = HeadlessBackend::new_for_profile(config.initial_profile, rotation, false);
+    let theme = ThemeMetrics::for_profile_oriented(
+        config.initial_profile,
+        config.initial_landscape,
+        config.initial_dark_mode,
+    );
+    let runtime = EinkRuntime::new(app, backend, theme).with_fonts(fonts);
+    let mut core = EventLoopCore::new(runtime)?;
+    setup(&mut core);
+    let _ = core.render_initial_frame()?;
+
+    let mut profile = config.initial_profile;
+    let mut landscape = config.initial_landscape;
+    let mut heatmap = false;
+    eprintln!("kindle-eink-ui desktop preview (live event loop) listening at http://{addr}/");
+
+    loop {
+        let _ = core.drain_proxy_actions();
+        let _ = core.poll_timers(Instant::now());
+
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = handle_event_loop_connection(
+                    &mut stream,
+                    &mut core,
+                    &mut profile,
+                    &mut landscape,
+                    &mut heatmap,
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        }
+        if core.runtime().should_quit() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn handle_event_loop_connection<App>(
+    stream: &mut TcpStream,
+    core: &mut EventLoopCore<App, HeadlessBackend>,
+    profile: &mut DeviceProfile,
+    landscape: &mut bool,
+    heatmap: &mut bool,
+) -> io::Result<()>
+where
+    App: EinkApp,
+    App::Action: Send + 'static,
+{
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut req_line = String::new();
+    if reader.read_line(&mut req_line)? == 0 || req_line.len() > MAX_HTTP_LINE_BYTES {
+        return Ok(());
+    }
+    let mut header_buf = String::new();
+    for _ in 0..MAX_HTTP_HEADER_LINES {
+        header_buf.clear();
+        let n = reader.read_line(&mut header_buf)?;
+        if n == 0 || header_buf == "\r\n" || header_buf == "\n" {
+            break;
+        }
+    }
+
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET");
+    let target = parts.next().unwrap_or("/");
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+    let resp = match (method, path) {
+        ("GET", "/") => PreviewResponse {
+            status: "200 OK",
+            content_type: "text/html; charset=utf-8",
+            body: VIEWER_HTML.as_bytes().to_vec(),
+        },
+        ("GET", "/frame.png") => {
+            let show_hm = query_param(query, "heatmap").map_or(*heatmap, |v| v == "1" || v == "true");
+            let png = if show_hm {
+                core.runtime().backend().encode_waveform_heatmap_png()
+            } else {
+                core.runtime().backend().encode_png()
+            }
+            .unwrap_or_default();
+            PreviewResponse {
+                status: "200 OK",
+                content_type: "image/png",
+                body: png,
+            }
+        }
+        ("POST", "/api/touch") => {
+            let kind = query_param(query, "kind").unwrap_or("down");
+            let x = query_param(query, "x").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+            let y = query_param(query, "y").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+            let t = query_param(query, "t").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let ev = match kind {
+                "down" => Some(TouchEvent::Down { x, y, time_ms: t }),
+                "move" => Some(TouchEvent::Move { x, y, time_ms: t }),
+                "up" => Some(TouchEvent::Up { x, y, time_ms: t }),
+                "cancel" => Some(TouchEvent::Cancel),
+                _ => None,
+            };
+            if let Some(ev) = ev {
+                let _ = core.handle_touch(ev);
+                PreviewResponse {
+                    status: "200 OK",
+                    content_type: "application/json; charset=utf-8",
+                    body: core_state_json(core.runtime(), *profile, *landscape, *heatmap).into_bytes(),
+                }
+            } else {
+                PreviewResponse {
+                    status: "400 Bad Request",
+                    content_type: "text/plain; charset=utf-8",
+                    body: b"invalid touch kind".to_vec(),
+                }
+            }
+        }
+        ("POST", "/api/stylus") => {
+            let kind = query_param(query, "kind").unwrap_or("down");
+            let x = query_param(query, "x").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+            let y = query_param(query, "y").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+            let pressure = query_param(query, "pressure").and_then(|v| v.parse::<u16>().ok()).unwrap_or(2048);
+            let t = query_param(query, "t").and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let tool = match query_param(query, "tool").unwrap_or("pen") {
+                "eraser" | "rubber" => StylusTool::Rubber,
+                _ => StylusTool::Pen,
+            };
+            let sample = StylusSample {
+                x,
+                y,
+                pressure,
+                max_pressure: 4095,
+                tilt_x: 0,
+                tilt_y: 0,
+                distance: 0,
+                tool,
+                side_button: false,
+                time_ms: t,
+            };
+            let ev = match kind {
+                "down" => Some(StylusEvent::Down(sample)),
+                "move" => Some(StylusEvent::Move(sample)),
+                "up" => Some(StylusEvent::Up(sample)),
+                "hover_end" => Some(StylusEvent::HoverEnd { time_ms: t }),
+                _ => None,
+            };
+            if let Some(ev) = ev {
+                let _ = core.handle_stylus(ev);
+                PreviewResponse {
+                    status: "200 OK",
+                    content_type: "application/json; charset=utf-8",
+                    body: core_state_json(core.runtime(), *profile, *landscape, *heatmap).into_bytes(),
+                }
+            } else {
+                PreviewResponse {
+                    status: "400 Bad Request",
+                    content_type: "text/plain; charset=utf-8",
+                    body: b"invalid stylus kind".to_vec(),
+                }
+            }
+        }
+        ("POST", "/api/profile") => {
+            let dev = query_param(query, "device").unwrap_or("ksc");
+            if let Some(next_prof) = parse_device_profile(dev) {
+                *profile = next_prof;
+                let rot = if *landscape { Rotation::Deg90 } else { Rotation::Deg0 };
+                let dark = core.runtime().theme().dark_surface;
+                *core.runtime_mut().backend_mut() = HeadlessBackend::new_for_profile(next_prof, rot, false);
+                core.runtime_mut()
+                    .set_theme(ThemeMetrics::for_profile_oriented(next_prof, *landscape, dark));
+                let _ = core.runtime_mut().force_full_repaint();
+                PreviewResponse {
+                    status: "200 OK",
+                    content_type: "application/json; charset=utf-8",
+                    body: core_state_json(core.runtime(), *profile, *landscape, *heatmap).into_bytes(),
+                }
+            } else {
+                PreviewResponse {
+                    status: "400 Bad Request",
+                    content_type: "text/plain; charset=utf-8",
+                    body: b"unknown device profile".to_vec(),
+                }
+            }
+        }
+        ("POST", "/api/dark") => {
+            let next = !core.runtime().theme().dark_surface;
+            core.runtime_mut().set_dark_mode(next);
+            let _ = core.runtime_mut().force_full_repaint();
+            PreviewResponse {
+                status: "200 OK",
+                content_type: "application/json; charset=utf-8",
+                body: core_state_json(core.runtime(), *profile, *landscape, *heatmap).into_bytes(),
+            }
+        }
+        ("POST", "/api/rotate") => {
+            *landscape = !*landscape;
+            let rot = if *landscape { Rotation::Deg90 } else { Rotation::Deg0 };
+            let dark = core.runtime().theme().dark_surface;
+            core.runtime_mut().backend_mut().set_rotation(rot);
+            core.runtime_mut()
+                .set_theme(ThemeMetrics::for_profile_oriented(*profile, *landscape, dark));
+            let _ = core.runtime_mut().force_full_repaint();
+            PreviewResponse {
+                status: "200 OK",
+                content_type: "application/json; charset=utf-8",
+                body: core_state_json(core.runtime(), *profile, *landscape, *heatmap).into_bytes(),
+            }
+        }
+        ("POST", "/api/heatmap") => {
+            *heatmap = !*heatmap;
+            PreviewResponse {
+                status: "200 OK",
+                content_type: "application/json; charset=utf-8",
+                body: core_state_json(core.runtime(), *profile, *landscape, *heatmap).into_bytes(),
+            }
+        }
+        ("POST", "/api/refresh") => {
+            let _ = core.runtime_mut().force_full_repaint();
+            PreviewResponse {
+                status: "200 OK",
+                content_type: "application/json; charset=utf-8",
+                body: core_state_json(core.runtime(), *profile, *landscape, *heatmap).into_bytes(),
+            }
+        }
+        ("GET", "/api/state") => PreviewResponse {
+            status: "200 OK",
+            content_type: "application/json; charset=utf-8",
+            body: core_state_json(core.runtime(), *profile, *landscape, *heatmap).into_bytes(),
+        },
+        _ => PreviewResponse {
+            status: "404 Not Found",
+            content_type: "text/plain; charset=utf-8",
+            body: b"Not Found".to_vec(),
+        },
+    };
+
+    let header = format!(
+        "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        resp.status,
+        resp.content_type,
+        resp.body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(&resp.body)?;
+    stream.flush()
+}
+
+fn core_state_json<App: EinkApp>(
+    runtime: &EinkRuntime<App, HeadlessBackend>,
+    profile: DeviceProfile,
+    landscape: bool,
+    heatmap: bool,
+) -> String {
+    let theme = runtime.theme();
+    let profile_str = if profile.is_scribe() { "ksc" } else { "kpw6" };
+    let dirty_pct = runtime
+        .backend()
+        .last_frame()
+        .map(|f| (f.dirty_ratio * 100.0 * 10.0).round() / 10.0)
+        .unwrap_or(0.0);
+    format!(
+        "{{\"frame\":{},\"profile\":\"{}\",\"profile_id\":\"{}\",\"logical_w\":{},\"logical_h\":{},\"physical_w\":{},\"physical_h\":{},\"dark\":{},\"landscape\":{},\"heatmap\":{},\"dirty_pct\":{:.1}}}",
+        runtime.frame_count(),
+        profile_str,
+        profile.id(),
+        theme.logical_width,
+        theme.logical_height,
+        theme.physical_width,
+        theme.physical_height,
+        theme.dark_surface,
+        landscape,
+        heatmap,
+        dirty_pct,
+    )
 }
 
 fn handle_connection<App: EinkApp>(

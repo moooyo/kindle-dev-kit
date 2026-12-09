@@ -43,6 +43,70 @@ pub const MIN_FULL_CJK_FONT_BYTES: u64 = 256 * 1024;
 /// Default subdirectory for shared non-font assets (`<root>/assets`).
 pub const ASSETS_SUBDIR: &str = "assets";
 
+/// Default subdirectory for shared TLS CA certificate bundles (`<root>/certs`).
+pub const CERTS_SUBDIR: &str = "certs";
+
+/// Canonical path to the shared TLS CA bundle on Kindle.
+pub const DEFAULT_CA_BUNDLE_PATH: &str = "/var/local/kindle-shared/certs/ca-bundle.pem";
+
+/// Snapshot of which shared Kindle assets are currently present on disk.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SharedAssetStatus {
+    pub has_manifest: bool,
+    pub has_full_sans: bool,
+    pub has_full_serif: bool,
+    pub has_pinyin_dict: bool,
+    pub has_ca_bundle: bool,
+}
+
+impl SharedAssetStatus {
+    /// Inspect `store` (typically `/var/local/kindle-shared`) without writing or repacking.
+    pub fn inspect(store: &SharedAssetStore) -> Self {
+        let root = store.root();
+        let has_manifest = fs::symlink_metadata(root.join("manifest.json"))
+            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        let has_full_sans = store
+            .find_existing_with_min_bytes(
+                FONTS_SUBDIR,
+                "NotoSansSC-Regular",
+                "otf",
+                MIN_FULL_CJK_FONT_BYTES,
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        let has_full_serif = store
+            .find_existing_with_min_bytes(
+                FONTS_SUBDIR,
+                "NotoSerifSC-Regular",
+                "otf",
+                MIN_FULL_CJK_FONT_BYTES,
+            )
+            .ok()
+            .flatten()
+            .is_some();
+        let has_pinyin_dict = fs::symlink_metadata(root.join("pinyin/dictionary.tsv"))
+            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        let has_ca_bundle = fs::symlink_metadata(root.join("certs/ca-bundle.pem"))
+            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        Self {
+            has_manifest,
+            has_full_sans,
+            has_full_serif,
+            has_pinyin_dict,
+            has_ca_bundle,
+        }
+    }
+
+    /// Returns `true` when full CJK Sans font and Pinyin dictionary are available.
+    pub const fn is_complete_for_cjk(&self) -> bool {
+        self.has_full_sans && self.has_pinyin_dict
+    }
+}
+
 const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0000_0100_0000_01b3;
 

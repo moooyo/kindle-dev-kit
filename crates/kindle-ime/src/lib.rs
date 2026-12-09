@@ -318,6 +318,34 @@ impl Dictionary {
         fallback_tsv.map(Self::from_tsv).unwrap_or_else(Self::empty)
     }
 
+    /// Process-wide lazily loaded shared Pinyin dictionary probing:
+    /// `KINDLE_PINYIN_DICT` env override -> `/var/local/kindle-shared/pinyin/dictionary.tsv`
+    /// -> `<app_data_dir>/pinyin/dictionary.tsv` -> `third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv`
+    /// -> `assets/pinyin/dictionary.tsv`.
+    pub fn shared_global(app_data_dir: Option<&Path>) -> &'static Self {
+        use std::path::PathBuf;
+        use std::sync::OnceLock;
+        static SHARED: OnceLock<Dictionary> = OnceLock::new();
+        SHARED.get_or_init(|| {
+            let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
+            if let Some(env_path) = std::env::var_os("KINDLE_PINYIN_DICT")
+                && !env_path.is_empty()
+            {
+                candidates.push(PathBuf::from(env_path));
+            }
+            candidates.push(PathBuf::from(DEFAULT_SHARED_DICTIONARY_PATH));
+            if let Some(dir) = app_data_dir {
+                candidates.push(dir.join("pinyin/dictionary.tsv"));
+            }
+            candidates.push(PathBuf::from(
+                "third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv",
+            ));
+            candidates.push(PathBuf::from("assets/pinyin/dictionary.tsv"));
+            let refs: Vec<&Path> = candidates.iter().map(PathBuf::as_path).collect();
+            Self::load_shared_or_embedded(&refs, None)
+        })
+    }
+
     /// Number of distinct Pinyin keys loaded in this dictionary.
     pub fn key_count(&self) -> usize {
         self.groups.len()

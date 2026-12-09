@@ -108,6 +108,7 @@ def collect_assets(
     serif_font: Path | None = None,
     extra_fonts: list[Path] | None = None,
     pinyin_dict: Path | None = None,
+    ca_bundle: Path | None = None,
     versioned_font_names: bool = True,
 ) -> list[AssetSpec]:
     """Read and fingerprint all requested shared assets."""
@@ -157,8 +158,24 @@ def collect_assets(
             )
         )
 
+    if ca_bundle is not None:
+        data = _read_regular_asset(ca_bundle, label="CA bundle")
+        relpath = "certs/ca-bundle.pem"
+        seen_relpaths.add(relpath)
+        specs.append(
+            AssetSpec(
+                category="certs",
+                relpath=relpath,
+                source_name=ca_bundle.name,
+                source_path=ca_bundle.resolve(),
+                size=len(data),
+                sha256=hashlib.sha256(data).hexdigest(),
+                fnv1a64=format_fnv1a_64(data),
+            )
+        )
+
     if not specs:
-        raise ValueError("at least one font or pinyin dictionary asset must be supplied")
+        raise ValueError("at least one font, pinyin dictionary, or CA bundle asset must be supplied")
 
     specs.sort(key=lambda item: item.relpath)
     return specs
@@ -264,6 +281,7 @@ def render_install_script(
         'ensure_dir "$TARGET_ROOT"',
         'ensure_dir "$TARGET_ROOT/fonts"',
         'ensure_dir "$TARGET_ROOT/pinyin"',
+        'ensure_dir "$TARGET_ROOT/certs"',
         "",
         "INSTALLED=0",
         "SKIPPED=0",
@@ -363,6 +381,7 @@ def build_shared_asset_bundle(
     serif_font: Path | None = None,
     extra_fonts: list[Path] | None = None,
     pinyin_dict: Path | None = None,
+    ca_bundle: Path | None = None,
     version: str = DEFAULT_VERSION,
     target_root: str = DEFAULT_TARGET_ROOT,
     versioned_font_names: bool = True,
@@ -375,6 +394,7 @@ def build_shared_asset_bundle(
         serif_font=serif_font,
         extra_fonts=extra_fonts,
         pinyin_dict=pinyin_dict,
+        ca_bundle=ca_bundle,
         versioned_font_names=versioned_font_names,
     )
     manifest = build_manifest(assets, version=version, target_root=target_root)
@@ -451,6 +471,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Omit pinyin/dictionary.tsv from the shared asset pack",
     )
     parser.add_argument(
+        "--ca-bundle",
+        type=Path,
+        default=None,
+        help="Optional PEM CA certificate bundle staged to certs/ca-bundle.pem",
+    )
+    parser.add_argument(
         "--version",
         default=DEFAULT_VERSION,
         help=f"Asset pack version string embedded in manifest.json (default: {DEFAULT_VERSION})",
@@ -492,6 +518,7 @@ def main(argv: list[str] | None = None) -> int:
             serif_font=args.serif_font,
             extra_fonts=args.extra_fonts,
             pinyin_dict=pinyin_path,
+            ca_bundle=args.ca_bundle,
             version=args.version,
             target_root=args.target_root,
             versioned_font_names=not args.raw_font_names,
