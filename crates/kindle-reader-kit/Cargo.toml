@@ -1,0 +1,15 @@
+[package]
+name = "kindle-reader-kit"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Unified Kindle E-ink reader architecture shared across book and comic apps (PageScene, ReaderControlPanel, ReaderController, render_reader_view)"
+
+[dependencies]
+kindle-book-kit = { path = "../kindle-book-kit" }
+kindle-comic-kit = { path = "../kindle-comic-kit" }
+kindle-eink-ui = { path = "../kindle-eink-ui" }
+kindle-hw = { path = "../kindle-hw" }
+kindle-imaging = { path = "../kindle-imaging" }
+kindle-text-layout = { path = "../kindle-text-layout" }

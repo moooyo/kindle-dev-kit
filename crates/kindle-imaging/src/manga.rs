@@ -199,6 +199,67 @@ pub fn apply_contrast_lut_inplace(gray: &mut [u8], black_point: u8, white_point:
     apply_lut_inplace(gray, &lut);
 }
 
+/// Apply an in-place 3x3 separable Gaussian unsharp mask (`amount` clamped to
+/// `0.0..=4.0`) to sharpen manga linework after downscaling.
+///
+/// Uses only three `width`-element `u16` row buffers (L1-cache friendly, zero
+/// full-frame allocation). Flat regions remain unchanged and `amount <= 0.0` is
+/// an immediate no-op.
+pub fn apply_unsharp_mask_gray8(pixels: &mut [u8], width: usize, height: usize, amount: f32) {
+    if !amount.is_finite() || amount <= 0.0 || width < 3 || height < 3 {
+        return;
+    }
+    let Some(total) = width.checked_mul(height) else {
+        return;
+    };
+    if pixels.len() < total {
+        return;
+    }
+    let active = &mut pixels[..total];
+    let amt_q8 = (amount.clamp(0.0, 4.0) * 256.0).round() as i32;
+    if amt_q8 <= 0 {
+        return;
+    }
+
+    #[inline]
+    fn horiz_blur_row(src: &[u8], dst: &mut [u16]) {
+        let w = src.len();
+        dst[0] = u16::from(src[0]) * 3 + u16::from(src[1]);
+        for x in 1..(w - 1) {
+            dst[x] = u16::from(src[x - 1]) + u16::from(src[x]) * 2 + u16::from(src[x + 1]);
+        }
+        dst[w - 1] = u16::from(src[w - 2]) + u16::from(src[w - 1]) * 3;
+    }
+
+    let mut h_prev = vec![0u16; width];
+    let mut h_curr = vec![0u16; width];
+    let mut h_next = vec![0u16; width];
+
+    horiz_blur_row(&active[..width], &mut h_curr);
+    h_prev.copy_from_slice(&h_curr);
+
+    for y in 0..height {
+        if y + 1 < height {
+            let next_start = (y + 1) * width;
+            horiz_blur_row(&active[next_start..next_start + width], &mut h_next);
+        } else {
+            h_next.copy_from_slice(&h_curr);
+        }
+
+        let row = &mut active[y * width..(y + 1) * width];
+        for x in 0..width {
+            let blur = (i32::from(h_prev[x]) + i32::from(h_curr[x]) * 2 + i32::from(h_next[x]) + 8) >> 4;
+            let orig = i32::from(row[x]);
+            let detail = orig - blur;
+            let sharpened = orig + ((detail * amt_q8 + if detail >= 0 { 128 } else { -128 }) >> 8);
+            row[x] = sharpened.clamp(0, 255) as u8;
+        }
+
+        std::mem::swap(&mut h_prev, &mut h_curr);
+        std::mem::swap(&mut h_curr, &mut h_next);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PanelBox {
     x: u32,
@@ -593,5 +654,34 @@ mod tests {
         // RTL reads full-height Right panel first, then Left-Top, then Left-Bottom.
         assert!(asym_rtl[0].0 >= 125);
         assert!(asym_rtl[1].0 <= 12 && asym_rtl[1].1 < asym_rtl[2].1);
+    }
+
+    #[test]
+    fn unsharp_mask_sharpens_edges_and_preserves_flat_regions() {
+        // Flat image stays bit-identical.
+        let mut flat = vec![140u8; 32 * 32];
+        apply_unsharp_mask_gray8(&mut flat, 32, 32, 1.5);
+        assert!(flat.iter().all(|&p| p == 140));
+
+        // Zero or negative amount is a no-op.
+        let mut step = vec![200u8; 16 * 16];
+        for y in 0..16 {
+            for x in 8..16 {
+                step[y * 16 + x] = 60;
+            }
+        }
+        let orig = step.clone();
+        apply_unsharp_mask_gray8(&mut step, 16, 16, 0.0);
+        assert_eq!(step, orig);
+
+        // Positive amount increases edge contrast across the vertical stroke boundary (x=7 vs x=8).
+        apply_unsharp_mask_gray8(&mut step, 16, 16, 1.2);
+        let light_edge = step[8 * 16 + 7];
+        let dark_edge = step[8 * 16 + 8];
+        assert!(light_edge > 200, "light side of edge should brighten: {light_edge}");
+        assert!(dark_edge < 60, "dark side of edge should darken: {dark_edge}");
+        // Interior away from the edge remains untouched.
+        assert_eq!(step[8 * 16 + 2], 200);
+        assert_eq!(step[8 * 16 + 13], 60);
     }
 }

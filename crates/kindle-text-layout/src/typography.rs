@@ -305,10 +305,17 @@ pub fn position_line_glyphs_with(
     let mut space_count = 0usize;
     let mut prev_base: Option<(char, f32)> = None;
     let mut first_trim = 0.0_f32;
+    let line_len = line_text.len();
 
-    for ch in line_text.chars() {
+    for (byte_index, raw_ch) in line_text.char_indices() {
+        let is_last_char = byte_index + raw_ch.len_utf8() == line_len;
+        if raw_ch == '\u{00AD}' && !is_last_char {
+            // Soft hyphen is invisible mid-line.
+            continue;
+        }
+        let ch = if raw_ch == '\u{00AD}' { '-' } else { raw_ch };
         if is_combining_mark(ch) && prev_base.is_some() {
-            raw_width += measurer.advance(ch, font_size).max(0.0);
+            // Combining marks overlay their base cluster without advancing horizontally.
             continue;
         }
         let adv = (measurer.advance(ch, font_size) + letter_spacing).max(0.0);
@@ -367,18 +374,24 @@ pub fn position_line_glyphs_with(
 
     // Pass 2: Emit positioned glyphs in logical order.
     let mut pen_x = indent;
+    let mut last_base_x = indent;
     let mut prev_base: Option<(char, f32)> = None;
 
-    for (byte_index, ch) in line_text.char_indices() {
+    for (byte_index, raw_ch) in line_text.char_indices() {
+        let is_last_char = byte_index + raw_ch.len_utf8() == line_len;
+        if raw_ch == '\u{00AD}' && !is_last_char {
+            // Soft hyphen is hidden mid-line.
+            continue;
+        }
+        let ch = if raw_ch == '\u{00AD}' { '-' } else { raw_ch };
         if is_combining_mark(ch) && prev_base.is_some() {
-            let adv = measurer.advance(ch, font_size).max(0.0);
+            // Anchor combining mark directly over its base glyph without advancing pen_x.
             emit(PositionedGlyph {
                 byte_index,
                 ch,
-                x: pen_x,
-                advance: adv,
+                x: last_base_x,
+                advance: 0.0,
             });
-            pen_x += adv;
             continue;
         }
         let raw_adv = measurer.advance(ch, font_size).max(0.0);
@@ -410,6 +423,7 @@ pub fn position_line_glyphs_with(
         } else {
             pen_x -= first_trim;
         }
+        last_base_x = pen_x;
         emit(PositionedGlyph {
             byte_index,
             ch,
@@ -447,23 +461,28 @@ pub(crate) struct Cluster {
     pub kerning_before: f32,
     pub punct_squeeze_before: f32,
     pub cjk_latin_before: bool,
+    pub punct_breath_before: bool,
     pub line_start_trim: f32,
     pub flex_gap_before: bool,
     /// Break opportunity between `i - 1` and `i` (`0` = forbidden, `1` = clean,
-    /// `2` = soft-discouraged such as starting a line with `——`/`……`).
+    /// `2` = soft-discouraged such as starting a line with `——`/`……`,
+    /// `3` = soft-hyphen `U+00AD` break).
     pub break_kind_before: u8,
 }
 
 const BREAK_FORBIDDEN: u8 = 0;
 const BREAK_CLEAN: u8 = 1;
 const BREAK_SOFT_PENALTY: u8 = 2;
+const BREAK_SOFT_HYPHEN: u8 = 3;
 
 /// Reusable scratch storage for zero-steady-state-allocation paragraph breaking.
 #[derive(Default)]
 pub(crate) struct ParagraphScratch {
     clusters: Vec<Cluster>,
+    hyphen_width: f32,
     prefix_w: Vec<f32>,
     prefix_cjk_latin: Vec<u32>,
+    prefix_punct_breath: Vec<u32>,
     prefix_flex_gaps: Vec<u32>,
     prefix_spaces: Vec<u32>,
     dp_cost: Vec<f64>,
@@ -481,7 +500,7 @@ impl ParagraphScratch {
 }
 
 /// Classify whether a line break between `prev` and `curr` is forbidden, clean,
-/// or soft-penalized.
+/// soft-hyphen, or soft-penalized.
 #[inline]
 fn classify_break_opportunity(prev: char, curr: char) -> u8 {
     // Hard-forbid splitting indivisible paired marks `——` and `……`.
@@ -492,14 +511,18 @@ fn classify_break_opportunity(prev: char, curr: char) -> u8 {
     if is_no_line_end(prev) {
         return BREAK_FORBIDDEN;
     }
-    // Forbid starting a line with closing/stop punctuation (`，`, `。`, `”`, `)`),
-    // except allow paired `——` / `……` at line start with a soft penalty so narrow
-    // viewports never split the pair.
+    // Forbid starting a line with closing/stop punctuation (`，`, `。`, `”`, `)`)
+    // or Japanese small kana, except allow paired `——` / `……` at line start with
+    // a soft penalty so narrow viewports never split the pair.
     if is_no_line_start(curr) {
         if curr == '\u{2014}' || curr == '\u{2026}' {
             return BREAK_SOFT_PENALTY;
         }
         return BREAK_FORBIDDEN;
+    }
+    // Soft hyphen (U+00AD) introduces a legal break right after the soft hyphen.
+    if prev == '\u{00AD}' {
+        return BREAK_SOFT_HYPHEN;
     }
     if prev == ' ' || prev == '\t' || curr == ' ' || curr == '\t' {
         return BREAK_CLEAN;
@@ -526,6 +549,7 @@ fn build_clusters_and_prefixes(
     let font_size = config.font_size.max(1.0);
     let letter_spacing = config.letter_spacing_em.max(0.0) * font_size;
     let nominal_cjk_latin = CJK_LATIN_NOMINAL_EM * font_size;
+    scratch.hyphen_width = (measurer.advance('-', font_size) + letter_spacing).max(0.0);
 
     scratch.clusters.clear();
     let approx = text.len() / 2;
@@ -539,38 +563,57 @@ fn build_clusters_and_prefixes(
         if is_combining_mark(ch)
             && let Some(prev) = scratch.clusters.last_mut()
         {
+            // Combining marks stay attached to their base cluster without adding width.
             prev.byte_end = end;
-            prev.raw_advance += measurer.advance(ch, font_size).max(0.0);
             continue;
         }
-        let raw_advance = (measurer.advance(ch, font_size) + letter_spacing).max(0.0);
+        let raw_advance = if ch == '\u{00AD}' {
+            // Soft hyphen has zero advance mid-line; hyphen_width is added only when
+            // a line actually breaks right after it.
+            0.0
+        } else {
+            (measurer.advance(ch, font_size) + letter_spacing).max(0.0)
+        };
         let line_start_trim = if config.punctuation_compression {
             line_start_opening_trim(ch, raw_advance, font_size)
         } else {
             0.0
         };
-        let (kerning_before, punct_squeeze_before, cjk_latin_before, flex_gap_before, break_kind_before) =
-            if let Some(prev) = scratch.clusters.last() {
-                let kern = measurer.kerning(prev.first_char, ch, font_size);
-                let squeeze = if config.punctuation_compression {
-                    pair_punct_squeeze(
-                        prev.first_char,
-                        prev.raw_advance,
-                        ch,
-                        raw_advance,
-                        font_size,
-                    )
-                } else {
-                    0.0
-                };
-                let cjk_latin =
-                    config.cjk_latin_spacing && is_cjk_latin_boundary(prev.first_char, ch);
-                let flex = !cjk_latin && is_tier2_flex_gap(prev.first_char, ch, squeeze < 0.0);
-                let brk = classify_break_opportunity(prev.first_char, ch);
-                (kern, squeeze, cjk_latin, flex, brk)
+        let (
+            kerning_before,
+            punct_squeeze_before,
+            cjk_latin_before,
+            punct_breath_before,
+            flex_gap_before,
+            break_kind_before,
+        ) = if let Some(prev) = scratch.clusters.last() {
+            let kern = if prev.first_char == '\u{00AD}' || ch == '\u{00AD}' {
+                0.0
             } else {
-                (0.0, 0.0, false, false, BREAK_CLEAN)
+                measurer.kerning(prev.first_char, ch, font_size)
             };
+            let squeeze = if config.punctuation_compression {
+                pair_punct_squeeze(
+                    prev.first_char,
+                    prev.raw_advance,
+                    ch,
+                    raw_advance,
+                    font_size,
+                )
+            } else {
+                0.0
+            };
+            let cjk_latin =
+                config.cjk_latin_spacing && is_cjk_latin_boundary(prev.first_char, ch);
+            let punct_breath = !cjk_latin
+                && config.punctuation_compression
+                && is_punct_breath_gap(prev.first_char, ch, squeeze < 0.0);
+            let flex = !cjk_latin && is_tier2_flex_gap(prev.first_char, ch, squeeze < 0.0);
+            let brk = classify_break_opportunity(prev.first_char, ch);
+            (kern, squeeze, cjk_latin, punct_breath, flex, brk)
+        } else {
+            (0.0, 0.0, false, false, false, BREAK_CLEAN)
+        };
 
         scratch.clusters.push(Cluster {
             byte_start: start,
@@ -581,6 +624,7 @@ fn build_clusters_and_prefixes(
             kerning_before,
             punct_squeeze_before,
             cjk_latin_before,
+            punct_breath_before,
             line_start_trim,
             flex_gap_before,
             break_kind_before,
@@ -590,21 +634,25 @@ fn build_clusters_and_prefixes(
     let n = scratch.clusters.len();
     scratch.prefix_w.clear();
     scratch.prefix_cjk_latin.clear();
+    scratch.prefix_punct_breath.clear();
     scratch.prefix_flex_gaps.clear();
     scratch.prefix_spaces.clear();
 
     scratch.prefix_w.reserve(n + 1);
     scratch.prefix_cjk_latin.reserve(n + 1);
+    scratch.prefix_punct_breath.reserve(n + 1);
     scratch.prefix_flex_gaps.reserve(n + 1);
     scratch.prefix_spaces.reserve(n + 1);
 
     scratch.prefix_w.push(0.0);
     scratch.prefix_cjk_latin.push(0);
+    scratch.prefix_punct_breath.push(0);
     scratch.prefix_flex_gaps.push(0);
     scratch.prefix_spaces.push(0);
 
     let mut acc_w = 0.0_f32;
     let mut acc_cjk = 0u32;
+    let mut acc_pb = 0u32;
     let mut acc_flex = 0u32;
     let mut acc_sp = 0u32;
 
@@ -624,6 +672,9 @@ fn build_clusters_and_prefixes(
         if idx > 0 && c.cjk_latin_before {
             acc_cjk += 1;
         }
+        if idx > 0 && c.punct_breath_before {
+            acc_pb += 1;
+        }
         if idx > 0 && c.flex_gap_before {
             acc_flex += 1;
         }
@@ -632,6 +683,7 @@ fn build_clusters_and_prefixes(
         }
         scratch.prefix_w.push(acc_w);
         scratch.prefix_cjk_latin.push(acc_cjk);
+        scratch.prefix_punct_breath.push(acc_pb);
         scratch.prefix_flex_gaps.push(acc_flex);
         scratch.prefix_spaces.push(acc_sp);
     }
@@ -645,6 +697,8 @@ struct LineMetrics {
     hanging_width: f32,
     max_allowed_width: f32,
     cjk_latin_stretch: f32,
+    punct_breath_count: usize,
+    punct_breath_stretch: f32,
     total_shrink: f32,
     flex_gaps: usize,
 }
@@ -672,12 +726,22 @@ fn evaluate_line(
             };
     }
     raw_width -= scratch.clusters[start].line_start_trim;
+    let last = &scratch.clusters[vis_end - 1];
+    if last.first_char == '\u{00AD}' {
+        // Breaking at a soft hyphen displays a visible hyphen at line end.
+        raw_width += scratch.hyphen_width;
+    }
     if raw_width < 0.0 {
         raw_width = 0.0;
     }
 
     let cjk_count = if vis_end > start + 1 {
         (scratch.prefix_cjk_latin[vis_end] - scratch.prefix_cjk_latin[start + 1]) as usize
+    } else {
+        0
+    };
+    let punct_breath_count = if vis_end > start + 1 {
+        (scratch.prefix_punct_breath[vis_end] - scratch.prefix_punct_breath[start + 1]) as usize
     } else {
         0
     };
@@ -690,12 +754,13 @@ fn evaluate_line(
 
     let cjk_latin_stretch =
         (cjk_count as f32) * (CJK_LATIN_MAX_EM - CJK_LATIN_NOMINAL_EM) * font_size;
+    let punct_breath_stretch =
+        (punct_breath_count as f32) * PUNCT_BREATH_STRETCH_EM * font_size;
     let cjk_latin_shrink =
         (cjk_count as f32) * (CJK_LATIN_NOMINAL_EM - CJK_LATIN_MIN_EM) * font_size;
     let space_shrink = (spaces as f32) * SPACE_SHRINK_EM * font_size;
     let total_shrink = cjk_latin_shrink + space_shrink;
 
-    let last = &scratch.clusters[vis_end - 1];
     let (trailing_blank, hangable_ink) = hanging_metrics(
         last.first_char,
         last.raw_advance,
@@ -714,6 +779,8 @@ fn evaluate_line(
         hanging_width,
         max_allowed_width,
         cjk_latin_stretch,
+        punct_breath_count,
+        punct_breath_stretch,
         total_shrink,
         flex_gaps,
     }
@@ -732,6 +799,8 @@ fn line_demerits(
     let mut extra_penalty = 0.0_f64;
     if break_kind == BREAK_SOFT_PENALTY {
         extra_penalty += 500.0;
+    } else if break_kind == BREAK_SOFT_HYPHEN {
+        extra_penalty += 50.0;
     }
     if m.hanging_width > 0.01 {
         // Tiny tie-breaker against unnecessary hanging when an exact zero-stretch
@@ -763,7 +832,12 @@ fn line_demerits(
         if need <= 0.5 {
             0.0
         } else {
-            let comfortable = m.cjk_latin_stretch + (m.flex_gaps as f32) * (0.15 * font_size);
+            // Agree with 3-tier justification in `compute_line_adjustment`:
+            // Tier-1a (CJK-Latin glue) + Tier-1b (punctuation breath) + Tier-2 flex gaps.
+            let _ = m.punct_breath_count;
+            let comfortable = m.cjk_latin_stretch
+                + m.punct_breath_stretch
+                + (m.flex_gaps as f32) * (0.15 * font_size);
             let mut b = if comfortable > 1e-3 {
                 let ratio = (need / comfortable) as f64;
                 (100.0 * ratio * ratio * ratio).min(10_000.0)
@@ -1081,7 +1155,7 @@ fn wrap_paragraph_greedy(
             let m = evaluate_line(scratch, pos, vis_end, max_w, config);
             let fits = m.visual_width <= m.max_allowed_width + m.total_shrink + FIT_EPSILON_PX;
             if fits {
-                if brk_kind == BREAK_CLEAN {
+                if brk_kind == BREAK_CLEAN || brk_kind == BREAK_SOFT_HYPHEN {
                     best_clean = Some((end, vis_end, m));
                 } else if brk_kind == BREAK_SOFT_PENALTY {
                     best_soft = Some((end, vis_end, m));
@@ -1530,6 +1604,163 @@ mod tests {
             "rounded skrifa advance should still hang trailing period: {:?} (hang={})",
             page_r.lines[1].text(text),
             page_r.lines[1].hanging_width
+        );
+    }
+
+    #[test]
+    fn japanese_small_kana_never_starts_wrapped_line() {
+        let text = "きょうはカフェーでコーヒーをちょっとゆっくり飲んだ。";
+        for optimal in [false, true] {
+            for width in [100.0_f32, 120.0, 140.0, 160.0] {
+                let cfg = LayoutConfig {
+                    width,
+                    height: 600.0,
+                    font_size: 20.0,
+                    first_line_indent_em: 0.0,
+                    optimal_line_break: optimal,
+                    ..LayoutConfig::default()
+                };
+                let doc = paginate(text, &cfg, &EstimateMeasurer);
+                for line in doc.pages.iter().flat_map(|p| &p.lines) {
+                    let s = line.text(text);
+                    let first = s.chars().next().unwrap();
+                    assert!(
+                        !is_no_line_start(first),
+                        "line started with forbidden Japanese small kana {first:?} in {s:?} (width={width}, optimal={optimal})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combining_marks_anchor_over_base_cluster_without_advancing() {
+        // Even with a font reporting a non-zero advance for combining marks,
+        // combining diacritics must anchor over their base glyph (`x == base_x`).
+        struct NonZeroCombiningMeasurer;
+        impl GlyphMeasurer for NonZeroCombiningMeasurer {
+            fn advance(&self, ch: char, font_size: f32) -> f32 {
+                if is_combining_mark(ch) {
+                    font_size * 0.40
+                } else {
+                    EstimateMeasurer.advance(ch, font_size)
+                }
+            }
+        }
+
+        let cfg = LayoutConfig {
+            width: 300.0,
+            height: 400.0,
+            font_size: 20.0,
+            first_line_indent_em: 0.0,
+            justify: false,
+            ..LayoutConfig::default()
+        };
+        let glyphs = layout_line_positions("cafe\u{0301}s", 0.0, false, &cfg, &NonZeroCombiningMeasurer);
+        assert_eq!(glyphs.len(), 6);
+        let g_e = glyphs[3];
+        let g_acute = glyphs[4];
+        let g_s = glyphs[5];
+        assert_eq!(g_e.ch, 'e');
+        assert_eq!(g_acute.ch, '\u{0301}');
+        assert_eq!(g_s.ch, 's');
+        assert!(
+            (g_acute.x - g_e.x).abs() < 1e-4,
+            "combining mark x ({}) must equal base glyph x ({})",
+            g_acute.x,
+            g_e.x
+        );
+        assert_eq!(g_acute.advance, 0.0);
+        assert!(
+            (g_s.x - (g_e.x + g_e.advance)).abs() < 1e-4,
+            "following glyph 's' x ({}) must immediately follow 'e' ({})",
+            g_s.x,
+            g_e.x + g_e.advance
+        );
+    }
+
+    #[test]
+    fn soft_hyphen_breaks_cleanly_with_visible_hyphen_and_hides_midline() {
+        let word = "inter\u{00AD}national\u{00AD}ization";
+        // Wide line: no break needed; soft hyphens are invisible and omitted from glyphs.
+        let wide_cfg = LayoutConfig {
+            width: 400.0,
+            height: 400.0,
+            font_size: 20.0,
+            first_line_indent_em: 0.0,
+            justify: false,
+            ..LayoutConfig::default()
+        };
+        let wide_doc = paginate(word, &wide_cfg, &EstimateMeasurer);
+        assert_eq!(wide_doc.pages[0].lines.len(), 1);
+        let wide_glyphs = layout_line_positions(
+            wide_doc.pages[0].lines[0].text(word),
+            0.0,
+            false,
+            &wide_cfg,
+            &EstimateMeasurer,
+        );
+        assert!(wide_glyphs.iter().all(|g| g.ch != '\u{00AD}' && g.ch != '-'));
+        let rendered: String = wide_glyphs.iter().map(|g| g.ch).collect();
+        assert_eq!(rendered, "internationalization");
+
+        // Narrow line: breaks right after a soft hyphen and emits a visible '-' at line end.
+        for optimal in [false, true] {
+            let narrow_cfg = LayoutConfig {
+                width: 95.0,
+                height: 400.0,
+                font_size: 20.0,
+                first_line_indent_em: 0.0,
+                justify: false,
+                optimal_line_break: optimal,
+                ..LayoutConfig::default()
+            };
+            let doc = paginate(word, &narrow_cfg, &EstimateMeasurer);
+            let lines: Vec<&str> = doc.pages[0].lines.iter().map(|l| l.text(word)).collect();
+            assert!(
+                lines.len() >= 2,
+                "expected soft-hyphen break on narrow width (optimal={optimal}), got {lines:?}"
+            );
+            assert!(
+                lines[0].ends_with('\u{00AD}'),
+                "expected first line to break at soft hyphen (optimal={optimal}), got {lines:?}"
+            );
+            let line0_glyphs = layout_line_positions(lines[0], 0.0, false, &narrow_cfg, &EstimateMeasurer);
+            assert_eq!(line0_glyphs.last().unwrap().ch, '-');
+            assert!(line0_glyphs.iter().all(|g| g.ch != '\u{00AD}'));
+        }
+    }
+
+    #[test]
+    fn punct_breath_count_agrees_with_dp_demerits() {
+        let cfg = LayoutConfig {
+            width: 240.0,
+            height: 400.0,
+            font_size: 20.0,
+            first_line_indent_em: 0.0,
+            justify: true,
+            punctuation_compression: true,
+            ..LayoutConfig::default()
+        };
+        // Two non-final lines of identical natural width (10em = 200px in a 240px column,
+        // 40px slack), one with fullwidth punctuation breath boundaries and one pure ideographs.
+        let with_punct = "甲乙，丙丁。戊己，庚";
+        let plain_cjk = "甲乙丙丁戊己庚辛壬癸";
+        let mut s_punct = ParagraphScratch::new();
+        let mut s_plain = ParagraphScratch::new();
+        build_clusters_and_prefixes(with_punct, 0, &cfg, &EstimateMeasurer, &mut s_punct);
+        build_clusters_and_prefixes(plain_cjk, 0, &cfg, &EstimateMeasurer, &mut s_plain);
+        let m_punct = evaluate_line(&s_punct, 0, s_punct.clusters.len(), cfg.width, &cfg);
+        let m_plain = evaluate_line(&s_plain, 0, s_plain.clusters.len(), cfg.width, &cfg);
+        assert!(m_punct.punct_breath_count >= 3);
+        assert_eq!(m_plain.punct_breath_count, 0);
+        assert!(m_punct.punct_breath_stretch > 0.0);
+
+        let d_punct = line_demerits(&m_punct, cfg.width, cfg.font_size, false, false, BREAK_CLEAN);
+        let d_plain = line_demerits(&m_plain, cfg.width, cfg.font_size, false, false, BREAK_CLEAN);
+        assert!(
+            d_punct < d_plain,
+            "line with punctuation breath capacity ({d_punct:.1}) must have lower DP demerits than plain ideograph line ({d_plain:.1})"
         );
     }
 }

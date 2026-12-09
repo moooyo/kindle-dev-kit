@@ -8,7 +8,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use kindle_text_layout::{GlyphMeasurer, LaidOutPage, LayoutConfig, Paginator};
+use kindle_text_layout::{
+    CachedGlyphMeasurer, GlyphMeasurer, GlyphStyle, LaidOutPage, LayoutConfig, Paginator,
+};
 
 /// Scheduling priority for background chapter pagination (lower numeric rank
 /// runs first).
@@ -58,9 +60,11 @@ struct SharedState {
 }
 
 /// Background single-thread chapter pre-layout worker with priority scheduling,
-/// page-granular generation cancellation, and a bounded ready cache.
+/// page-granular generation cancellation, thread-local glyph advance caching,
+/// and a bounded ready cache.
 pub struct ChapterPrelayoutWorker {
     generation: Arc<AtomicU64>,
+    font_epoch: Arc<AtomicU64>,
     state: Arc<Mutex<SharedState>>,
     wake_worker: Arc<Condvar>,
     wake_waiters: Arc<Condvar>,
@@ -74,6 +78,7 @@ impl ChapterPrelayoutWorker {
         max_cached_chapters: usize,
     ) -> Self {
         let generation = Arc::new(AtomicU64::new(1));
+        let font_epoch = Arc::new(AtomicU64::new(0));
         let state = Arc::new(Mutex::new(SharedState {
             queue: Vec::new(),
             ready: VecDeque::new(),
@@ -84,6 +89,7 @@ impl ChapterPrelayoutWorker {
         let wake_waiters = Arc::new(Condvar::new());
 
         let t_gen = Arc::clone(&generation);
+        let t_font_epoch = Arc::clone(&font_epoch);
         let t_state = Arc::clone(&state);
         let t_wake_worker = Arc::clone(&wake_worker);
         let t_wake_waiters = Arc::clone(&wake_waiters);
@@ -91,12 +97,20 @@ impl ChapterPrelayoutWorker {
         let handle = thread::Builder::new()
             .name("book-prelayout".into())
             .spawn(move || {
-                worker_loop(measurer, t_gen, t_state, t_wake_worker, t_wake_waiters);
+                worker_loop(
+                    measurer,
+                    t_gen,
+                    t_font_epoch,
+                    t_state,
+                    t_wake_worker,
+                    t_wake_waiters,
+                );
             })
             .expect("spawn book-prelayout worker thread");
 
         Self {
             generation,
+            font_epoch,
             state,
             wake_worker,
             wake_waiters,
@@ -225,6 +239,13 @@ impl ChapterPrelayoutWorker {
             guard.ready.clear();
         }
     }
+
+    /// Invalidate the worker thread's local [`CachedGlyphMeasurer`] and clear
+    /// cached ready chapters (e.g. after swapping font faces).
+    pub fn clear_font_cache(&self) {
+        self.font_epoch.fetch_add(1, Ordering::AcqRel);
+        self.clear_ready();
+    }
 }
 
 impl Drop for ChapterPrelayoutWorker {
@@ -242,13 +263,39 @@ impl Drop for ChapterPrelayoutWorker {
     }
 }
 
+struct ArcMeasurer<M>(Arc<M>);
+
+impl<M: GlyphMeasurer> GlyphMeasurer for ArcMeasurer<M> {
+    #[inline]
+    fn advance(&self, ch: char, font_size: f32) -> f32 {
+        self.0.advance(ch, font_size)
+    }
+
+    #[inline]
+    fn advance_styled(&self, ch: char, font_size: f32, style: GlyphStyle) -> f32 {
+        self.0.advance_styled(ch, font_size, style)
+    }
+
+    #[inline]
+    fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
+        self.0.kerning(left, right, font_size)
+    }
+}
+
 fn worker_loop<M: GlyphMeasurer>(
     measurer: Arc<M>,
     generation: Arc<AtomicU64>,
+    font_epoch: Arc<AtomicU64>,
     state: Arc<Mutex<SharedState>>,
     wake_worker: Arc<Condvar>,
     wake_waiters: Arc<Condvar>,
 ) {
+    // Wrap the shared measurer in a thread-local O(1) CachedGlyphMeasurer so
+    // background chapter pagination never contends on UI-thread font locks per char.
+    let cached_measurer = CachedGlyphMeasurer::new(ArcMeasurer(measurer));
+    let mut last_layout_fingerprint: Option<u64> = None;
+    let mut last_font_epoch = font_epoch.load(Ordering::Acquire);
+
     loop {
         let next_item = {
             let Ok(mut guard) = state.lock() else {
@@ -270,11 +317,23 @@ fn worker_loop<M: GlyphMeasurer>(
             continue;
         }
 
+        // Flush worker-local glyph cache whenever the font epoch or layout/font
+        // fingerprint changes so stale widths from a previous face are never reused.
+        let cur_font_epoch = font_epoch.load(Ordering::Acquire);
+        if cur_font_epoch != last_font_epoch
+            || last_layout_fingerprint
+                .is_some_and(|fp| fp != next_item.job.key.layout_fingerprint)
+        {
+            cached_measurer.clear_cache();
+            last_font_epoch = cur_font_epoch;
+        }
+        last_layout_fingerprint = Some(next_item.job.key.layout_fingerprint);
+
         // Incremental page-by-page pagination with generation cancellation check
         // between every page so rapid chapter jumps abort within ~1 page.
         let mut pages: Vec<Arc<LaidOutPage>> = Vec::new();
         let mut cancelled = false;
-        let paginator = Paginator::new(&next_item.job.text, next_item.job.config, measurer.as_ref());
+        let paginator = Paginator::new(&next_item.job.text, next_item.job.config, &cached_measurer);
         for page in paginator {
             if generation.load(Ordering::Acquire) != next_item.generation {
                 cancelled = true;
@@ -353,5 +412,86 @@ mod tests {
         let before = worker.generation();
         let after = worker.cancel_pending();
         assert!(after > before);
+    }
+
+    #[test]
+    fn worker_caches_glyph_advances_thread_locally_and_clears_on_fingerprint_change() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingAtomicMeasurer {
+            calls: AtomicUsize,
+        }
+
+        impl GlyphMeasurer for CountingAtomicMeasurer {
+            fn advance(&self, ch: char, font_size: f32) -> f32 {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                EstimateMeasurer.advance(ch, font_size)
+            }
+        }
+
+        let measurer = Arc::new(CountingAtomicMeasurer {
+            calls: AtomicUsize::new(0),
+        });
+        let worker = ChapterPrelayoutWorker::new(Arc::clone(&measurer), 4);
+        let cfg = LayoutConfig {
+            width: 280.0,
+            height: 200.0,
+            font_size: 20.0,
+            ..LayoutConfig::default()
+        };
+        let text: Arc<str> = Arc::from("甲乙丙丁戊己庚辛壬癸。".repeat(40));
+
+        // Chapter 1 warms the worker-local CachedGlyphMeasurer (only unique glyphs measured).
+        let k1 = PrelayoutKey {
+            chapter_index: 1,
+            layout_fingerprint: 0xAA,
+        };
+        worker.enqueue(PrelayoutJob {
+            key: k1,
+            priority: PrelayoutPriority::Immediate,
+            text: Arc::clone(&text),
+            config: cfg,
+        });
+        worker.wait_for(k1, Duration::from_secs(2)).expect("ch1 ready");
+        let calls_after_ch1 = measurer.calls.load(Ordering::Relaxed);
+        assert!(
+            calls_after_ch1 <= 20,
+            "expected thread-local cache to measure only unique glyphs, got {calls_after_ch1} calls"
+        );
+
+        // Chapter 2 with the same fingerprint hits the worker cache with zero new underlying calls.
+        let k2 = PrelayoutKey {
+            chapter_index: 2,
+            layout_fingerprint: 0xAA,
+        };
+        worker.enqueue(PrelayoutJob {
+            key: k2,
+            priority: PrelayoutPriority::NextChapter,
+            text: Arc::clone(&text),
+            config: cfg,
+        });
+        worker.wait_for(k2, Duration::from_secs(2)).expect("ch2 ready");
+        assert_eq!(
+            measurer.calls.load(Ordering::Relaxed),
+            calls_after_ch1,
+            "same fingerprint should incur zero underlying measurer calls"
+        );
+
+        // Chapter 3 with a new font/layout fingerprint clears the worker cache and re-measures.
+        let k3 = PrelayoutKey {
+            chapter_index: 3,
+            layout_fingerprint: 0xBB,
+        };
+        worker.enqueue(PrelayoutJob {
+            key: k3,
+            priority: PrelayoutPriority::Immediate,
+            text: Arc::clone(&text),
+            config: cfg,
+        });
+        worker.wait_for(k3, Duration::from_secs(2)).expect("ch3 ready");
+        assert!(
+            measurer.calls.load(Ordering::Relaxed) > calls_after_ch1,
+            "fingerprint change must clear worker glyph cache"
+        );
     }
 }

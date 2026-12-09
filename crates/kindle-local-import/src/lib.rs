@@ -6,6 +6,7 @@
 //! English TXT chapter splitting, and lightweight EPUB `container.xml` + OPF
 //! `<manifest>`/`<spine>` extraction without pulling in regex or XML crates.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
@@ -56,7 +57,6 @@ pub fn decode_txt_bytes(bytes: &[u8]) -> Result<String, ImportError> {
 struct LineSpan {
     start: usize,
     end: usize,
-    had_crlf: bool,
 }
 
 struct LineSpans<'a> {
@@ -82,48 +82,34 @@ impl Iterator for LineSpans<'_> {
         }
         let start = self.cursor;
         let bytes = self.text.as_bytes();
-        let (end, next_cursor, had_crlf) = match self.text[start..].find('\n') {
+        let (end, next_cursor) = match self.text[start..].find('\n') {
             Some(rel) => {
                 let nl = start + rel;
                 if nl > start && bytes[nl - 1] == b'\r' {
-                    (nl - 1, nl + 1, true)
+                    (nl - 1, nl + 1)
                 } else {
-                    (nl, nl + 1, false)
+                    (nl, nl + 1)
                 }
             }
-            None => (len, len, false),
+            None => (len, len),
         };
         self.cursor = next_cursor;
-        Some(LineSpan {
-            start,
-            end,
-            had_crlf,
-        })
+        Some(LineSpan { start, end })
     }
 }
 
 #[inline]
-fn extend_body_range(
-    range: &mut Option<(usize, usize)>,
-    has_crlf: &mut bool,
-    prev_crlf: bool,
-    span: &LineSpan,
-) {
+fn extend_body_range(range: &mut Option<(usize, usize)>, span: &LineSpan) {
     if let Some((_, end)) = range {
         *end = span.end;
-        *has_crlf |= prev_crlf;
     } else if span.start < span.end {
         *range = Some((span.start, span.end));
-        *has_crlf = false;
     }
 }
 
-fn extract_body(text: &str, range: Option<(usize, usize)>, has_crlf: bool) -> String {
-    let Some((start, end)) = range else {
-        return String::new();
-    };
-    let slice = &text[start..end];
-    if !has_crlf {
+fn extract_body_from_span(text: &str, body_start: usize, body_end: usize) -> String {
+    let slice = &text[body_start..body_end];
+    if !slice.contains("\r\n") {
         return slice.to_string();
     }
     let mut out = String::with_capacity(slice.len());
@@ -137,96 +123,136 @@ fn extract_body(text: &str, range: Option<(usize, usize)>, has_crlf: bool) -> St
     out
 }
 
-/// Split plain text into `(title, body)` chapters by detecting Chinese
-/// (`第...章/回/节/卷/部/篇`) or English (`Chapter <digits>`) headings, falling
-/// back to fixed-size character chunks when no headings are found.
-pub fn split_txt_chapters(text: &str) -> Vec<(String, String)> {
-    let mut chapters: Vec<(String, String)> = Vec::new();
+/// Zero-copy chapter span indexing directly into the source TXT buffer by UTF-8
+/// byte offsets, avoiding 2x RAM string duplication on large novels.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TxtChapterSpan {
+    pub title: String,
+    pub body_start: usize,
+    pub body_end: usize,
+}
+
+impl TxtChapterSpan {
+    /// Borrow this chapter's raw body slice directly from `source` without allocation.
+    #[inline]
+    pub fn body<'a>(&self, source: &'a str) -> &'a str {
+        &source[self.body_start..self.body_end]
+    }
+}
+
+/// Index plain-text chapters into zero-copy byte-offset [`TxtChapterSpan`]s.
+///
+/// Recognizes Chinese chapter headings (`第...章/回/节/卷/部/篇/集`), bracketed
+/// headings (`【第一章】`), standalone structural headings (`序章`/`楔子`/`番外`/`尾声`),
+/// English numeric and Roman-numeral headings (`Chapter 3`, `Chapter IV`), and
+/// numbered headings (`001. 标题`), falling back to fixed-size character chunks
+/// when no headings are detected.
+pub fn index_txt_chapters(text: &str) -> Vec<TxtChapterSpan> {
+    let mut chapters: Vec<TxtChapterSpan> = Vec::new();
     let mut current_title: Option<&str> = None;
     let mut body_range: Option<(usize, usize)> = None;
-    let mut body_has_crlf = false;
-    let mut prev_crlf = false;
 
     for span in LineSpans::new(text) {
         let raw_line = &text[span.start..span.end];
         let mut heading: Option<&str> = None;
         if chapters.len() < DEFAULT_MAX_CHAPTERS {
-            let lead_trimmed = raw_line.trim_start();
-            if matches!(
-                lead_trimmed.as_bytes().first().copied(),
-                Some(0xE7 | b'c' | b'C')
-            ) {
-                let trimmed = lead_trimmed.trim_end();
-                if is_chapter_heading(trimmed) {
-                    heading = Some(trimmed);
-                }
+            let trimmed = raw_line.trim();
+            if is_chapter_heading(trimmed) {
+                heading = Some(trimmed);
             }
         }
 
         if let Some(trimmed) = heading {
             if let Some(title) = current_title.take() {
-                let body = extract_body(text, body_range.take(), body_has_crlf);
-                chapters.push((title.to_string(), body));
-            } else if body_range.is_some_and(|(s, e)| !text[s..e].trim().is_empty()) {
-                let body = extract_body(text, body_range.take(), body_has_crlf);
-                chapters.push(("序言".to_string(), body));
-            } else {
-                body_range = None;
+                let (s, e) = body_range.take().unwrap_or((span.start, span.start));
+                chapters.push(TxtChapterSpan {
+                    title: title.to_string(),
+                    body_start: s,
+                    body_end: e,
+                });
+            } else if let Some((s, e)) = body_range.take()
+                && !text[s..e].trim().is_empty()
+            {
+                chapters.push(TxtChapterSpan {
+                    title: "序言".to_string(),
+                    body_start: s,
+                    body_end: e,
+                });
             }
-            body_has_crlf = false;
-            prev_crlf = false;
             current_title = Some(trimmed);
         } else {
-            extend_body_range(&mut body_range, &mut body_has_crlf, prev_crlf, &span);
-            prev_crlf = span.had_crlf;
+            extend_body_range(&mut body_range, &span);
         }
     }
 
     if let Some(title) = current_title {
-        let body = extract_body(text, body_range, body_has_crlf);
-        chapters.push((title.to_string(), body));
+        let (s, e) = body_range.unwrap_or((text.len(), text.len()));
+        chapters.push(TxtChapterSpan {
+            title: title.to_string(),
+            body_start: s,
+            body_end: e,
+        });
     } else if !chapters.is_empty() {
-        if body_range.is_some_and(|(s, e)| !text[s..e].trim().is_empty()) {
-            let body = extract_body(text, body_range, body_has_crlf);
-            chapters.push(("正文".to_string(), body));
+        if let Some((s, e)) = body_range
+            && !text[s..e].trim().is_empty()
+        {
+            chapters.push(TxtChapterSpan {
+                title: "正文".to_string(),
+                body_start: s,
+                body_end: e,
+            });
         }
     } else {
-        // Fallback: split into fixed-size chunks on paragraph/char boundaries.
+        // Fallback: split into fixed-size chunks on line boundaries.
         let mut chunk_range: Option<(usize, usize)> = None;
-        let mut chunk_has_crlf = false;
-        let mut chunk_prev_crlf = false;
         let mut count = 0usize;
         let mut idx = 1usize;
         for span in LineSpans::new(text) {
             let line = &text[span.start..span.end];
             let line_chars = line.chars().count();
             if count > 0 && count + line_chars > DEFAULT_FALLBACK_CHUNK_CHARS {
-                let body = extract_body(text, chunk_range.take(), chunk_has_crlf);
-                chapters.push((format!("第 {idx} 节"), body));
-                chunk_has_crlf = false;
-                chunk_prev_crlf = false;
+                let (s, e) = chunk_range.take().unwrap_or((span.start, span.start));
+                chapters.push(TxtChapterSpan {
+                    title: format!("第 {idx} 节"),
+                    body_start: s,
+                    body_end: e,
+                });
                 idx += 1;
                 count = 0;
             }
-            extend_body_range(&mut chunk_range, &mut chunk_has_crlf, chunk_prev_crlf, &span);
-            chunk_prev_crlf = span.had_crlf;
+            extend_body_range(&mut chunk_range, &span);
             count += line_chars;
         }
         let has_non_ws = chunk_range.is_some_and(|(s, e)| !text[s..e].trim().is_empty());
         if has_non_ws || chapters.is_empty() {
-            let body = extract_body(text, chunk_range, chunk_has_crlf);
-            chapters.push((
-                if idx == 1 {
+            let (s, e) = chunk_range.unwrap_or((0, 0));
+            chapters.push(TxtChapterSpan {
+                title: if idx == 1 {
                     "正文".to_string()
                 } else {
                     format!("第 {idx} 节")
                 },
-                body,
-            ));
+                body_start: s,
+                body_end: e,
+            });
         }
     }
 
     chapters
+}
+
+/// Split plain text into `(title, body)` chapters with CRLF normalization.
+///
+/// For zero-copy indexing without duplicating the novel text in RAM, prefer
+/// [`index_txt_chapters`].
+pub fn split_txt_chapters(text: &str) -> Vec<(String, String)> {
+    index_txt_chapters(text)
+        .into_iter()
+        .map(|span| {
+            let body = extract_body_from_span(text, span.body_start, span.body_end);
+            (span.title, body)
+        })
+        .collect()
 }
 
 #[inline]
@@ -240,39 +266,146 @@ const fn is_chinese_numeral(ch: char) -> bool {
     )
 }
 
+#[inline]
+const fn is_roman_numeral_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'I' | b'V' | b'X' | b'L' | b'C' | b'D' | b'M' | b'i' | b'v' | b'x' | b'l' | b'c' | b'd' | b'm'
+    )
+}
+
+fn is_chinese_di_heading(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix('第') else {
+        return false;
+    };
+    let mut digits = 0usize;
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() || is_chinese_numeral(ch) {
+            digits += 1;
+        } else {
+            return digits > 0 && matches!(ch, '章' | '回' | '节' | '卷' | '部' | '篇' | '集');
+        }
+    }
+    false
+}
+
+fn is_special_chinese_heading(s: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "序章", "序言", "序幕", "楔子", "引子", "前言", "番外", "尾声", "后记", "终章",
+    ];
+    for &prefix in PREFIXES {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            let Some(next) = rest.chars().next() else {
+                return true;
+            };
+            if next.is_whitespace()
+                || next.is_ascii_digit()
+                || is_chinese_numeral(next)
+                || matches!(
+                    next,
+                    ':' | '：' | '·' | '-' | '—' | '(' | '（' | '[' | '【' | '、' | '.'
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_numbered_heading(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut digits = 0usize;
+    while digits < bytes.len() && bytes[digits].is_ascii_digit() {
+        digits += 1;
+    }
+    if digits == 0 || digits > 5 {
+        return false;
+    }
+    let rest = &s[digits..];
+    let after_sep = if let Some(r) = rest.strip_prefix('.') {
+        // Reject decimal numbers like "3.14".
+        if r.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            return false;
+        }
+        r
+    } else if let Some(r) = rest.strip_prefix('、') {
+        r
+    } else if let Some(r) = rest.strip_prefix('．') {
+        r
+    } else {
+        return false;
+    };
+    let title = after_sep.trim_start();
+    !title.is_empty()
+}
+
 fn is_chapter_heading(line: &str) -> bool {
     let bytes = line.as_bytes();
     let Some(&first) = bytes.first() else {
         return false;
     };
-    if first == 0xE7 {
-        // Potential Chinese heading starting with '第' (UTF-8: 0xE7, 0xAC, 0xAC).
-        let Some(rest) = line.strip_prefix('第') else {
-            return false;
-        };
-        if bytes.len() > 60 * 4 || line.chars().count() > 60 {
-            return false;
-        }
-        let mut digits = 0usize;
-        for ch in rest.chars() {
-            if ch.is_ascii_digit() || is_chinese_numeral(ch) {
-                digits += 1;
-            } else {
-                return digits > 0
-                    && matches!(ch, '章' | '回' | '节' | '卷' | '部' | '篇' | '集');
-            }
-        }
+    if bytes.len() > 60 * 4 || line.chars().count() > 60 {
         return false;
+    }
+
+    // Unwrap decorative fullwidth/ASCII brackets such as `【第一章】` or `[第一章 开始]`.
+    if let Some(inner) = line.strip_prefix('【') {
+        let content = inner
+            .split_once('】')
+            .map_or(inner, |(inside, _)| inside)
+            .trim();
+        return !content.is_empty()
+            && (is_chinese_di_heading(content)
+                || is_special_chinese_heading(content)
+                || is_numbered_heading(content));
+    }
+    if first == b'['
+        && let Some((inside, _)) = line[1..].split_once(']')
+    {
+        let content = inside.trim();
+        if !content.is_empty()
+            && (is_chinese_di_heading(content) || is_special_chinese_heading(content))
+        {
+            return true;
+        }
+    }
+
+    if first == 0xE7 && is_chinese_di_heading(line) {
+        return true;
+    }
+    if first >= 0x80 && is_special_chinese_heading(line) {
+        return true;
+    }
+    if first.is_ascii_digit() && is_numbered_heading(line) {
+        return true;
     }
     if first == b'c' || first == b'C' {
         if bytes.len() < 8 || !bytes[..7].eq_ignore_ascii_case(b"chapter") {
             return false;
         }
-        if bytes.len() > 60 * 4 || line.chars().count() > 60 {
-            return false;
-        }
         let rest = line[7..].trim_start();
-        return rest.as_bytes().first().is_some_and(u8::is_ascii_digit);
+        let rb = rest.as_bytes();
+        let Some(&r0) = rb.first() else {
+            return false;
+        };
+        if r0.is_ascii_digit() {
+            return true;
+        }
+        // Match Roman numeral chapter headings (`Chapter I`, `Chapter IV: Dawn`, `CHAPTER XII`).
+        let mut rlen = 0usize;
+        while rlen < rb.len() && is_roman_numeral_byte(rb[rlen]) {
+            rlen += 1;
+        }
+        if rlen > 0 && rlen <= 12 {
+            let boundary_ok = match rb.get(rlen).copied() {
+                None => true,
+                Some(b) => !b.is_ascii_alphabetic(),
+            };
+            if boundary_ok {
+                return true;
+            }
+        }
     }
     false
 }
@@ -363,9 +496,97 @@ pub fn filter_and_sort_cbz_entries<S: AsRef<str>>(
     Ok(pages)
 }
 
+/// Strip all XML `<!-- ... -->` comments from `xml`.
+pub fn strip_xml_comments(xml: &str) -> String {
+    strip_xml_comments_cow(xml).into_owned()
+}
+
+fn strip_xml_comments_cow(xml: &str) -> Cow<'_, str> {
+    let Some(first) = xml.find("<!--") else {
+        return Cow::Borrowed(xml);
+    };
+    let mut out = String::with_capacity(xml.len());
+    out.push_str(&xml[..first]);
+    let mut scan = first + 4;
+    while scan < xml.len() {
+        let Some(end_rel) = xml[scan..].find("-->") else {
+            // Unclosed comment runs to EOF.
+            break;
+        };
+        scan += end_rel + 3;
+        match xml[scan..].find("<!--") {
+            Some(next_rel) => {
+                out.push_str(&xml[scan..scan + next_rel]);
+                scan += next_rel + 4;
+            }
+            None => {
+                out.push_str(&xml[scan..]);
+                break;
+            }
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Decode standard XML predefined entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`,
+/// `&apos;`) and decimal/hexadecimal numeric character references (`&#...;`,
+/// `&#x...;`) in a single non-recursive pass.
+pub fn decode_xml_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut scan = 0usize;
+    while let Some(amp_rel) = input[scan..].find('&') {
+        let amp = scan + amp_rel;
+        out.push_str(&input[scan..amp]);
+        let after_amp = amp + 1;
+        let Some(semi_rel) = input[after_amp..].find(';') else {
+            out.push_str(&input[amp..]);
+            return out;
+        };
+        // Limit entity length so a stray '&' without a close ';' doesn't swallow text.
+        if semi_rel == 0 || semi_rel > 16 {
+            out.push('&');
+            scan = after_amp;
+            continue;
+        }
+        let entity = &input[after_amp..after_amp + semi_rel];
+        let decoded: Option<char> = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ if entity.starts_with('#') => {
+                let num = &entity[1..];
+                let code = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+                {
+                    u32::from_str_radix(hex, 16).ok()
+                } else {
+                    num.parse::<u32>().ok()
+                };
+                code.and_then(char::from_u32)
+            }
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            scan = after_amp + semi_rel + 1;
+        } else {
+            out.push('&');
+            scan = after_amp;
+        }
+    }
+    out.push_str(&input[scan..]);
+    out
+}
+
 /// Extract the `full-path` attribute of the first `<rootfile ...>` in EPUB
 /// `META-INF/container.xml` and validate it as a safe archive member path.
 pub fn parse_epub_container_opf_path(container_xml: &str) -> Result<String, ImportError> {
+    let cleaned = strip_xml_comments_cow(container_xml);
+    let container_xml = cleaned.as_ref();
     let mut scan = 0usize;
     let pos = loop {
         let off = container_xml[scan..]
@@ -393,19 +614,38 @@ pub fn parse_epub_container_opf_path(container_xml: &str) -> Result<String, Impo
     Ok(raw_path)
 }
 
+/// Reading progression direction declared on an EPUB `<spine>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum EpubReadingDirection {
+    #[default]
+    Default,
+    Ltr,
+    Rtl,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EpubSpine {
     pub title: Option<String>,
     pub creator: Option<String>,
     pub description: Option<String>,
-    /// Archive-relative normalized paths in reading order.
+    /// Archive-relative normalized paths in linear reading order (`linear="no"` excluded).
     pub spine_paths: Vec<String>,
+    /// Archive-relative normalized paths for spine entries marked `linear="no"`.
+    pub non_linear_paths: Vec<String>,
+    /// Archive-relative normalized path to the cover image, if discovered via
+    /// EPUB 3 `properties="... cover-image ..."` or EPUB 2 `<meta name="cover" ...>`.
+    pub cover_path: Option<String>,
+    /// Reading progression direction from `<spine page-progression-direction="...">`.
+    pub reading_direction: EpubReadingDirection,
 }
 
-/// Parse EPUB OPF XML metadata (`dc:title`, `dc:creator`, `dc:description`) and
-/// `<manifest>` / `<spine>` reading-order archive paths resolved relative to
-/// `opf_path`.
+/// Parse EPUB OPF XML metadata (`dc:title`, `dc:creator`, `dc:description`),
+/// cover image href, `page-progression-direction`, and `<manifest>` / `<spine>`
+/// reading-order archive paths resolved relative to `opf_path`.
 pub fn parse_epub_opf_spine(opf_path: &str, opf_xml: &str) -> Result<EpubSpine, ImportError> {
+    let cleaned = strip_xml_comments_cow(opf_xml);
+    let opf_xml = cleaned.as_ref();
+
     let title = extract_tag_text(opf_xml, "dc:title").or_else(|| extract_tag_text(opf_xml, "title"));
     let creator =
         extract_tag_text(opf_xml, "dc:creator").or_else(|| extract_tag_text(opf_xml, "creator"));
@@ -413,11 +653,16 @@ pub fn parse_epub_opf_spine(opf_path: &str, opf_xml: &str) -> Result<EpubSpine, 
         .or_else(|| extract_tag_text(opf_xml, "description"));
 
     let mut manifest: HashMap<String, String> = HashMap::new();
+    let mut cover_href_from_props: Option<String> = None;
     let mut scan = 0usize;
     while let Some(off) = opf_xml[scan..].find("<item") {
         let start = scan + off;
         let after = start + 5;
-        if opf_xml.as_bytes().get(after).is_some_and(|b| b.is_ascii_whitespace()) {
+        if opf_xml
+            .as_bytes()
+            .get(after)
+            .is_some_and(|b| b.is_ascii_whitespace())
+        {
             let Some(end_off) = opf_xml[after..].find('>') else {
                 break;
             };
@@ -425,6 +670,12 @@ pub fn parse_epub_opf_spine(opf_path: &str, opf_xml: &str) -> Result<EpubSpine, 
             if let (Some(id), Some(href)) =
                 (extract_xml_attr(attrs, "id"), extract_xml_attr(attrs, "href"))
             {
+                if cover_href_from_props.is_none()
+                    && let Some(props) = extract_xml_attr(attrs, "properties")
+                    && props.split_ascii_whitespace().any(|tok| tok == "cover-image")
+                {
+                    cover_href_from_props = Some(href.clone());
+                }
                 manifest.insert(id, href);
             }
             scan = after + end_off + 1;
@@ -433,11 +684,92 @@ pub fn parse_epub_opf_spine(opf_path: &str, opf_xml: &str) -> Result<EpubSpine, 
         }
     }
 
+    // EPUB 2 cover fallback: `<meta name="cover" content="<manifest-id>"/>`.
+    let mut cover_id_from_meta: Option<String> = None;
+    if cover_href_from_props.is_none() {
+        let mut meta_scan = 0usize;
+        while let Some(off) = opf_xml[meta_scan..].find("<meta") {
+            let start = meta_scan + off;
+            let after = start + 5;
+            if opf_xml
+                .as_bytes()
+                .get(after)
+                .is_some_and(|b| b.is_ascii_whitespace())
+            {
+                let Some(end_off) = opf_xml[after..].find('>') else {
+                    break;
+                };
+                let attrs = &opf_xml[after..after + end_off];
+                if let Some(name) = extract_xml_attr(attrs, "name")
+                    && name.eq_ignore_ascii_case("cover")
+                    && let Some(content) = extract_xml_attr(attrs, "content")
+                    && !content.is_empty()
+                {
+                    cover_id_from_meta = Some(content);
+                    break;
+                }
+                meta_scan = after + end_off + 1;
+            } else {
+                meta_scan = after;
+            }
+        }
+    }
+
+    let cover_path = if let Some(href) = cover_href_from_props {
+        Some(resolve_archive_href(
+            opf_path,
+            &href,
+            DEFAULT_MAX_MEMBER_NAME_LEN,
+        )?)
+    } else if let Some(cover_id) = cover_id_from_meta
+        && let Some(href) = manifest.get(&cover_id)
+    {
+        Some(resolve_archive_href(
+            opf_path,
+            href,
+            DEFAULT_MAX_MEMBER_NAME_LEN,
+        )?)
+    } else {
+        None
+    };
+
+    // Detect `<spine page-progression-direction="rtl|ltr">`.
+    let mut reading_direction = EpubReadingDirection::Default;
+    let mut spine_scan = 0usize;
+    while let Some(off) = opf_xml[spine_scan..].find("<spine") {
+        let start = spine_scan + off;
+        let after = start + 6;
+        let boundary = opf_xml.as_bytes().get(after).copied();
+        if matches!(boundary, Some(b'>' | b'/' | b' ' | b'\t' | b'\r' | b'\n')) {
+            if let Some(end_off) = opf_xml[after..].find('>') {
+                let attrs = &opf_xml[after..after + end_off];
+                if let Some(dir) = extract_xml_attr(attrs, "page-progression-direction") {
+                    if dir.eq_ignore_ascii_case("rtl") {
+                        reading_direction = EpubReadingDirection::Rtl;
+                    } else if dir.eq_ignore_ascii_case("ltr") {
+                        reading_direction = EpubReadingDirection::Ltr;
+                    }
+                }
+            }
+            break;
+        }
+        spine_scan = after;
+    }
+
     let mut spine_paths = Vec::new();
+    let mut non_linear_paths = Vec::new();
     let mut scan = 0usize;
     while let Some(off) = opf_xml[scan..].find("<itemref") {
         let start = scan + off;
         let after = start + 8;
+        if !opf_xml
+            .as_bytes()
+            .get(after)
+            .is_some_and(|b| b.is_ascii_whitespace())
+        {
+            scan = after;
+            continue;
+        }
         let Some(end_off) = opf_xml[after..].find('>') else {
             break;
         };
@@ -446,7 +778,13 @@ pub fn parse_epub_opf_spine(opf_path: &str, opf_xml: &str) -> Result<EpubSpine, 
             && let Some(href) = manifest.get(&idref)
         {
             let resolved = resolve_archive_href(opf_path, href, DEFAULT_MAX_MEMBER_NAME_LEN)?;
-            spine_paths.push(resolved);
+            let is_non_linear = extract_xml_attr(attrs, "linear")
+                .is_some_and(|val| val.eq_ignore_ascii_case("no"));
+            if is_non_linear {
+                non_linear_paths.push(resolved);
+            } else {
+                spine_paths.push(resolved);
+            }
         }
         scan = after + end_off + 1;
     }
@@ -456,7 +794,92 @@ pub fn parse_epub_opf_spine(opf_path: &str, opf_xml: &str) -> Result<EpubSpine, 
         creator,
         description,
         spine_paths,
+        non_linear_paths,
+        cover_path,
+        reading_direction,
     })
+}
+
+/// Entry extracted from an EPUB 2 NCX (`toc.ncx`) navigation map.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpubTocEntry {
+    pub label: String,
+    /// Archive-relative normalized path (with any `#fragment` preserved).
+    pub href: String,
+    pub play_order: Option<u32>,
+}
+
+/// Parse EPUB NCX `<navPoint>` entries with comment stripping and XML entity
+/// decoding, resolving `content/@src` safely relative to `ncx_path`.
+pub fn parse_epub_ncx_toc(ncx_path: &str, ncx_xml: &str) -> Result<Vec<EpubTocEntry>, ImportError> {
+    let cleaned = strip_xml_comments_cow(ncx_xml);
+    let xml = cleaned.as_ref();
+    let mut entries = Vec::new();
+    let mut scan = 0usize;
+
+    while let Some(off) = xml[scan..].find("<navPoint") {
+        if entries.len() >= DEFAULT_MAX_CHAPTERS {
+            return Err(ImportError::TooManyEntries {
+                limit: DEFAULT_MAX_CHAPTERS,
+            });
+        }
+        let start = scan + off;
+        let after = start + 9;
+        let boundary = xml.as_bytes().get(after).copied();
+        if !matches!(boundary, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            scan = after;
+            continue;
+        }
+        let Some(gt_rel) = xml[after..].find('>') else {
+            break;
+        };
+        let open_attrs = &xml[after..after + gt_rel];
+        let play_order = extract_xml_attr(open_attrs, "playOrder").and_then(|v| v.parse::<u32>().ok());
+        let body_start = after + gt_rel + 1;
+
+        // Scope this navPoint up to the next nested `<navPoint` or closing `</navPoint>`.
+        let next_open = xml[body_start..].find("<navPoint");
+        let next_close = xml[body_start..].find("</navPoint>");
+        let section_len = match (next_open, next_close) {
+            (Some(o), Some(c)) => o.min(c),
+            (Some(o), None) => o,
+            (None, Some(c)) => c,
+            (None, None) => xml.len() - body_start,
+        };
+        let section = &xml[body_start..body_start + section_len];
+
+        let label = extract_tag_text(section, "text").unwrap_or_default();
+        if let Some(content_off) = section.find("<content") {
+            let cafter = content_off + 8;
+            if let Some(cend) = section[cafter..].find('>') {
+                let cattrs = &section[cafter..cafter + cend];
+                if let Some(raw_src) = extract_xml_attr(cattrs, "src") {
+                    let (path_part, frag) = match raw_src.split_once('#') {
+                        Some((p, f)) => (p, Some(f)),
+                        None => (raw_src.as_str(), None),
+                    };
+                    let mut resolved =
+                        resolve_archive_href(ncx_path, path_part, DEFAULT_MAX_MEMBER_NAME_LEN)?;
+                    if let Some(f) = frag
+                        && !f.is_empty()
+                    {
+                        resolved.push('#');
+                        resolved.push_str(f);
+                    }
+                    if !label.is_empty() {
+                        entries.push(EpubTocEntry {
+                            label,
+                            href: resolved,
+                            play_order,
+                        });
+                    }
+                }
+            }
+        }
+        scan = body_start + section_len;
+    }
+
+    Ok(entries)
 }
 
 fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
@@ -480,7 +903,7 @@ fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
         }
         let inner = &val[1..];
         let end = inner.find(quote as char)?;
-        return Some(inner[..end].to_string());
+        return Some(decode_xml_entities(&inner[..end]));
     }
     None
 }
@@ -503,7 +926,8 @@ fn extract_tag_text(xml: &str, tag: &str) -> Option<String> {
             continue;
         }
         let end = xml[gt + 1..].find(&close)? + gt + 1;
-        let text = xml[gt + 1..end].trim();
+        let decoded = decode_xml_entities(&xml[gt + 1..end]);
+        let text = decoded.trim();
         return (!text.is_empty()).then(|| text.to_string());
     }
     None
@@ -658,5 +1082,119 @@ mod tests {
         </package>"#;
         let empty_spine = parse_epub_opf_spine("content.opf", empty).unwrap();
         assert_eq!(empty_spine.description, None);
+    }
+
+    #[test]
+    fn xml_entity_decoding_and_comment_stripping_in_opf_and_ncx() {
+        assert_eq!(
+            decode_xml_entities("A &amp; B &lt;C&gt; &quot;D&quot; &apos;E&apos; &#65; &#x42; &#x4E2D;"),
+            "A & B <C> \"D\" 'E' A B 中"
+        );
+        // Non-recursive: `&amp;lt;` becomes `&lt;`, never `<`.
+        assert_eq!(decode_xml_entities("&amp;lt;"), "&lt;");
+
+        let opf = r#"<package>
+          <!-- <dc:title>Commented Out Fake Title</dc:title> -->
+          <metadata>
+            <dc:title>Tom &amp; Jerry &#x2014; &quot;Vol. 1&quot;</dc:title>
+            <dc:creator>Author &apos;A&apos;</dc:creator>
+            <meta content="cover-img" name="cover"/>
+          </metadata>
+          <manifest>
+            <!-- <item id="fake" href="fake.xhtml"/> -->
+            <item id="cover-img" href="images/cover.jpg" media-type="image/jpeg"/>
+            <item id="c1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>
+            <item id="notes" href="text/notes.xhtml" media-type="application/xhtml+xml"/>
+            <item id="c2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>
+          </manifest>
+          <spine page-progression-direction="rtl">
+            <itemref idref="c1"/>
+            <itemref idref="notes" linear="no"/>
+            <!-- <itemref idref="fake"/> -->
+            <itemref idref="c2" linear="yes"/>
+          </spine>
+        </package>"#;
+
+        let spine = parse_epub_opf_spine("OEBPS/content.opf", opf).unwrap();
+        assert_eq!(spine.title.as_deref(), Some("Tom & Jerry \u{2014} \"Vol. 1\""));
+        assert_eq!(spine.creator.as_deref(), Some("Author 'A'"));
+        assert_eq!(spine.reading_direction, EpubReadingDirection::Rtl);
+        assert_eq!(spine.cover_path.as_deref(), Some("OEBPS/images/cover.jpg"));
+        assert_eq!(
+            spine.spine_paths,
+            vec!["OEBPS/text/ch1.xhtml", "OEBPS/text/ch2.xhtml"]
+        );
+        assert_eq!(spine.non_linear_paths, vec!["OEBPS/text/notes.xhtml"]);
+
+        // EPUB 3 `properties="cover-image"` takes precedence over EPUB 2 meta.
+        let opf3 = r#"<package>
+          <metadata><meta name="cover" content="old-cover"/></metadata>
+          <manifest>
+            <item id="old-cover" href="img/old.jpg"/>
+            <item id="new-cover" href="img/epub3_cover.png" properties="svg cover-image"/>
+          </manifest>
+          <spine page-progression-direction="ltr"/>
+        </package>"#;
+        let spine3 = parse_epub_opf_spine("book/package.opf", opf3).unwrap();
+        assert_eq!(spine3.cover_path.as_deref(), Some("book/img/epub3_cover.png"));
+        assert_eq!(spine3.reading_direction, EpubReadingDirection::Ltr);
+
+        // NCX parsing strips comments and decodes XML entities.
+        let ncx = r#"<ncx><navMap>
+          <!-- <navPoint><navLabel><text>Ignored</text></navLabel><content src="x.xhtml"/></navPoint> -->
+          <navPoint id="np-1" playOrder="1">
+            <navLabel><text>Ch 1: Fire &amp; Ice</text></navLabel>
+            <content src="text/ch1.xhtml#sec1"/>
+          </navPoint>
+          <navPoint id="np-2" playOrder="2">
+            <navLabel><text>&#x7B2C;2&#x7AE0;</text></navLabel>
+            <content src="text/ch2.xhtml"/>
+          </navPoint>
+        </navMap></ncx>"#;
+        let toc = parse_epub_ncx_toc("OEBPS/toc.ncx", ncx).unwrap();
+        assert_eq!(toc.len(), 2);
+        assert_eq!(toc[0].label, "Ch 1: Fire & Ice");
+        assert_eq!(toc[0].href, "OEBPS/text/ch1.xhtml#sec1");
+        assert_eq!(toc[0].play_order, Some(1));
+        assert_eq!(toc[1].label, "第2章");
+        assert_eq!(toc[1].href, "OEBPS/text/ch2.xhtml");
+    }
+
+    #[test]
+    fn zero_copy_txt_chapter_indexing_supports_expanded_patterns() {
+        let novel = concat!(
+            "序章 启程\n序章正文。\n",
+            "楔子\n楔子内容。\n",
+            "【第一章】\n正文一。\n",
+            "001. 标题一\n数字章节正文。\n",
+            "Chapter IV: The Crossing\nRoman numeral chapter.\n",
+            "番外一 夏日\n番外正文。\n",
+            "尾声\n全文完。"
+        );
+        let spans = index_txt_chapters(novel);
+        assert_eq!(spans.len(), 7);
+        assert_eq!(spans[0].title, "序章 启程");
+        assert_eq!(spans[0].body(novel), "序章正文。");
+        assert_eq!(spans[1].title, "楔子");
+        assert_eq!(spans[1].body(novel), "楔子内容。");
+        assert_eq!(spans[2].title, "【第一章】");
+        assert_eq!(spans[2].body(novel), "正文一。");
+        assert_eq!(spans[3].title, "001. 标题一");
+        assert_eq!(spans[3].body(novel), "数字章节正文。");
+        assert_eq!(spans[4].title, "Chapter IV: The Crossing");
+        assert_eq!(spans[4].body(novel), "Roman numeral chapter.");
+        assert_eq!(spans[5].title, "番外一 夏日");
+        assert_eq!(spans[5].body(novel), "番外正文。");
+        assert_eq!(spans[6].title, "尾声");
+        assert_eq!(spans[6].body(novel), "全文完。");
+
+        // Ensure decimal numbers and prose lines are NOT misclassified as headings.
+        assert!(!is_chapter_heading("3.1415926 是圆周率"));
+        assert!(!is_chapter_heading("楔子打进了木头里"));
+        assert!(!is_chapter_heading("Chapter One"));
+        assert!(is_chapter_heading("Chapter I"));
+        assert!(is_chapter_heading("Chapter III - Dawn"));
+        assert!(is_chapter_heading("【第一章 初遇】"));
+        assert!(is_chapter_heading("001. 标题"));
     }
 }

@@ -65,6 +65,17 @@ CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
         {"kindle-eink-ui", "kindle-hw", "kindle-imaging"},
         set(),
     ),
+    "kindle-reader-kit": (
+        {
+            "kindle-book-kit",
+            "kindle-comic-kit",
+            "kindle-eink-ui",
+            "kindle-hw",
+            "kindle-imaging",
+            "kindle-text-layout",
+        },
+        set(),
+    ),
     "kindle-bench": (
         {
             "kindle-fonts",

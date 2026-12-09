@@ -1,0 +1,857 @@
+//! Unified `ReaderController` state machine owning chrome visibility, active
+//! panel tab, progress debounce (`ProgressFlushPolicy`), reading session timer
+//! (`elapsed_secs`), bookmarks, reflowable normalized EMR ink
+//! (`ReflowableInkStore`), image lightbox state, and unified gesture mapping.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use kindle_book_kit::{FlushReason, ProgressFlushPolicy};
+use kindle_eink_ui::input::Gesture;
+use kindle_eink_ui::types::RefreshIntent;
+use kindle_hw::gestures::{
+    ReadingDirection, TapAction, TapZonePreset, resolve_swipe_turn, resolve_tap_zone,
+};
+use kindle_hw::refresh::SwipeDirection;
+
+use crate::control::{
+    BookmarkEntry, ControlProfile, ReaderAction, ReaderControlPanel, ReaderMode, ReaderPanelTab,
+};
+use crate::scene::{ImageLightboxState, PageScene, ReflowableInkStroke};
+
+/// Stable semantic anchor for reflowable EMR ink annotations across font-size,
+/// margin, and device (KSC <-> KPW6) layout changes.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct InkAnchor {
+    pub book_id: String,
+    pub chapter_idx: usize,
+    pub paragraph_anchor: u64,
+}
+
+impl InkAnchor {
+    pub fn new(book_id: impl Into<String>, chapter_idx: usize, paragraph_anchor: u64) -> Self {
+        Self {
+            book_id: book_id.into(),
+            chapter_idx,
+            paragraph_anchor,
+        }
+    }
+}
+
+/// In-memory store for reflowable EMR ink strokes keyed by
+/// `(book_id, chapter_idx, paragraph_anchor)` with normalized `u16` `[0..=65535]`
+/// coordinates.
+#[derive(Clone, Debug, Default)]
+pub struct ReflowableInkStore {
+    strokes: HashMap<InkAnchor, Vec<ReflowableInkStroke>>,
+}
+
+impl ReflowableInkStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_stroke(&mut self, anchor: InkAnchor, stroke: ReflowableInkStroke) {
+        self.strokes.entry(anchor).or_default().push(stroke);
+    }
+
+    pub fn undo_stroke(&mut self, anchor: &InkAnchor) -> Option<ReflowableInkStroke> {
+        let list = self.strokes.get_mut(anchor)?;
+        let popped = list.pop();
+        if list.is_empty() {
+            self.strokes.remove(anchor);
+        }
+        popped
+    }
+
+    pub fn clear_anchor(&mut self, anchor: &InkAnchor) -> bool {
+        self.strokes.remove(anchor).is_some()
+    }
+
+    pub fn strokes_for(&self, anchor: &InkAnchor) -> &[ReflowableInkStroke] {
+        self.strokes.get(anchor).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn total_strokes(&self) -> usize {
+        self.strokes.values().map(Vec::len).sum()
+    }
+}
+
+/// External host-app navigation request emitted by [`ReaderController::apply_action`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NavigationRequest {
+    ExitReader,
+    LoadChapter {
+        chapter_index: usize,
+        start_at_end: bool,
+    },
+    JumpToBookmark(BookmarkEntry),
+    ScrubToPercent(u8),
+}
+
+/// Outcome returned by [`ReaderController::apply_action`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReaderEventResult {
+    pub handled: bool,
+    pub refresh_intent: RefreshIntent,
+    pub flush_due: Option<FlushReason>,
+    pub layout_invalidated: bool,
+    pub navigation: Option<NavigationRequest>,
+    pub extension_triggered: Option<String>,
+}
+
+impl Default for ReaderEventResult {
+    fn default() -> Self {
+        Self {
+            handled: false,
+            refresh_intent: RefreshIntent::Auto,
+            flush_due: None,
+            layout_invalidated: false,
+            navigation: None,
+            extension_triggered: None,
+        }
+    }
+}
+
+/// Unified reader state machine shared across text and comic Kindle apps.
+#[derive(Clone, Debug)]
+pub struct ReaderController {
+    book_id: String,
+    title: String,
+    chapter_title: String,
+    chapter_index: usize,
+    chapter_count: usize,
+    page_index: usize,
+    page_count: usize,
+    byte_offset: usize,
+    current_paragraph_anchor: u64,
+
+    chrome_visible: bool,
+    pub panel: ReaderControlPanel,
+    tap_zone_preset: TapZonePreset,
+
+    flush_policy: ProgressFlushPolicy,
+    dirty_progress: bool,
+    last_turn_at: Option<Instant>,
+    turns_since_flush: usize,
+
+    session_started_at: Instant,
+    accumulated_reading: Duration,
+    session_paused: bool,
+
+    bookmarks: Vec<BookmarkEntry>,
+    pub ink_store: ReflowableInkStore,
+    lightbox: Option<ImageLightboxState>,
+}
+
+impl ReaderController {
+    pub fn new(
+        book_id: impl Into<String>,
+        title: impl Into<String>,
+        profile: ControlProfile,
+        now: Instant,
+    ) -> Self {
+        Self {
+            book_id: book_id.into(),
+            title: title.into(),
+            chapter_title: String::new(),
+            chapter_index: 0,
+            chapter_count: 1,
+            page_index: 0,
+            page_count: 1,
+            byte_offset: 0,
+            current_paragraph_anchor: 0,
+            chrome_visible: false,
+            panel: ReaderControlPanel::new(profile),
+            tap_zone_preset: TapZonePreset::StandardThreeZone,
+            flush_policy: ProgressFlushPolicy::default(),
+            dirty_progress: false,
+            last_turn_at: None,
+            turns_since_flush: 0,
+            session_started_at: now,
+            accumulated_reading: Duration::ZERO,
+            session_paused: false,
+            bookmarks: Vec::new(),
+            ink_store: ReflowableInkStore::new(),
+            lightbox: None,
+        }
+    }
+
+    pub fn book_id(&self) -> &str {
+        &self.book_id
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn chapter_title(&self) -> &str {
+        &self.chapter_title
+    }
+
+    pub fn set_chapter_info(
+        &mut self,
+        chapter_index: usize,
+        chapter_count: usize,
+        chapter_title: impl Into<String>,
+        page_index: usize,
+        page_count: usize,
+    ) {
+        self.chapter_index = chapter_index;
+        self.chapter_count = chapter_count.max(1);
+        self.chapter_title = chapter_title.into();
+        self.page_count = page_count.max(1);
+        self.page_index = page_index.min(self.page_count - 1);
+    }
+
+    pub fn set_position_anchors(&mut self, byte_offset: usize, paragraph_anchor: u64) {
+        self.byte_offset = byte_offset;
+        self.current_paragraph_anchor = paragraph_anchor;
+    }
+
+    pub const fn chapter_index(&self) -> usize {
+        self.chapter_index
+    }
+
+    pub const fn chapter_count(&self) -> usize {
+        self.chapter_count
+    }
+
+    pub const fn page_index(&self) -> usize {
+        self.page_index
+    }
+
+    pub const fn page_count(&self) -> usize {
+        self.page_count
+    }
+
+    pub const fn mode(&self) -> ReaderMode {
+        self.panel.mode()
+    }
+
+    pub const fn chrome_visible(&self) -> bool {
+        self.chrome_visible
+    }
+
+    pub fn set_chrome_visible(&mut self, visible: bool) {
+        self.chrome_visible = visible;
+        if !visible {
+            self.panel.active_tab = ReaderPanelTab::None;
+        }
+    }
+
+    pub const fn tap_zone_preset(&self) -> TapZonePreset {
+        self.tap_zone_preset
+    }
+
+    pub fn set_tap_zone_preset(&mut self, preset: TapZonePreset) {
+        self.tap_zone_preset = preset;
+    }
+
+    pub const fn flush_policy(&self) -> ProgressFlushPolicy {
+        self.flush_policy
+    }
+
+    pub fn set_flush_policy(&mut self, policy: ProgressFlushPolicy) {
+        self.flush_policy = policy;
+    }
+
+    pub fn lightbox(&self) -> Option<&ImageLightboxState> {
+        self.lightbox.as_ref()
+    }
+
+    pub fn lightbox_mut(&mut self) -> Option<&mut ImageLightboxState> {
+        self.lightbox.as_mut()
+    }
+
+    pub fn bookmarks(&self) -> &[BookmarkEntry] {
+        &self.bookmarks
+    }
+
+    pub fn is_current_bookmarked(&self) -> bool {
+        self.bookmarks
+            .iter()
+            .any(|b| b.chapter_index == self.chapter_index && b.page_index == self.page_index)
+    }
+
+    /// Current normalized progress ratio in `0.0..=1.0`.
+    pub fn progress_ratio(&self) -> f32 {
+        let total_ch = self.chapter_count.max(1) as f32;
+        let ch_frac = if self.page_count <= 1 {
+            1.0
+        } else {
+            (self.page_index as f32) / ((self.page_count - 1) as f32)
+        };
+        (((self.chapter_index as f32) + ch_frac) / total_ch).clamp(0.0, 1.0)
+    }
+
+    /// Current progress percentage (`0..=100`).
+    pub fn progress_percent(&self) -> u8 {
+        (self.progress_ratio() * 100.0).round().clamp(0.0, 100.0) as u8
+    }
+
+    /// Active [`InkAnchor`] for the current chapter and paragraph.
+    pub fn current_ink_anchor(&self) -> InkAnchor {
+        InkAnchor::new(
+            self.book_id.clone(),
+            self.chapter_index,
+            self.current_paragraph_anchor,
+        )
+    }
+
+    /// Total elapsed active reading duration in seconds.
+    pub fn elapsed_secs(&self, now: Instant) -> u64 {
+        let live = if self.session_paused {
+            Duration::ZERO
+        } else {
+            now.saturating_duration_since(self.session_started_at)
+        };
+        (self.accumulated_reading + live).as_secs()
+    }
+
+    /// Pause the reading session timer (e.g. when entering sleep or background).
+    pub fn pause_session(&mut self, now: Instant) {
+        if !self.session_paused {
+            self.accumulated_reading += now.saturating_duration_since(self.session_started_at);
+            self.session_paused = true;
+        }
+    }
+
+    /// Resume the reading session timer.
+    pub fn resume_session(&mut self, now: Instant) {
+        if self.session_paused {
+            self.session_started_at = now;
+            self.session_paused = false;
+        }
+    }
+
+    /// Check whether debounced progress should be flushed at `now`.
+    pub fn check_progress_flush(&self, now: Instant) -> Option<FlushReason> {
+        if !self.dirty_progress {
+            return None;
+        }
+        if self.turns_since_flush >= self.flush_policy.max_turns_before_flush.max(1) {
+            return Some(FlushReason::TurnThreshold);
+        }
+        if let Some(last) = self.last_turn_at
+            && now.saturating_duration_since(last) >= self.flush_policy.idle_debounce
+        {
+            return Some(FlushReason::IdleDebounce);
+        }
+        None
+    }
+
+    /// Check whether exiting or sleeping requires flushing dirty progress.
+    pub fn check_sleep_or_exit_flush(&self) -> Option<FlushReason> {
+        if self.dirty_progress && self.flush_policy.flush_on_sleep_or_exit {
+            Some(FlushReason::SleepOrExit)
+        } else {
+            None
+        }
+    }
+
+    /// Mark pending progress as persisted.
+    pub fn mark_progress_flushed(&mut self) {
+        self.dirty_progress = false;
+        self.turns_since_flush = 0;
+        self.last_turn_at = None;
+    }
+
+    fn record_turn(&mut self, now: Instant) -> Option<FlushReason> {
+        self.dirty_progress = true;
+        self.last_turn_at = Some(now);
+        self.turns_since_flush = self.turns_since_flush.saturating_add(1);
+        if self.turns_since_flush >= self.flush_policy.max_turns_before_flush.max(1) {
+            Some(FlushReason::TurnThreshold)
+        } else {
+            None
+        }
+    }
+
+    fn active_reading_direction(&self) -> ReadingDirection {
+        match &self.panel.profile {
+            ControlProfile::Text(txt) => match txt.orientation {
+                crate::control::TextOrientation::Horizontal => ReadingDirection::LeftToRight,
+                crate::control::TextOrientation::Vertical => ReadingDirection::RightToLeft,
+            },
+            ControlProfile::Comic(comic) => comic.to_hw_reading_direction(),
+        }
+    }
+
+    /// Unified gesture-to-[`ReaderAction`] mapper handling lightbox pan/close,
+    /// inline book illustration taps, chrome dismissal, and RTL/LTR/Vertical
+    /// tap-zone & swipe turns.
+    pub fn map_gesture(
+        &self,
+        gesture: Gesture,
+        viewport_w: f32,
+        viewport_h: f32,
+        scene: Option<&PageScene>,
+    ) -> Option<ReaderAction> {
+        if let Some(lb) = &self.lightbox {
+            return match gesture {
+                Gesture::Swipe {
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                    ..
+                } if lb.is_zoomed() => {
+                    let dx = (start_x - end_x).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                    let dy = (start_y - end_y).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                    Some(ReaderAction::LightboxPan(dx, dy))
+                }
+                Gesture::Tap { .. } if !lb.is_zoomed() => Some(ReaderAction::CloseLightbox),
+                _ => None,
+            };
+        }
+
+        match gesture {
+            Gesture::Tap { x, y } => {
+                // Tapping directly inside an inline illustration opens the shared lightbox.
+                if !self.chrome_visible
+                    && let Some(PageScene::Composite(comp)) = scene
+                    && let Some(img_idx) = comp.hit_inline_image(x, y)
+                {
+                    return Some(ReaderAction::OpenInlineImage(img_idx));
+                }
+
+                let action = resolve_tap_zone(
+                    x as f32,
+                    y as f32,
+                    viewport_w.max(1.0),
+                    viewport_h.max(1.0),
+                    self.active_reading_direction(),
+                    self.tap_zone_preset,
+                );
+                match action {
+                    TapAction::None => None,
+                    TapAction::PreviousPage => Some(ReaderAction::PrevPage),
+                    TapAction::NextPage => Some(ReaderAction::NextPage),
+                    TapAction::ToggleMenu => Some(ReaderAction::ToggleChrome),
+                }
+            }
+            Gesture::Swipe { direction, .. } => {
+                let raw_turn = match direction {
+                    SwipeDirection::Left | SwipeDirection::Up => 1,
+                    SwipeDirection::Right | SwipeDirection::Down => -1,
+                };
+                let resolved = resolve_swipe_turn(raw_turn, self.active_reading_direction());
+                if resolved > 0 {
+                    Some(ReaderAction::NextPage)
+                } else if resolved < 0 {
+                    Some(ReaderAction::PrevPage)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Execute a [`ReaderAction`], updating controller state and returning any
+    /// refresh intent, flush triggers, layout invalidation, navigation requests,
+    /// or extension hooks for the hosting app.
+    pub fn apply_action(
+        &mut self,
+        action: ReaderAction,
+        scene: Option<&PageScene>,
+        now: Instant,
+    ) -> ReaderEventResult {
+        let mut res = ReaderEventResult {
+            handled: true,
+            ..ReaderEventResult::default()
+        };
+
+        match action {
+            ReaderAction::Back => {
+                res.flush_due = self.check_sleep_or_exit_flush();
+                res.navigation = Some(NavigationRequest::ExitReader);
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::PrevPage => {
+                self.set_chrome_visible(false);
+                if self.page_index > 0 {
+                    self.page_index -= 1;
+                    res.flush_due = self.record_turn(now);
+                    res.refresh_intent = RefreshIntent::PageTurn { swipe: None };
+                } else if self.chapter_index > 0 {
+                    res.flush_due = if self.flush_policy.flush_on_chapter_change {
+                        Some(FlushReason::ChapterBoundary)
+                    } else {
+                        self.record_turn(now)
+                    };
+                    res.navigation = Some(NavigationRequest::LoadChapter {
+                        chapter_index: self.chapter_index - 1,
+                        start_at_end: true,
+                    });
+                    res.refresh_intent = RefreshIntent::PageTurn { swipe: None };
+                }
+            }
+            ReaderAction::NextPage => {
+                self.set_chrome_visible(false);
+                if self.page_index + 1 < self.page_count {
+                    self.page_index += 1;
+                    res.flush_due = self.record_turn(now);
+                    res.refresh_intent = RefreshIntent::PageTurn { swipe: None };
+                } else if self.chapter_index + 1 < self.chapter_count {
+                    res.flush_due = if self.flush_policy.flush_on_chapter_change {
+                        Some(FlushReason::ChapterBoundary)
+                    } else {
+                        self.record_turn(now)
+                    };
+                    res.navigation = Some(NavigationRequest::LoadChapter {
+                        chapter_index: self.chapter_index + 1,
+                        start_at_end: false,
+                    });
+                    res.refresh_intent = RefreshIntent::PageTurn { swipe: None };
+                }
+            }
+            ReaderAction::PrevChapter => {
+                if self.chapter_index > 0 {
+                    self.set_chrome_visible(false);
+                    res.flush_due = self
+                        .flush_policy
+                        .flush_on_chapter_change
+                        .then_some(FlushReason::ChapterBoundary);
+                    res.navigation = Some(NavigationRequest::LoadChapter {
+                        chapter_index: self.chapter_index - 1,
+                        start_at_end: false,
+                    });
+                    res.refresh_intent = RefreshIntent::PageTurn { swipe: None };
+                }
+            }
+            ReaderAction::NextChapter => {
+                if self.chapter_index + 1 < self.chapter_count {
+                    self.set_chrome_visible(false);
+                    res.flush_due = self
+                        .flush_policy
+                        .flush_on_chapter_change
+                        .then_some(FlushReason::ChapterBoundary);
+                    res.navigation = Some(NavigationRequest::LoadChapter {
+                        chapter_index: self.chapter_index + 1,
+                        start_at_end: false,
+                    });
+                    res.refresh_intent = RefreshIntent::PageTurn { swipe: None };
+                }
+            }
+            ReaderAction::ScrubToPercent(pct) => {
+                let clamped = pct.min(100);
+                if self.page_count > 1 {
+                    let target = ((usize::from(clamped) * (self.page_count - 1) + 50) / 100)
+                        .min(self.page_count - 1);
+                    self.page_index = target;
+                    res.flush_due = self.record_turn(now);
+                }
+                res.navigation = Some(NavigationRequest::ScrubToPercent(clamped));
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::SelectChapter(idx) => {
+                self.set_chrome_visible(false);
+                res.flush_due = self
+                    .flush_policy
+                    .flush_on_chapter_change
+                    .then_some(FlushReason::ChapterBoundary);
+                res.navigation = Some(NavigationRequest::LoadChapter {
+                    chapter_index: idx.min(self.chapter_count.saturating_sub(1)),
+                    start_at_end: false,
+                });
+                res.refresh_intent = RefreshIntent::PageTurn { swipe: None };
+            }
+            ReaderAction::TocPageStep(delta) => {
+                if delta < 0 {
+                    self.panel.toc_page = self.panel.toc_page.saturating_sub((-delta) as usize);
+                } else {
+                    self.panel.toc_page = self.panel.toc_page.saturating_add(delta as usize);
+                }
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::ToggleChrome => {
+                self.set_chrome_visible(!self.chrome_visible);
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::CloseChrome => {
+                self.set_chrome_visible(false);
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::SelectTab(tab) => {
+                self.chrome_visible = true;
+                self.panel.active_tab = if self.panel.active_tab == tab {
+                    ReaderPanelTab::None
+                } else {
+                    tab
+                };
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::ToggleBookmark => {
+                if let Some(pos) = self.bookmarks.iter().position(|b| {
+                    b.chapter_index == self.chapter_index && b.page_index == self.page_index
+                }) {
+                    self.bookmarks.remove(pos);
+                } else {
+                    let label = if self.chapter_title.is_empty() {
+                        format!("Ch {} · P{}", self.chapter_index + 1, self.page_index + 1)
+                    } else {
+                        format!("{} · P{}", self.chapter_title, self.page_index + 1)
+                    };
+                    self.bookmarks.push(BookmarkEntry {
+                        chapter_index: self.chapter_index,
+                        page_index: self.page_index,
+                        byte_offset: self.byte_offset,
+                        label,
+                    });
+                }
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::JumpToBookmark(idx) => {
+                if let Some(bm) = self.bookmarks.get(idx).cloned() {
+                    self.set_chrome_visible(false);
+                    res.navigation = Some(NavigationRequest::JumpToBookmark(bm));
+                    res.refresh_intent = RefreshIntent::PageTurn { swipe: None };
+                }
+            }
+            ReaderAction::RemoveBookmark(idx) => {
+                if idx < self.bookmarks.len() {
+                    self.bookmarks.remove(idx);
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::ToggleDarkMode => {
+                self.panel.display.dark_mode = !self.panel.display.dark_mode;
+                res.refresh_intent = RefreshIntent::CleanFlash;
+            }
+            ReaderAction::SetFrontlightBrightness(level) => {
+                self.panel.display.set_brightness(level);
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::SetFrontlightWarmth(level) => {
+                self.panel.display.set_warmth(level);
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::SetFrontlightPreset(b, w) => {
+                self.panel.display.set_brightness(b);
+                self.panel.display.set_warmth(w);
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::SetRefreshPreset(preset) => {
+                self.panel.display.refresh_preset = preset;
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::SetFullRefreshEvery(n) => {
+                self.panel.display.full_refresh_every = n.min(20);
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::TriggerFullRefresh => {
+                self.set_chrome_visible(false);
+                res.refresh_intent = RefreshIntent::CleanFlash;
+            }
+            ReaderAction::RotateClockwise => {
+                self.panel.display.rotate_clockwise();
+                res.layout_invalidated = true;
+                res.refresh_intent = RefreshIntent::CleanFlash;
+            }
+            ReaderAction::SetRotation(rot) => {
+                self.panel.display.rotation = rot;
+                res.layout_invalidated = true;
+                res.refresh_intent = RefreshIntent::CleanFlash;
+            }
+            ReaderAction::SetFontChoice(choice) => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.font_choice = choice;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::StepFontSize(delta) => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.step_font_size(f32::from(delta));
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetFontSize(px) => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.set_font_size(f32::from(px));
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::StepLineHeight(tenths) => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.step_line_height(tenths);
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetMargins(margins) => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.margins = margins;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetTextAlignment(align) => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.alignment = align;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::ToggleCjkSqueeze => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.cjk_squeeze = !txt.cjk_squeeze;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetTextOrientation(orientation) => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.orientation = orientation;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetChineseScript(script) => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.script = script;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::ToggleEmrInk => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.emr_ink_enabled = !txt.emr_ink_enabled;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetComicLayout(layout_mode) => {
+                if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                    comic.layout_mode = layout_mode;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetComicDirection(direction) => {
+                if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                    comic.direction = direction;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::ToggleSmartCrop => {
+                if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                    comic.smart_crop = !comic.smart_crop;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetComicContrast(val) => {
+                if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                    comic.set_contrast(val);
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetComicGammaPercent(pct) => {
+                if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                    comic.set_gamma(f32::from(pct) / 100.0);
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetComicSharpenPercent(pct) => {
+                if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                    comic.set_sharpen(f32::from(pct) / 100.0);
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetComicDither(dither) => {
+                if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                    comic.dither = dither;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::ResetComicZoom => {
+                if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                    comic.set_zoom(1.0);
+                }
+                if let Some(lb) = &mut self.lightbox {
+                    lb.reset_zoom();
+                }
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::OpenInlineImage(idx) => {
+                if let Some(img) = scene.and_then(|s| s.image_for_lightbox(Some(idx))) {
+                    self.set_chrome_visible(false);
+                    self.lightbox = Some(ImageLightboxState::open(
+                        img,
+                        Some(format!("Illustration #{}", idx + 1)),
+                    ));
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::OpenLightbox => {
+                if let Some(img) = scene.and_then(|s| s.image_for_lightbox(None)) {
+                    let dither = match &self.panel.profile {
+                        ControlProfile::Comic(c) => c.dither,
+                        ControlProfile::Text(_) => kindle_imaging::SpatialDither::BlueNoise,
+                    };
+                    self.set_chrome_visible(false);
+                    self.lightbox = Some(
+                        ImageLightboxState::open(img, Some(self.title.clone())).with_dither(dither),
+                    );
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::LightboxZoomStep(tenths) => {
+                if let Some(lb) = &mut self.lightbox {
+                    lb.step_zoom(f32::from(tenths) * 0.25);
+                    if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                        comic.set_zoom(lb.zoom_pan.zoom);
+                    }
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::LightboxPan(dx, dy) => {
+                if let Some(lb) = &mut self.lightbox {
+                    lb.pan_by(f32::from(dx), f32::from(dy));
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::LightboxResetZoom => {
+                if let Some(lb) = &mut self.lightbox {
+                    lb.reset_zoom();
+                    if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                        comic.set_zoom(1.0);
+                    }
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::CloseLightbox => {
+                self.lightbox = None;
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::UndoInkStroke => {
+                let anchor = self.current_ink_anchor();
+                self.ink_store.undo_stroke(&anchor);
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::ClearPageInk => {
+                let anchor = self.current_ink_anchor();
+                self.ink_store.clear_anchor(&anchor);
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::Extension(id) => {
+                if let Some(slot) = self.panel.extensions.iter_mut().find(|s| s.id == id) {
+                    slot.active = !slot.active;
+                }
+                res.extension_triggered = Some(id);
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+        }
+
+        res
+    }
+}

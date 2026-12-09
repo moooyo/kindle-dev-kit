@@ -47,6 +47,7 @@ pub enum SpatialDither {
     Off,
     #[default]
     Bayer8,
+    BlueNoise,
     FloydSteinberg,
 }
 
@@ -55,6 +56,7 @@ impl SpatialDither {
         match self {
             Self::Off => "off",
             Self::Bayer8 => "bayer8",
+            Self::BlueNoise => "blue_noise",
             Self::FloydSteinberg => "floyd_steinberg",
         }
     }
@@ -63,6 +65,7 @@ impl SpatialDither {
         match self {
             Self::Off => "off",
             Self::Bayer8 => "bayer8_v1",
+            Self::BlueNoise => "blue_noise16_v1",
             Self::FloydSteinberg => "floyd_steinberg_q8_v1",
         }
     }
@@ -71,6 +74,7 @@ impl SpatialDither {
         match value {
             "off" => Some(Self::Off),
             "bayer8" | "bayer8_v1" => Some(Self::Bayer8),
+            "blue_noise" | "blue_noise16" | "blue_noise16_v1" => Some(Self::BlueNoise),
             "floyd_steinberg" | "floyd_steinberg_q8_v1" => Some(Self::FloydSteinberg),
             _ => None,
         }
@@ -129,6 +133,49 @@ const fn make_bayer8_thresholds() -> [u8; 64] {
 pub const BAYER8_TABLES: [[u8; 256]; 64] = make_tone_tables();
 pub const OFF_TABLE: [u8; 256] = make_off_table();
 pub const BAYER8_THRESHOLDS: [u8; 64] = make_bayer8_thresholds();
+
+/// Tileable 16x16 toroidal void-and-cluster blue-noise rank permutation (`0..=255`).
+///
+/// Suppresses low-frequency clumping and periodic grid moiré on manga screentones
+/// while remaining embarrassingly parallel and directly 16-lane NEON-vectorizable.
+pub const BLUE_NOISE16_RANKS: [u8; 256] = [
+    164,  47, 232, 132, 188,  75, 199, 240, 113,  90,   5, 243, 121, 227,  82,   7,
+    239,  72, 111,   1,  58, 223,  12, 172, 146, 225,  48, 104,  69, 183, 133, 205,
+     33, 144, 196, 244, 167, 140,  99,  35,  64, 194, 131, 170, 217,  15,  55, 114,
+     96, 174,  30,  87, 116,  46, 248, 213,  85,  10, 252,  27,  95, 155, 246, 191,
+      8, 219,  63, 206,  14, 189, 151, 122, 180, 109, 145,  68, 187,  39, 141,  79,
+    119, 254, 159, 130, 236,  78,  20,  54, 230,  32, 203, 221, 124, 235,  59, 210,
+    149,  37, 101,  52, 176, 107, 209, 171,  74, 156,  89,  50,   0, 103, 166,  25,
+    185,  77, 198,   3, 222,  34, 137, 251,   6, 128, 241, 177, 138, 200,  86, 229,
+     49, 135, 242, 147,  88, 163,  62,  94, 197,  44, 106,  28,  70, 250,  16, 115,
+    215,  13, 110,  67, 192, 237,  18, 120, 226, 162, 190, 218, 152, 181,  60, 160,
+     83, 173, 207,  29, 126,  45, 182, 148,  24,  66,  84,  11,  97,  41, 129, 238,
+    105,  42, 249, 161,  98, 212,  80, 245, 108, 211, 142, 247, 123, 224, 204,  21,
+    195, 139,  61,   9, 228, 134,   4,  56, 165,  38, 184,  51, 168,   2,  73, 154,
+    233,  81, 178, 117,  71, 169, 193,  93, 234, 118,  17, 231,  91, 112, 186,  36,
+    125,  19, 202, 220,  43, 255,  31, 153, 216,  76, 136,  65, 208, 143, 253,  57,
+    214, 150,  92,  26, 157, 102, 127,  53,  22, 179, 201, 158,  40,  23, 175, 100,
+];
+
+const fn make_blue_noise16_thresholds() -> [[u8; 16]; 16] {
+    let mut thresholds = [[0u8; 16]; 16];
+    let mut y = 0;
+    while y < 16 {
+        let mut x = 0;
+        while x < 16 {
+            let rank = BLUE_NOISE16_RANKS[y * 16 + x] as usize;
+            // `rank < ((r * 256 + 8) / 17)` iff `r >= ceil((17 * rank + 9) / 256)`.
+            thresholds[y][x] = ((17 * rank + 264) / 256) as u8;
+            x += 1;
+        }
+        y += 1;
+    }
+    thresholds
+}
+
+/// 16x16 blue-noise remainder thresholds ready for 16-lane
+/// [`quantize_row_with_thresholds`] (`0..=16` remainder per native 17-step band).
+pub const BLUE_NOISE16_THRESHOLDS: [[u8; 16]; 16] = make_blue_noise16_thresholds();
 
 /// Quantize one row of grayscale pixels into the 16 native Kindle codes
 /// (`0, 17, ..., 255`) using 16-lane 8-bit arithmetic that matches
@@ -469,6 +516,68 @@ pub fn apply_spatial_dither_with_cancel<E>(
                 }
             }
         }
+        SpatialDither::BlueNoise => {
+            let workers = stripe_workers(length, height);
+            if workers <= 1 {
+                for (y, row) in active.chunks_exact_mut(width).enumerate() {
+                    let thresh = &BLUE_NOISE16_THRESHOLDS[y & 15];
+                    // `WORK_BLOCK` (1024) is a multiple of 16, preserving exact 16x16 blue-noise phase.
+                    for chunk in row.chunks_mut(WORK_BLOCK) {
+                        check_cancel().map_err(Err)?;
+                        quantize_row_in_place_with_thresholds(chunk, thresh);
+                    }
+                }
+            } else {
+                // Align every stripe start row to a multiple of 16 so `y & 15` phase is preserved.
+                let stripe_rows = (height.div_ceil(workers)).div_ceil(16) * 16;
+                let stripe_bytes = stripe_rows * width;
+                let cancelled = AtomicBool::new(false);
+                let mut first_err: Option<E> = None;
+                let take0 = stripe_bytes.min(active.len());
+                let (s0, mut rest) = active.split_at_mut(take0);
+                let mut worker_stripes: Vec<&mut [u8]> = Vec::with_capacity(workers - 1);
+                while !rest.is_empty() {
+                    let take = stripe_bytes.min(rest.len());
+                    let (si, next_rest) = rest.split_at_mut(take);
+                    rest = next_rest;
+                    worker_stripes.push(si);
+                }
+                let cancel_flag = &cancelled;
+                run_stripes(
+                    &mut worker_stripes,
+                    || {
+                        for (y, row) in s0.chunks_exact_mut(width).enumerate() {
+                            let thresh = &BLUE_NOISE16_THRESHOLDS[y & 15];
+                            for chunk in row.chunks_mut(WORK_BLOCK) {
+                                if let Err(err) = check_cancel() {
+                                    cancelled.store(true, Ordering::Relaxed);
+                                    first_err = Some(err);
+                                    break;
+                                }
+                                quantize_row_in_place_with_thresholds(chunk, thresh);
+                            }
+                            if first_err.is_some() {
+                                break;
+                            }
+                        }
+                    },
+                    |_, si| {
+                        for (y, row) in si.chunks_exact_mut(width).enumerate() {
+                            let thresh = &BLUE_NOISE16_THRESHOLDS[y & 15];
+                            for chunk in row.chunks_mut(WORK_BLOCK) {
+                                if cancel_flag.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                quantize_row_in_place_with_thresholds(chunk, thresh);
+                            }
+                        }
+                    },
+                );
+                if let Some(err) = first_err {
+                    return Err(Err(err));
+                }
+            }
+        }
         SpatialDither::FloydSteinberg => {
             // Q8 diffused error per pixel stays bounded well inside `[-4096, 4096]`,
             // so `i16` row buffers halve L1 cache traffic while staying bit-identical.
@@ -769,6 +878,7 @@ mod tests {
         for algo in [
             SpatialDither::Off,
             SpatialDither::Bayer8,
+            SpatialDither::BlueNoise,
             SpatialDither::FloydSteinberg,
         ] {
             let mut storage = Vec::new();
@@ -866,6 +976,7 @@ mod tests {
         for algo in [
             SpatialDither::Off,
             SpatialDither::Bayer8,
+            SpatialDither::BlueNoise,
             SpatialDither::FloydSteinberg,
         ] {
             let width = WORK_BLOCK * 4;
@@ -909,6 +1020,51 @@ mod tests {
                     assert_eq!(&rgb[3 * i..3 * i + 3], &[expect, expect, expect]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn blue_noise16_is_valid_permutation_phase_periodic_and_tone_accurate() {
+        // Verify BLUE_NOISE16_RANKS is a strict permutation of 0..=255.
+        let mut seen = [false; 256];
+        for &r in &BLUE_NOISE16_RANKS {
+            assert!(!seen[usize::from(r)], "duplicate blue-noise rank {r}");
+            seen[usize::from(r)] = true;
+        }
+        assert!(seen.iter().all(|&s| s));
+
+        // Verify parse/key/cache_key round-trip.
+        assert_eq!(SpatialDither::parse(SpatialDither::BlueNoise.key()), Some(SpatialDither::BlueNoise));
+        assert_eq!(
+            SpatialDither::parse(SpatialDither::BlueNoise.cache_key()),
+            Some(SpatialDither::BlueNoise)
+        );
+
+        // Verify 16x16 tiling periodicity across odd widths and multi-stripe heights.
+        let (w, h) = (533usize, 48usize);
+        let mut buf = vec![128u8; w * h];
+        apply_spatial_dither(&mut buf, w, h, SpatialDither::BlueNoise).unwrap();
+        assert!(buf.iter().all(|&p| p % 17 == 0));
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(
+                    buf[y * w + x],
+                    buf[(y & 15) * w + (x & 15)],
+                    "blue-noise tiling mismatch at ({x}, {y})"
+                );
+            }
+        }
+
+        // Verify mean tone preservation across a full 16x16 tile for every input gray level.
+        for v in 0u8..=255 {
+            let mut tile = vec![v; 16 * 16];
+            apply_spatial_dither(&mut tile, 16, 16, SpatialDither::BlueNoise).unwrap();
+            let sum: u32 = tile.iter().map(|&p| u32::from(p)).sum();
+            let mean = (sum as f32) / 256.0;
+            assert!(
+                (mean - f32::from(v)).abs() <= 0.6,
+                "blue-noise mean drift at v={v}: got {mean:.2}"
+            );
         }
     }
 }

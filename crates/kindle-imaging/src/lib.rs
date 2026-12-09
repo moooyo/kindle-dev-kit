@@ -13,6 +13,7 @@
 
 pub mod admission;
 pub mod blend;
+pub mod compositor;
 pub mod decode_scheduler;
 pub mod fit;
 pub mod grayscale;
@@ -59,6 +60,9 @@ pub use admission::{
     ImageAdmissionError, ImageAdmissionLimits, validate_dimensions, validate_encoded_len,
 };
 pub use blend::{blend_gray8_pixel, blend_gray8_slice};
+pub use compositor::{
+    ComposedGrayImage, DoubleSpreadComposer, SpreadOrder, VerticalStripCompositor,
+};
 pub use fit::{FitMode, FitOptions, FitPlan, RectU32, plan_image_fit, plan_reader_fit};
 pub use grayscale::{
     composite_on_white, find_first_below, find_last_below, gray8_to_rgb8, gray8_to_rgb8_into,
@@ -79,8 +83,9 @@ pub use turbo_jpeg::{
 #[cfg(feature = "webp-luma")]
 pub use webp::{WebpDecodeError, decode_webp_direct_luma, decode_webp_direct_luma_pooled};
 pub use manga::{
-    apply_contrast_lut_inplace, apply_lut_inplace, build_contrast_lut, build_linear_contrast_lut,
-    detect_content_crop_box, detect_content_crop_box_bounded, detect_manga_panels,
+    apply_contrast_lut_inplace, apply_lut_inplace, apply_unsharp_mask_gray8, build_contrast_lut,
+    build_linear_contrast_lut, detect_content_crop_box, detect_content_crop_box_bounded,
+    detect_manga_panels,
 };
 pub use pool::PixelBufferPool;
 pub use preencode::{
@@ -89,10 +94,10 @@ pub use preencode::{
 pub use qr::render_qr_matrix_gray8;
 pub use resize::{ResizeFilter, resize_gray, resize_gray_with_cancel};
 pub use spatial_dither::{
-    BAYER4_BINARY_THRESHOLDS, BAYER4_TONE_TABLES, BAYER8_TABLES, BAYER8_THRESHOLDS, OFF_TABLE,
-    SpatialDither, apply_spatial_dither, apply_spatial_dither_with_cancel, bayer4_threshold_gray8,
-    bayer4_threshold_gray8_custom, bayer4_threshold_rgb8, bayer4_threshold_rgb8_custom,
-    quantize_row_with_thresholds,
+    BAYER4_BINARY_THRESHOLDS, BAYER4_TONE_TABLES, BAYER8_TABLES, BAYER8_THRESHOLDS,
+    BLUE_NOISE16_RANKS, BLUE_NOISE16_THRESHOLDS, OFF_TABLE, SpatialDither, apply_spatial_dither,
+    apply_spatial_dither_with_cancel, bayer4_threshold_gray8, bayer4_threshold_gray8_custom,
+    bayer4_threshold_rgb8, bayer4_threshold_rgb8_custom, quantize_row_with_thresholds,
 };
 pub use triangle_q15::{
     SourceRect, resize_gray_triangle_q15, resize_gray_triangle_q15_fused,

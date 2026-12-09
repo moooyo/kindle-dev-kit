@@ -1,0 +1,396 @@
+//! Unified Kindle E-ink reader architecture shared across ALL 4 Kindle reader
+//! applications (`weread`, `legado-kindle`, `bilicomics`, and `aidokuForKindle`):
+//! - [`scene`]: Unified [`PageScene`] (`FullBleedRaster` zero-overhead comic
+//!   scanout + `Composite` shaped text with rich spans, inline images, and
+//!   reflowable EMR ink) and shared [`ImageLightboxState`] backed by
+//!   `kindle_comic_kit::ZoomPanState`.
+//! - [`control`]: Declarative [`ReaderControlPanel`] & [`ControlProfile`]
+//!   (`Text` vs `Comic`), [`ReaderExtensionSlot`] business hooks,
+//!   [`ReaderPanelTab`], and unified [`ReaderAction`].
+//! - [`controller`]: Unified [`ReaderController`] state machine owning chrome
+//!   visibility, active tab, progress debounce (`ProgressFlushPolicy`), reading
+//!   session timer (`elapsed_secs`), bookmarks, reflowable normalized EMR ink
+//!   (`ReflowableInkStore`), lightbox state, and unified gesture mapping.
+//! - [`view`]: ONE single composable E-ink UI component [`render_reader_view`]
+//!   adapting automatically between Kindle Scribe (KSC) and Paperwhite 6 (KPW6).
+
+pub mod control;
+pub mod controller;
+pub mod scene;
+pub mod view;
+
+pub use control::{
+    BookmarkEntry, ChineseScript, ComicControlState, ComicDirection, ComicLayoutMode,
+    ControlProfile, DisplaySettings, ReaderAction, ReaderControlPanel, ReaderExtensionSlot,
+    ReaderMode, ReaderPanelTab, SlotPlacement, TextAlignment, TextControlState, TextOrientation,
+    TocItem,
+};
+pub use controller::{
+    InkAnchor, NavigationRequest, ReaderController, ReaderEventResult, ReflowableInkStore,
+};
+pub use scene::{
+    CompositePageScene, ImageLightboxState, NormalizedInkPoint, PageScene, ReflowableInkStroke,
+};
+pub use view::render_reader_view;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use kindle_book_kit::{FlushReason, ProgressFlushPolicy};
+    use kindle_eink_ui::arena::Ui;
+    use kindle_eink_ui::headless::HeadlessBackend;
+    use kindle_eink_ui::input::Gesture;
+    use kindle_eink_ui::runtime::{AppContext, EinkApp, EinkRuntime};
+    use kindle_eink_ui::stylus::StylusTool;
+    use kindle_eink_ui::theme::ThemeMetrics;
+    use kindle_eink_ui::types::{
+        FontFamily, GrayImageRef, ImageFit, InlineImageSlot, RectI32, RefreshIntent, RichTextSpan,
+        SurfaceClass, TextSpanStyle,
+    };
+    use kindle_hw::profile::DeviceProfile;
+    use kindle_imaging::SpatialDither;
+    use kindle_text_layout::{EstimateMeasurer, LayoutConfig, paginate};
+
+    use super::*;
+
+    struct TestReaderApp {
+        controller: ReaderController,
+        scene: PageScene,
+        toc: Vec<TocItem>,
+        triggered_extensions: Vec<String>,
+        now: Instant,
+    }
+
+    impl EinkApp for TestReaderApp {
+        type Action = ReaderAction;
+
+        fn update(&mut self, action: Self::Action, ctx: &mut AppContext<Self::Action>) {
+            let res = self
+                .controller
+                .apply_action(action, Some(&self.scene), self.now);
+            if let Some(ext) = res.extension_triggered {
+                self.triggered_extensions.push(ext);
+            }
+            ctx.set_dark_mode(self.controller.panel.display.dark_mode);
+            ctx.request_refresh(res.refresh_intent);
+        }
+
+        fn view(&self, ui: &mut Ui<'_, Self::Action>) {
+            render_reader_view(ui, &self.controller, &self.scene, &self.toc);
+        }
+    }
+
+    fn sample_illustration(w: u32, h: u32, generation: u64) -> GrayImageRef {
+        let mut px = vec![255u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                // Checkerboard + diagonal stroke for unmistakable non-blank raster signal.
+                let val = if ((x / 16) + (y / 16)) % 2 == 0 {
+                    68
+                } else {
+                    204
+                };
+                px[(y * w + x) as usize] = val;
+            }
+        }
+        GrayImageRef::from_vec(px, w, h, generation, SurfaceClass::PhotoRaw)
+    }
+
+    fn build_text_scene(logical_w: u32, logical_h: u32) -> PageScene {
+        let source: Arc<str> = Arc::from(
+            "第一章 统一阅读器引擎\n\n\
+             在 Kindle Scribe 与 Paperwhite 6 上，文字书与漫画共享同一套 PageScene 与控制面板组件。\
+             点击书内插图即可进入与漫画缩放完全一致的 ImageLightboxState，同时手写批注按归一化坐标自动重排。"
+                .repeat(4),
+        );
+        let cfg = LayoutConfig {
+            width: (logical_w as f32 - 96.0).max(200.0),
+            height: (logical_h as f32 - 120.0).max(200.0),
+            font_size: 22.0,
+            ..LayoutConfig::default()
+        };
+        let doc = paginate(&source, &cfg, &EstimateMeasurer);
+        let page = Arc::new(doc.pages.into_iter().next().expect("at least one page"));
+
+        let spans = vec![RichTextSpan::new(
+            0,
+            24.min(source.len()),
+            TextSpanStyle {
+                bold: true,
+                underline: true,
+                ..TextSpanStyle::default()
+            },
+        )];
+        let inline_img = InlineImageSlot {
+            rect: RectI32::new(60, 260, 220, 140),
+            image: sample_illustration(220, 140, 11),
+            fit: ImageFit::Contain,
+        };
+        let stroke = ReflowableInkStroke::from_page_points(
+            StylusTool::Pen,
+            2.5,
+            &[(80.0, 120.0, 2000), (240.0, 125.0, 2100)],
+            RectI32::new(0, 0, logical_w as i32, logical_h as i32),
+        );
+
+        PageScene::Composite(
+            CompositePageScene::new(page, source, cfg, FontFamily::Serif)
+                .with_spans(spans)
+                .with_inline_images(vec![inline_img])
+                .with_ink_strokes(vec![stroke]),
+        )
+    }
+
+    fn build_comic_scene() -> PageScene {
+        PageScene::FullBleedRaster(sample_illustration(360, 520, 42))
+    }
+
+    fn sample_toc() -> Vec<TocItem> {
+        (0..10)
+            .map(|i| TocItem::new(i, format!("Chapter {}", i + 1)).with_meta(format!("P{}", i * 12 + 1)))
+            .collect()
+    }
+
+    fn count_non_white_pixels(backend: &HeadlessBackend) -> usize {
+        let (luma, _, _) = backend.snapshot_upright_luma();
+        luma.iter().filter(|&&p| p < 245).count()
+    }
+
+    #[test]
+    fn unified_render_reader_view_renders_text_and_comic_on_both_ksc_and_kpw6() {
+        let now = Instant::now();
+
+        for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+            let (lw, lh) = profile.logical_size(false);
+
+            // --- Mode 1: Text reader with inline image + lightbox + reflowable ink + extensions ---
+            let mut text_ctrl = ReaderController::new(
+                "book-1",
+                "Three-Body Problem",
+                ControlProfile::Text(TextControlState::for_viewport(lw)),
+                now,
+            );
+            text_ctrl.set_chapter_info(0, 10, "Ch 1: Silent Spring", 0, 8);
+            text_ctrl.panel.extensions = vec![
+                ReaderExtensionSlot::new("thoughts", "Thoughts")
+                    .with_placement(SlotPlacement::TopBar),
+                ReaderExtensionSlot::new("change_source", "Change Source"),
+                ReaderExtensionSlot::new("purify", "Purify"),
+            ];
+
+            let text_app = TestReaderApp {
+                controller: text_ctrl,
+                scene: build_text_scene(lw, lh),
+                toc: sample_toc(),
+                triggered_extensions: Vec::new(),
+                now,
+            };
+            let backend = HeadlessBackend::new_for_profile(profile, kindle_eink_ui::Rotation::Deg0, false);
+            let theme = ThemeMetrics::for_profile(profile, false);
+            let mut rt = EinkRuntime::new(text_app, backend, theme);
+
+            // Render clean text page (chrome hidden).
+            rt.render_frame(RefreshIntent::CleanFlash).unwrap();
+            assert!(
+                count_non_white_pixels(rt.backend()) > 500,
+                "Text page render on {profile:?} must not be blank"
+            );
+
+            // Open chrome & iterate every shared tab (TOC, Bookmarks, Display, Text Settings, Extensions).
+            for tab in [
+                ReaderPanelTab::Toc,
+                ReaderPanelTab::Bookmarks,
+                ReaderPanelTab::Display,
+                ReaderPanelTab::ModeSettings,
+                ReaderPanelTab::Extensions,
+            ] {
+                rt.app_mut()
+                    .controller
+                    .apply_action(ReaderAction::SelectTab(tab), None, now);
+                rt.render_frame(RefreshIntent::UiNormal).unwrap();
+                rt.backend().assert_min_touch_targets(rt.arena());
+            }
+
+            // Verify extension slot hit box exists and dispatches `ReaderAction::Extension("thoughts")`.
+            let ext_action = rt
+                .arena()
+                .hit_boxes()
+                .iter()
+                .find_map(|hb| match &hb.action {
+                    ReaderAction::Extension(id) if id == "thoughts" => Some(hb.action.clone()),
+                    _ => None,
+                })
+                .expect("thoughts extension slot must be present in hit boxes");
+            let mut ctx = AppContext::new(theme);
+            rt.app_mut().update(ext_action, &mut ctx);
+            assert_eq!(rt.app().triggered_extensions, vec!["thoughts".to_string()]);
+
+            // Close chrome and tap inline illustration to open shared ImageLightbox, zoom in, and render!
+            rt.app_mut().controller.set_chrome_visible(false);
+            let tap_inline = rt.app().controller.map_gesture(
+                Gesture::Tap { x: 100, y: 300 },
+                lw as f32,
+                lh as f32,
+                Some(&rt.app().scene),
+            );
+            assert_eq!(tap_inline, Some(ReaderAction::OpenInlineImage(0)));
+            let scene_clone = rt.app().scene.clone();
+            rt.app_mut()
+                .controller
+                .apply_action(ReaderAction::OpenInlineImage(0), Some(&scene_clone), now);
+            rt.app_mut()
+                .controller
+                .apply_action(ReaderAction::LightboxZoomStep(2), Some(&scene_clone), now);
+            assert!(rt.app().controller.lightbox().unwrap().is_zoomed());
+            rt.render_frame(RefreshIntent::UiNormal).unwrap();
+            rt.backend().assert_min_touch_targets(rt.arena());
+            rt.backend().assert_du_updates_strictly_binary();
+
+            // --- Mode 2: Comic reader with FullBleedRaster + Comic settings + extensions ---
+            let mut comic_ctrl = ReaderController::new(
+                "manga-1",
+                "Akira Vol. 1",
+                ControlProfile::Comic(ComicControlState::default()),
+                now,
+            );
+            comic_ctrl.set_chapter_info(2, 12, "Episode 3", 4, 24);
+            comic_ctrl.panel.extensions = vec![
+                ReaderExtensionSlot::new("download", "Download")
+                    .with_placement(SlotPlacement::TopBar),
+                ReaderExtensionSlot::new("unlock", "Unlock"),
+                ReaderExtensionSlot::new("source_settings", "Source Settings"),
+            ];
+
+            let comic_app = TestReaderApp {
+                controller: comic_ctrl,
+                scene: build_comic_scene(),
+                toc: sample_toc(),
+                triggered_extensions: Vec::new(),
+                now,
+            };
+            let comic_backend =
+                HeadlessBackend::new_for_profile(profile, kindle_eink_ui::Rotation::Deg0, false);
+            let mut comic_rt = EinkRuntime::new(comic_app, comic_backend, theme);
+
+            // Render clean full-bleed comic page.
+            comic_rt.render_frame(RefreshIntent::CleanFlash).unwrap();
+            assert!(
+                count_non_white_pixels(comic_rt.backend()) > 1000,
+                "Comic page render on {profile:?} must not be blank"
+            );
+
+            // Render Comic ModeSettings, Display, and Extensions tabs + switch dither to BlueNoise.
+            comic_rt.app_mut().controller.apply_action(
+                ReaderAction::SelectTab(ReaderPanelTab::ModeSettings),
+                None,
+                now,
+            );
+            comic_rt.app_mut().controller.apply_action(
+                ReaderAction::SetComicDither(SpatialDither::BlueNoise),
+                None,
+                now,
+            );
+            comic_rt.render_frame(RefreshIntent::UiNormal).unwrap();
+            comic_rt.backend().assert_min_touch_targets(comic_rt.arena());
+
+            comic_rt.app_mut().controller.apply_action(
+                ReaderAction::SelectTab(ReaderPanelTab::Extensions),
+                None,
+                now,
+            );
+            comic_rt.render_frame(RefreshIntent::UiNormal).unwrap();
+            comic_rt.backend().assert_min_touch_targets(comic_rt.arena());
+
+            let unlock_act = comic_rt
+                .arena()
+                .hit_boxes()
+                .iter()
+                .find_map(|hb| match &hb.action {
+                    ReaderAction::Extension(id) if id == "unlock" => Some(hb.action.clone()),
+                    _ => None,
+                })
+                .expect("unlock extension slot must be present in comic hit boxes");
+            let mut comic_ctx = AppContext::new(theme);
+            comic_rt.app_mut().update(unlock_act, &mut comic_ctx);
+            assert_eq!(
+                comic_rt.app().triggered_extensions,
+                vec!["unlock".to_string()]
+            );
+
+            comic_rt.backend().assert_du_updates_strictly_binary();
+        }
+    }
+
+    #[test]
+    fn controller_tracks_progress_debounce_session_timer_and_reflowable_ink() {
+        let t0 = Instant::now();
+        let mut ctrl = ReaderController::new(
+            "book-42",
+            "Reflow Test",
+            ControlProfile::Text(TextControlState::default()),
+            t0,
+        );
+        ctrl.set_chapter_info(0, 3, "Ch 1", 0, 5);
+        ctrl.set_flush_policy(ProgressFlushPolicy {
+            idle_debounce: Duration::from_secs(5),
+            max_turns_before_flush: 3,
+            flush_on_chapter_change: true,
+            flush_on_sleep_or_exit: true,
+        });
+
+        // Turn 1: dirty but below threshold and before debounce.
+        let r1 = ctrl.apply_action(ReaderAction::NextPage, None, t0 + Duration::from_secs(1));
+        assert_eq!(ctrl.page_index(), 1);
+        assert_eq!(r1.flush_due, None);
+        assert_eq!(ctrl.check_progress_flush(t0 + Duration::from_secs(4)), None);
+        assert_eq!(
+            ctrl.check_progress_flush(t0 + Duration::from_secs(6)),
+            Some(FlushReason::IdleDebounce)
+        );
+
+        // Turn 2 and Turn 3 hit TurnThreshold.
+        let _ = ctrl.apply_action(ReaderAction::NextPage, None, t0 + Duration::from_secs(2));
+        let r3 = ctrl.apply_action(ReaderAction::NextPage, None, t0 + Duration::from_secs(3));
+        assert_eq!(r3.flush_due, Some(FlushReason::TurnThreshold));
+        ctrl.mark_progress_flushed();
+        assert_eq!(ctrl.check_progress_flush(t0 + Duration::from_secs(30)), None);
+
+        // Reading session timer accumulates active time and excludes paused intervals.
+        assert_eq!(ctrl.elapsed_secs(t0 + Duration::from_secs(10)), 10);
+        ctrl.pause_session(t0 + Duration::from_secs(10));
+        assert_eq!(ctrl.elapsed_secs(t0 + Duration::from_secs(60)), 10);
+        ctrl.resume_session(t0 + Duration::from_secs(60));
+        assert_eq!(ctrl.elapsed_secs(t0 + Duration::from_secs(65)), 15);
+
+        // Reflowable EMR ink normalizes on KSC and projects faithfully onto KPW6 bounds.
+        let ksc_box = RectI32::new(64, 56, 800, 1000);
+        let kpw6_box = RectI32::new(40, 48, 550, 700);
+        let stroke = ReflowableInkStroke::from_page_points(
+            StylusTool::Pen,
+            3.0,
+            &[(464.0, 556.0, 1024)], // exact center of ksc_box
+            ksc_box,
+        );
+        let anchor = ctrl.current_ink_anchor();
+        ctrl.ink_store.add_stroke(anchor.clone(), stroke);
+        assert_eq!(ctrl.ink_store.total_strokes(), 1);
+
+        let projected = ctrl.ink_store.strokes_for(&anchor)[0].project_to_rect(kpw6_box);
+        let (px, py, pressure) = projected[0];
+        assert!((px - (40.0 + 275.0)).abs() < 0.2, "expected KPW6 center x, got {px}");
+        assert!((py - (48.0 + 350.0)).abs() < 0.2, "expected KPW6 center y, got {py}");
+        assert_eq!(pressure, 1024);
+
+        // Undo removes the stroke cleanly.
+        ctrl.apply_action(ReaderAction::UndoInkStroke, None, t0 + Duration::from_secs(70));
+        assert_eq!(ctrl.ink_store.total_strokes(), 0);
+
+        // Toggle bookmark and verify state.
+        assert!(!ctrl.is_current_bookmarked());
+        ctrl.apply_action(ReaderAction::ToggleBookmark, None, t0 + Duration::from_secs(71));
+        assert!(ctrl.is_current_bookmarked());
+        assert_eq!(ctrl.bookmarks().len(), 1);
+    }
+}

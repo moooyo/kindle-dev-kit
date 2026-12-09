@@ -15,6 +15,7 @@ members = [
     "crates/kindle-ipc",
     "crates/kindle-local-import",
     "crates/kindle-os",
+    "crates/kindle-reader-kit",
     "crates/kindle-storage",
     "crates/kindle-text-layout",
 ]

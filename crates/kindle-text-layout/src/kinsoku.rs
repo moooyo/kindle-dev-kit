@@ -220,7 +220,8 @@ pub const fn is_cjk_latin_boundary(left: char, right: char) -> bool {
     )
 }
 
-/// Characters forbidden at the start of a wrapped line (避头点 / closing punctuation).
+/// Characters forbidden at the start of a wrapped line (避头点 / closing punctuation
+/// and Japanese small kana / prolonged sound mark per JLREQ/CLREQ).
 #[inline]
 pub const fn is_no_line_start(ch: char) -> bool {
     matches!(
@@ -250,6 +251,31 @@ pub const fn is_no_line_start(ch: char) -> bool {
             | '\u{2030}' // ‰
             | '\u{ff05}' // ％
             | '\u{00b7}' // ·
+            // Japanese small hiragana (小書き平仮名)
+            | '\u{3041}' // ぁ
+            | '\u{3043}' // ぃ
+            | '\u{3045}' // ぅ
+            | '\u{3047}' // ぇ
+            | '\u{3049}' // ぉ
+            | '\u{3063}' // っ
+            | '\u{3083}' // ゃ
+            | '\u{3085}' // ゅ
+            | '\u{3087}' // ょ
+            | '\u{308e}' // ゎ
+            // Japanese small katakana & prolonged sound mark (小書き片仮名・長音符)
+            | '\u{30a1}' // ァ
+            | '\u{30a3}' // ィ
+            | '\u{30a5}' // ゥ
+            | '\u{30a7}' // ェ
+            | '\u{30a9}' // ォ
+            | '\u{30c3}' // ッ
+            | '\u{30e3}' // ャ
+            | '\u{30e5}' // ュ
+            | '\u{30e7}' // ョ
+            | '\u{30ee}' // ヮ
+            | '\u{30f5}' // ヵ
+            | '\u{30f6}' // ヶ
+            | '\u{30fc}' // ー
             | ')'
             | ']'
             | '}'
@@ -389,6 +415,25 @@ mod tests {
         assert!(!is_cjk_latin_boundary('A', '3'));
         assert!(!is_cjk_latin_boundary('，', 'A'));
         assert!(!is_cjk_latin_boundary(' ', '中'));
+    }
+
+    #[test]
+    fn japanese_small_kana_and_prolonged_mark_are_no_line_start() {
+        let forbidden = "ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヶヵー";
+        for ch in forbidden.chars() {
+            assert!(
+                is_no_line_start(ch),
+                "expected Japanese small kana {ch:?} (U+{:04X}) to be forbidden at line start",
+                ch as u32
+            );
+        }
+        // Regular kana remain allowed at line start.
+        for ch in "あいうえおつやゆよわアイウエオツヤユヨワ".chars() {
+            assert!(
+                !is_no_line_start(ch),
+                "regular kana {ch:?} should be allowed at line start"
+            );
+        }
     }
 }
 

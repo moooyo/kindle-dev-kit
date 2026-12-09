@@ -6,12 +6,62 @@ use std::fmt;
 
 use crate::kinsoku::{is_cjk_breakable, is_combining_mark};
 
+/// Typographic glyph style influencing horizontal advance measurement.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum GlyphStyle {
+    #[default]
+    Regular = 0,
+    Bold = 1,
+    Italic = 2,
+    Monospace = 3,
+}
+
+impl GlyphStyle {
+    /// Default horizontal width multiplier relative to [`GlyphStyle::Regular`]
+    /// used by the default [`GlyphMeasurer::advance_styled`] implementation.
+    #[inline]
+    pub const fn width_multiplier(self) -> f32 {
+        match self {
+            Self::Regular => 1.0,
+            Self::Bold => 1.04,
+            Self::Italic => 1.02,
+            Self::Monospace => 1.0,
+        }
+    }
+}
+
 /// Supplies horizontal advance width and optional pair kerning (in logical
 /// pixels) for Unicode scalars at `font_size`. Consuming apps with
 /// `skrifa`/`ttf-parser` implement this trait (or wrap a closure with
 /// [`FnMeasurer`]) to drive exact font layout.
 pub trait GlyphMeasurer {
     fn advance(&self, ch: char, font_size: f32) -> f32;
+
+    /// Horizontal advance width for `ch` rendered in `style` at `font_size`.
+    ///
+    /// Preserves 100% compatibility for existing implementors: defaults to
+    /// [`Self::advance`] scaled by [`GlyphStyle::width_multiplier`] for
+    /// `Regular`/`Bold`/`Italic`, and a fixed `0.60em` (`1.0em` CJK) cell for
+    /// `Monospace`.
+    #[inline]
+    fn advance_styled(&self, ch: char, font_size: f32, style: GlyphStyle) -> f32 {
+        match style {
+            GlyphStyle::Regular => self.advance(ch, font_size),
+            GlyphStyle::Bold | GlyphStyle::Italic => {
+                self.advance(ch, font_size) * style.width_multiplier()
+            }
+            GlyphStyle::Monospace => {
+                if ch == '\r' || ch == '\n' || ch == '\u{00AD}' || is_combining_mark(ch) {
+                    0.0
+                } else if is_cjk_breakable(ch) || ch == '\u{2014}' || ch == '\u{2026}' {
+                    font_size
+                } else {
+                    font_size * 0.60
+                }
+            }
+        }
+    }
 
     /// Horizontal pair kerning adjustment (in logical pixels, typically negative
     /// for tight Latin pairs such as `AV` or `To`) between `left` and `right`.
@@ -26,6 +76,11 @@ impl<M: GlyphMeasurer + ?Sized> GlyphMeasurer for &M {
     #[inline]
     fn advance(&self, ch: char, font_size: f32) -> f32 {
         (**self).advance(ch, font_size)
+    }
+
+    #[inline]
+    fn advance_styled(&self, ch: char, font_size: f32, style: GlyphStyle) -> f32 {
+        (**self).advance_styled(ch, font_size, style)
     }
 
     #[inline]
@@ -67,7 +122,7 @@ impl GlyphMeasurer for EstimateMeasurer {
                 _ => font_size * 0.50,
             };
         }
-        if is_combining_mark(ch) {
+        if ch == '\u{00AD}' || is_combining_mark(ch) {
             return 0.0;
         }
         if is_cjk_breakable(ch) || ch == '\u{2014}' || ch == '\u{2026}' {
@@ -87,6 +142,7 @@ const EMPTY_CHAR_SENTINEL: u32 = u32::MAX;
 struct CacheEntry {
     ch: u32,
     size_bits: u32,
+    style: u8,
     width: f32,
 }
 
@@ -94,6 +150,7 @@ impl CacheEntry {
     const EMPTY: Self = Self {
         ch: EMPTY_CHAR_SENTINEL,
         size_bits: 0,
+        style: 0,
         width: 0.0,
     };
 }
@@ -160,10 +217,11 @@ impl GlyphCacheState {
 }
 
 #[inline]
-const fn unicode_cache_index(cp: u32, size_bits: u32) -> usize {
+const fn unicode_cache_index(cp: u32, size_bits: u32, style: u8) -> usize {
     let h_cp = cp.wrapping_mul(0x9E37_79B1) >> 21;
     let h_sz = size_bits.wrapping_mul(0x85EB_CA6B) >> 21;
-    ((h_cp ^ h_sz) as usize) & UNICODE_SET_MASK
+    let h_st = (style as u32).wrapping_mul(0xC2B2_AE35) >> 21;
+    ((h_cp ^ h_sz ^ h_st) as usize) & UNICODE_SET_MASK
 }
 
 #[inline]
@@ -243,11 +301,17 @@ impl<M: GlyphMeasurer> GlyphMeasurer for CachedGlyphMeasurer<M> {
             return width;
         }
 
-        let set = &mut state.table[unicode_cache_index(cp, size_bits)];
-        if set.entries[0].ch == cp && set.entries[0].size_bits == size_bits {
+        let set = &mut state.table[unicode_cache_index(cp, size_bits, GlyphStyle::Regular as u8)];
+        if set.entries[0].ch == cp
+            && set.entries[0].size_bits == size_bits
+            && set.entries[0].style == GlyphStyle::Regular as u8
+        {
             return set.entries[0].width;
         }
-        if set.entries[1].ch == cp && set.entries[1].size_bits == size_bits {
+        if set.entries[1].ch == cp
+            && set.entries[1].size_bits == size_bits
+            && set.entries[1].style == GlyphStyle::Regular as u8
+        {
             set.entries.swap(0, 1);
             return set.entries[0].width;
         }
@@ -256,6 +320,41 @@ impl<M: GlyphMeasurer> GlyphMeasurer for CachedGlyphMeasurer<M> {
         set.entries[0] = CacheEntry {
             ch: cp,
             size_bits,
+            style: GlyphStyle::Regular as u8,
+            width,
+        };
+        width
+    }
+
+    #[inline]
+    fn advance_styled(&self, ch: char, font_size: f32, style: GlyphStyle) -> f32 {
+        if style == GlyphStyle::Regular {
+            return self.advance(ch, font_size);
+        }
+        let cp = ch as u32;
+        let size_bits = font_size.to_bits();
+        let st = style as u8;
+        let mut state = self.cache.borrow_mut();
+        let set = &mut state.table[unicode_cache_index(cp, size_bits, st)];
+        if set.entries[0].ch == cp
+            && set.entries[0].size_bits == size_bits
+            && set.entries[0].style == st
+        {
+            return set.entries[0].width;
+        }
+        if set.entries[1].ch == cp
+            && set.entries[1].size_bits == size_bits
+            && set.entries[1].style == st
+        {
+            set.entries.swap(0, 1);
+            return set.entries[0].width;
+        }
+        let width = self.inner.advance_styled(ch, font_size, style);
+        set.entries[1] = set.entries[0];
+        set.entries[0] = CacheEntry {
+            ch: cp,
+            size_bits,
+            style: st,
             width,
         };
         width
@@ -418,7 +517,7 @@ mod tests {
     #[test]
     fn estimate_measurer_fast_paths_match_reference() {
         fn reference_advance(ch: char, font_size: f32) -> f32 {
-            if is_combining_mark(ch) || ch == '\r' || ch == '\n' {
+            if is_combining_mark(ch) || ch == '\r' || ch == '\n' || ch == '\u{00AD}' {
                 return 0.0;
             }
             if is_cjk_breakable(ch) || ch == '\u{2014}' || ch == '\u{2026}' {
@@ -442,5 +541,31 @@ mod tests {
                 assert_eq!(got.to_bits(), want.to_bits(), "mismatch at U+{cp:04X}");
             }
         }
+    }
+
+    #[test]
+    fn glyph_style_multipliers_and_cached_styled_measurement() {
+        let m = EstimateMeasurer;
+        let reg = m.advance_styled('A', 20.0, GlyphStyle::Regular);
+        let bold = m.advance_styled('A', 20.0, GlyphStyle::Bold);
+        let italic = m.advance_styled('A', 20.0, GlyphStyle::Italic);
+        let mono_i = m.advance_styled('i', 20.0, GlyphStyle::Monospace);
+        let mono_m = m.advance_styled('M', 20.0, GlyphStyle::Monospace);
+        let mono_cjk = m.advance_styled('中', 20.0, GlyphStyle::Monospace);
+
+        assert!((bold - reg * GlyphStyle::Bold.width_multiplier()).abs() < 1e-5);
+        assert!((italic - reg * GlyphStyle::Italic.width_multiplier()).abs() < 1e-5);
+        assert_eq!(mono_i, mono_m);
+        assert!((mono_i - 12.0).abs() < 1e-5);
+        assert!((mono_cjk - 20.0).abs() < 1e-5);
+
+        // CachedGlyphMeasurer caches styled measurements separately from regular.
+        let cached = CachedGlyphMeasurer::new(CountingMeasurer::new());
+        let r1 = cached.advance_styled('A', 20.0, GlyphStyle::Regular);
+        let b1 = cached.advance_styled('A', 20.0, GlyphStyle::Bold);
+        assert!(b1 > r1);
+        let calls = cached.inner().calls();
+        assert_eq!(cached.advance_styled('A', 20.0, GlyphStyle::Bold).to_bits(), b1.to_bits());
+        assert_eq!(cached.inner().calls(), calls);
     }
 }

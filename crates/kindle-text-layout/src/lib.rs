@@ -27,7 +27,7 @@ pub use kinsoku::{
     is_hangable_line_end, is_no_line_end, is_no_line_start, is_unbreakable_pair,
     punct_squeeze_side,
 };
-pub use metrics::{CachedGlyphMeasurer, EstimateMeasurer, FnMeasurer, GlyphMeasurer};
+pub use metrics::{CachedGlyphMeasurer, EstimateMeasurer, FnMeasurer, GlyphMeasurer, GlyphStyle};
 pub use paginate::{
     DocumentPages, LaidOutLine, LaidOutPage, LayoutConfig, Paginator, extra_gap_per_break,
     extra_gap_per_break_capped, paginate, paginate_paragraphs,
