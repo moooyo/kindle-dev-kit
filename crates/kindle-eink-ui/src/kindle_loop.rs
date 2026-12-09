@@ -23,8 +23,9 @@ use kindle_hw::frontlight::{
     FRONTLIGHT_MAX_LEVEL, LightBackend, LightCapabilities, LightKind, LightReply, LightRequest,
     LightResult, LightState, LightWorker, clamp_level,
 };
+use kindle_hw::orientation::NativePortraitOrientation;
 use kindle_hw::refresh::RefreshWaveform;
-use kindle_hw::supervisor_protocol::SnapshotEpdc;
+use kindle_hw::supervisor_protocol::{SnapshotEpdc, SnapshotPortrait};
 use kindle_hw::supervisor_sock::{IpcMessage, IpcMsgType};
 use kindle_hw::wake_pipe::{WakePipe, poke_pipe};
 
@@ -1983,8 +1984,13 @@ where
     }
 
     fn apply_snapshot_geometry(&mut self, msg: &IpcMessage) {
-        let rotation = Rotation::from_fb_rotate(u32::from(msg.fb_rotate()));
-        let landscape = matches!(rotation, Rotation::Deg90 | Rotation::Deg270);
+        // Portrait-only UI contract: sensors may report multiple orientations,
+        // but the UI strictly renders upright (`Deg0`) or upside-down (`Deg180`)
+        // portrait inside the kernel-rotated `/dev/fb0` (`xres x yres`).
+        let rotation = match msg.portrait() {
+            Some(SnapshotPortrait::Direction(NativePortraitOrientation::Down)) => Rotation::Deg180,
+            _ => Rotation::Deg0,
+        };
         let backend = self.runtime.backend_mut();
         backend.set_rotation(rotation);
         match msg.epdc() {
@@ -1993,10 +1999,10 @@ where
             SnapshotEpdc::None | SnapshotEpdc::Framebuffer => {}
         }
         let cur_theme = *self.runtime.theme();
-        if cur_theme.landscape != landscape {
+        if cur_theme.landscape {
             self.runtime.set_theme(ThemeMetrics::for_profile_oriented(
                 cur_theme.profile,
-                landscape,
+                false,
                 cur_theme.dark_surface,
             ));
         } else {
@@ -2032,6 +2038,15 @@ mod linux_runner {
 
     const DISPLAY_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
     const INITIAL_HELLO_RECV_TIMEOUT: Duration = Duration::from_millis(500);
+
+    /// `_IOW('E', 0x90, int)` — exclusive evdev grab so Xorg cannot steal touch input.
+    const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
+
+    fn try_grab_evdev(fd: RawFd, grab: bool) {
+        let val: libc::c_int = i32::from(grab);
+        // SAFETY: Best-effort EVIOCGRAB ioctl on an open evdev file descriptor.
+        let _ = unsafe { libc::ioctl(fd, EVIOCGRAB as _, val) };
+    }
 
     fn configure_evdev_fd(fd: RawFd) -> io::Result<()> {
         // SAFETY: `fcntl(F_GETFL/F_SETFL)` and `F_GETFD/F_SETFD` on an open fd.
@@ -2115,6 +2130,7 @@ mod linux_runner {
                         continue;
                     }
                     if let Some(file) = candidate.open_checked()? {
+                        try_grab_evdev(file.as_raw_fd(), true);
                         let cal = probe_calibration(file.as_raw_fd(), fallback_fb_w, fallback_fb_h);
                         return Ok(Some(Self {
                             file,
@@ -2138,6 +2154,7 @@ mod linux_runner {
                 .read(true)
                 .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOFOLLOW)
                 .open(path)?;
+            try_grab_evdev(file.as_raw_fd(), true);
             let cal = probe_calibration(file.as_raw_fd(), fallback_fb_w, fallback_fb_h);
             Ok(Self {
                 file,
@@ -2151,6 +2168,7 @@ mod linux_runner {
             configure_evdev_fd(fd.as_raw_fd())?;
             let device_path = resolve_fd_path(fd.as_raw_fd(), "<scm-rights-touch>");
             let file = File::from(fd);
+            try_grab_evdev(file.as_raw_fd(), true);
             let cal = probe_calibration(file.as_raw_fd(), screen_w, screen_h);
             Ok(Self {
                 file,
@@ -2162,9 +2180,11 @@ mod linux_runner {
         /// Replace the underlying descriptor with a freshly re-probed `SCM_RIGHTS`
         /// descriptor (e.g. delivered alongside `WakeReq`) and reset decoder state.
         pub fn replace_fd(&mut self, fd: OwnedFd, screen_w: u32, screen_h: u32) -> io::Result<()> {
+            try_grab_evdev(self.file.as_raw_fd(), false);
             configure_evdev_fd(fd.as_raw_fd())?;
             let device_path = resolve_fd_path(fd.as_raw_fd(), "<scm-rights-touch>");
             let file = File::from(fd);
+            try_grab_evdev(file.as_raw_fd(), true);
             let cal = probe_calibration(file.as_raw_fd(), screen_w, screen_h);
             self.file = file;
             self.device_path = device_path;
@@ -2231,6 +2251,12 @@ mod linux_runner {
                 self.decoder.feed(libc_event_to_raw(&ev), geom, out);
             }
             Ok(count)
+        }
+    }
+
+    impl Drop for EvdevTouchReader {
+        fn drop(&mut self) {
+            try_grab_evdev(self.file.as_raw_fd(), false);
         }
     }
 
@@ -2991,16 +3017,7 @@ mod linux_runner {
         App::Action: Send + 'static,
     {
         let mut hw = open_hardware_with_supervisor(&config)?;
-        let obs = hw.backend.observation();
-        let initial_rotation = hw
-            .initial_hello
-            .as_ref()
-            .filter(|m| m.has_snapshot())
-            .map(|m| Rotation::from_fb_rotate(u32::from(m.fb_rotate())))
-            .unwrap_or_else(|| Rotation::from_fb_rotate(obs.rotation));
-        let landscape = matches!(initial_rotation, Rotation::Deg90 | Rotation::Deg270);
-        let theme =
-            ThemeMetrics::for_profile_oriented(hw.profile, landscape, config.dark_surface);
+        let theme = ThemeMetrics::for_profile_oriented(hw.profile, false, config.dark_surface);
         let runtime = EinkRuntime::new(app, hw.backend, theme)
             .with_fonts(fonts)
             .with_refresh_policy(config.refresh_policy);
@@ -3309,11 +3326,16 @@ mod tests {
         assert!(ignored_up.is_none());
         assert_eq!(core.runtime().app().touch_count, 0);
 
-        // 3. WakeReq updates rotation (90 deg) + polarity (Y8Inv), forces full repaint, re-enables touch.
+        // 3. WakeReq updates portrait orientation (180 deg upside-down) + polarity (Y8Inv),
+        // forces full repaint, keeps portrait-only UI (never landscape), and re-enables touch.
         let wake = IpcMessage::wake_req(
             9,
             3,
-            Some((SnapshotEpdc::Y8Inv, SnapshotPortrait::Calibrated, 1)),
+            Some((
+                SnapshotEpdc::Y8Inv,
+                SnapshotPortrait::Direction(NativePortraitOrientation::Down),
+                3,
+            )),
         );
         sup.send(&wake).unwrap();
         let RecvOutcome::Message(rx_wake) = app_sock.recv_timeout(Some(Duration::from_secs(1))).unwrap() else {
@@ -3326,9 +3348,9 @@ mod tests {
         assert_eq!(wake_ack.msg_type, IpcMsgType::WakeAck);
         assert!(wake_ack.is_ok());
         assert_eq!(core.phase(), LifecyclePhase::Active);
-        assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg90);
+        assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg180);
         assert!(core.runtime().backend().geometry().inverted_gray8);
-        assert!(core.runtime().theme().landscape);
+        assert!(!core.runtime().theme().landscape);
         assert!(core.runtime().backend().last_frame().unwrap().plan.flashing);
 
         // Touch works again after wake!

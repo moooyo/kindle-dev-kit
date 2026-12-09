@@ -10,7 +10,6 @@
  */
 #define _POSIX_C_SOURCE 200809L
 
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -551,42 +550,62 @@ static void kindled_probe_input_devices(struct kindled_state *st) {
     st->touch_path[0] = '\0';
     st->stylus_path[0] = '\0';
 #if defined(__linux__)
-    DIR *dir = opendir("/sys/class/input");
-    if (!dir) {
-        return;
-    }
-    struct dirent *ent = NULL;
-    while ((ent = readdir(dir)) != NULL) {
-        if (strncmp(ent->d_name, "event", 5) != 0) {
-            continue;
-        }
-        const char *num = ent->d_name + 5;
-        if (num[0] < '0' || num[0] > '9') {
-            continue;
-        }
+    char st_touch_fallback[64];
+    st_touch_fallback[0] = '\0';
+    bool stylus_is_wacom = false;
+
+    for (unsigned idx = 0; idx < 32U; ++idx) {
+        char dev_path[64];
         char abs_cap[PATH_MAX];
         char key_cap[PATH_MAX];
-        if (snprintf(abs_cap, sizeof(abs_cap), "/sys/class/input/%s/device/capabilities/abs",
-                     ent->d_name) >= (int)sizeof(abs_cap) ||
-            snprintf(key_cap, sizeof(key_cap), "/sys/class/input/%s/device/capabilities/key",
-                     ent->d_name) >= (int)sizeof(key_cap)) {
+        char name_path[PATH_MAX];
+        if (snprintf(dev_path, sizeof(dev_path), "/dev/input/event%u", idx) >= (int)sizeof(dev_path) ||
+            snprintf(abs_cap, sizeof(abs_cap), "/sys/class/input/event%u/device/capabilities/abs", idx) >= (int)sizeof(abs_cap) ||
+            snprintf(key_cap, sizeof(key_cap), "/sys/class/input/event%u/device/capabilities/key", idx) >= (int)sizeof(key_cap) ||
+            snprintf(name_path, sizeof(name_path), "/sys/class/input/event%u/device/name", idx) >= (int)sizeof(name_path)) {
             continue;
         }
-        /* BTN_TOOL_PEN = 0x140 (320): Wacom EMR stylus on Kindle Scribe. */
-        if (st->stylus_path[0] == '\0' && kindled_cap_bit_set(key_cap, 0x140U)) {
-            (void)snprintf(st->stylus_path, sizeof(st->stylus_path), "/dev/input/%.32s", ent->d_name);
+        struct stat st_node;
+        if (stat(dev_path, &st_node) != 0) {
             continue;
         }
-        /* ABS_MT_POSITION_X (0x35) & ABS_MT_POSITION_Y (0x36), or ABS_X/Y + BTN_TOUCH (0x14a). */
+
+        /* BTN_TOOL_PEN = 0x140 (320): Wacom EMR stylus on Kindle Scribe.
+         * Always skip stylus devices from touchscreen probing even when
+         * multiple stylus nodes exist (e.g. WacomDigitizer + stylus-custom). */
+        if (kindled_cap_bit_set(key_cap, 0x140U)) {
+            char name_buf[128];
+            name_buf[0] = '\0';
+            FILE *nfp = fopen(name_path, "r");
+            if (nfp) {
+                if (fgets(name_buf, (int)sizeof(name_buf), nfp) == NULL) {
+                    name_buf[0] = '\0';
+                }
+                fclose(nfp);
+            }
+            bool is_wacom = strstr(name_buf, "Wacom") != NULL || strstr(name_buf, "wacom") != NULL;
+            if (st->stylus_path[0] == '\0' || (is_wacom && !stylus_is_wacom)) {
+                (void)snprintf(st->stylus_path, sizeof(st->stylus_path), "%s", dev_path);
+                stylus_is_wacom = is_wacom;
+            }
+            continue;
+        }
+
+        /* Strictly prefer multi-touch (ABS_MT_POSITION_X=0x35 & Y=0x36, e.g. pt_mt)
+         * over single-touch (ABS_X/Y + BTN_TOUCH=0x14a) fallback. */
         bool mt = kindled_cap_bit_set(abs_cap, 0x35U) && kindled_cap_bit_set(abs_cap, 0x36U);
         bool st_touch = kindled_cap_bit_set(abs_cap, 0x00U) &&
                         kindled_cap_bit_set(abs_cap, 0x01U) &&
                         kindled_cap_bit_set(key_cap, 0x14aU);
-        if (st->touch_path[0] == '\0' && (mt || st_touch)) {
-            (void)snprintf(st->touch_path, sizeof(st->touch_path), "/dev/input/%.32s", ent->d_name);
+        if (mt && st->touch_path[0] == '\0') {
+            (void)snprintf(st->touch_path, sizeof(st->touch_path), "%s", dev_path);
+        } else if (st_touch && st_touch_fallback[0] == '\0') {
+            (void)snprintf(st_touch_fallback, sizeof(st_touch_fallback), "%s", dev_path);
         }
     }
-    closedir(dir);
+    if (st->touch_path[0] == '\0' && st_touch_fallback[0] != '\0') {
+        (void)snprintf(st->touch_path, sizeof(st->touch_path), "%s", st_touch_fallback);
+    }
 #else
     (void)st;
 #endif

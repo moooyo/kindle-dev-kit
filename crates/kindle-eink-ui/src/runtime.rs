@@ -949,7 +949,11 @@ mod linux_fb {
                 shadow: vec![white_byte; map_len],
                 deferred_shadow_source: None,
                 obs,
-                rotation: Rotation::from_fb_rotate(obs.rotation),
+                // Kindle's kernel framebuffer driver (`hwtcon_v2` / `mxcfb`) already
+                // applies hardware scanout rotation (`fb0/rotate`) to `xres x yres`.
+                // Software canvas starts upright (`Deg0`) and only flips 180° when
+                // portrait orientation is upside-down (`NativePortraitOrientation::Down`).
+                rotation: Rotation::Deg0,
                 scale_factor: scale_factor.max(1),
                 abi: None,
                 night_mode_hw: false,
