@@ -1822,18 +1822,20 @@ pub fn empty_state<A>(
         BoxStyle::solid(t.palette.paper),
         |ui| {
             ui.icon(icon, t.icon_size * 2, t.palette.muted, false);
-            ui.text(
+            ui.text_with_layout(
                 title,
                 TextStyle::new(t.heading_size, t.palette.ink)
                     .with_bold(true)
                     .with_align(TextAlign::Center),
+                LayoutStyle::fill_width(),
             );
             if let Some(msg) = message {
-                ui.text(
+                ui.text_with_layout(
                     msg,
                     TextStyle::new(t.body_size, t.palette.secondary)
                         .with_align(TextAlign::Center)
                         .with_max_lines(4),
+                    LayoutStyle::fill_width(),
                 );
             }
             if let Some((btn_label, action)) = cta {

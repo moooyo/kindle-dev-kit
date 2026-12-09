@@ -1178,6 +1178,7 @@ type SleepCoverHook<App, B> = Box<dyn FnMut(&mut EinkRuntime<App, B>, bool) -> i
 type StylusHook<App, B> = Box<dyn FnMut(&mut EinkRuntime<App, B>, StylusEvent) -> io::Result<()>>;
 type InkOverlayHook<App, B> =
     Box<dyn FnMut(&mut EinkRuntime<App, B>, &mut InkFastPath, &DamagePlan) -> io::Result<()>>;
+type InkEnabledGate<App> = Box<dyn Fn(&App) -> bool>;
 
 #[derive(Clone, Copy, Debug)]
 struct PendingLongPress {
@@ -1292,6 +1293,7 @@ where
     sleep_cover_hook: Option<SleepCoverHook<App, B>>,
     stylus_hook: Option<StylusHook<App, B>>,
     ink_overlay_hook: Option<InkOverlayHook<App, B>>,
+    ink_enabled_gate: Option<InkEnabledGate<App>>,
 }
 
 impl<App: EinkApp, B: DisplayBackend> EventLoopCore<App, B>
@@ -1325,6 +1327,7 @@ where
             sleep_cover_hook: None,
             stylus_hook: None,
             ink_overlay_hook: None,
+            ink_enabled_gate: None,
         })
     }
 
@@ -1374,6 +1377,19 @@ where
             + 'static,
     {
         self.ink_overlay_hook = Some(Box::new(hook));
+    }
+
+    /// Install a predicate deciding whether direct [`InkFastPath`] drawing is
+    /// currently permitted (e.g. only on the Reader screen with menus hidden
+    /// and the user's EMR ink toggle enabled). When the gate returns `false`,
+    /// stylus events still update palm rejection and run `stylus_hook` without
+    /// scribbling onto shelf/menu pixels.
+    pub fn with_ink_enabled_gate<F>(mut self, gate: F) -> Self
+    where
+        F: Fn(&App) -> bool + 'static,
+    {
+        self.ink_enabled_gate = Some(Box::new(gate));
+        self
     }
 
     /// Enable the direct-to-framebuffer [`InkFastPath`] with `config`.
@@ -1800,7 +1816,14 @@ where
             self.long_press_fired = false;
             self.runtime.cancel_touch();
         }
-        if let Some(ink) = self.ink_fast_path.as_mut() {
+        let ink_allowed = self
+            .ink_enabled_gate
+            .as_ref()
+            .is_none_or(|gate| gate(self.runtime.app()));
+        if !ink_allowed {
+            self.ink_refine_at = None;
+        }
+        if ink_allowed && let Some(ink) = self.ink_fast_path.as_mut() {
             let flush_req = {
                 let mut surface = self.runtime.backend_mut().surface_mut();
                 ink.handle_stylus_event(&event, &mut surface, self.ink_clean_snapshot.as_deref())
@@ -1887,7 +1910,11 @@ where
             && now >= deadline
         {
             self.ink_refine_at = None;
-            if let Some(ink) = self.ink_fast_path.as_mut() {
+            let ink_allowed = self
+                .ink_enabled_gate
+                .as_ref()
+                .is_none_or(|gate| gate(self.runtime.app()));
+            if ink_allowed && let Some(ink) = self.ink_fast_path.as_mut() {
                 let refine_req = {
                     let mut surface = self.runtime.backend_mut().surface_mut();
                     ink.poll_refine(due_ms, &mut surface, self.ink_clean_snapshot.as_deref())
@@ -3797,6 +3824,45 @@ mod tests {
         assert!(core_down.handle_portrait_orientation(NativePortraitOrientation::Down).unwrap().is_some());
         assert_eq!(core_down.runtime().backend().geometry().rotation, Rotation::Deg0);
         assert_eq!(core_down.input_geometry().rotation, Rotation::Deg180);
+    }
+
+    #[test]
+    fn ink_enabled_gate_blocks_drawing_outside_reader_and_allows_when_enabled() {
+        use std::sync::atomic::AtomicBool;
+        use crate::stylus::{StylusSample, StylusTool};
+
+        let gate_flag = Arc::new(AtomicBool::new(false));
+        let gate_flag_clone = Arc::clone(&gate_flag);
+        let mut core = make_core(RefreshPolicyConfig::default())
+            .with_ink_enabled_gate(move |_| gate_flag_clone.load(Ordering::Relaxed));
+        core.enable_ink_fast_path(InkFastPathConfig::default());
+        core.render_initial_frame().unwrap();
+
+        let mk = |x, y, t| StylusSample {
+            x,
+            y,
+            pressure: 2048,
+            max_pressure: 4096,
+            tilt_x: 0,
+            tilt_y: 0,
+            distance: 0,
+            tool: StylusTool::Pen,
+            side_button: false,
+            time_ms: t,
+        };
+
+        // Gate disabled (e.g. Shelf / Menu / EMR ink off): strokes MUST NOT draw.
+        core.handle_stylus(StylusEvent::Down(mk(200, 200, 10))).unwrap();
+        core.handle_stylus(StylusEvent::Move(mk(260, 260, 20))).unwrap();
+        core.handle_stylus(StylusEvent::Up(mk(300, 300, 30))).unwrap();
+        assert!(core.ink_fast_path().unwrap().strokes().is_empty());
+
+        // Gate enabled (Reader with chrome hidden & EMR ink on): stroke records & draws.
+        gate_flag.store(true, Ordering::Relaxed);
+        core.handle_stylus(StylusEvent::Down(mk(200, 200, 100))).unwrap();
+        core.handle_stylus(StylusEvent::Move(mk(260, 260, 110))).unwrap();
+        core.handle_stylus(StylusEvent::Up(mk(300, 300, 120))).unwrap();
+        assert_eq!(core.ink_fast_path().unwrap().strokes().len(), 1);
     }
 
     #[test]

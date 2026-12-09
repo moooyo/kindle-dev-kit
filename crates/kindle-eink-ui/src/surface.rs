@@ -1228,7 +1228,10 @@ fn wrap_display_lines(
             continue;
         }
         let adv = fonts.advance_styled(font, bold, px, ch);
-        if !cur.is_empty() && max_w > 0.0 && cur_w + adv > max_w {
+        // Allow 0.5 physical px tolerance so sub-pixel rounding/hinting delta
+        // between logical `layout` measurement and physical `px * scale` draw
+        // never triggers phantom single-line `...` truncation on `Size::Auto`.
+        if !cur.is_empty() && max_w > 0.0 && cur_w + adv > max_w + 0.5 {
             if lines.len() + 1 >= limit {
                 truncated = true;
                 break;
@@ -1262,6 +1265,26 @@ fn wrap_display_lines(
 mod tests {
     use super::*;
     use crate::types::SurfaceClass;
+
+    #[test]
+    fn wrap_display_lines_tolerates_subpixel_rounding_on_exact_auto_width() {
+        let fonts = FontRegistry::new_fallback();
+        let text = "暂无笔记";
+        let px = 40.0_f32;
+        let exact_w = fonts.measure_text_styled(FontFamily::Sans, true, px, text);
+        // Simulate a 0.25 physical-px shortfall from logical->physical scale rounding.
+        let lines = wrap_display_lines(
+            text,
+            FontFamily::Sans,
+            true,
+            px,
+            exact_w - 0.25,
+            1,
+            true,
+            &fonts,
+        );
+        assert_eq!(lines, vec!["暂无笔记".to_owned()]);
+    }
 
     #[test]
     fn rotation_0_90_180_270_and_y8inv_polarity_roundtrip() {
