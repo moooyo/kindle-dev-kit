@@ -9,7 +9,7 @@ This document defines the multi-wave technical overhaul spanning `kindle-dev-kit
 1. **Five Independent Repositories, Four Independent Releases, One Shared Submodule**
    - `weread`, `legado-kindle`, `bilicomics`, and `aidokuForKindle` remain independent Git repositories and ship independent release ELFs and installation packages.
    - All shared platform runtimes, daemons, UI/rendering/layout/imaging engines, unified reader components, build/packaging/lint tooling, and shared assets live in the single shared submodule `third_party/kindle-dev-kit`.
-   - Any single app must install and run standalone; when multiple apps are installed on the same Kindle, they idempotently share `/var/local/kindle-shared` (fonts, binary IME dictionary, CA bundle, and the resident `kindled` platform daemon).
+   - Any single app must install and run standalone; when multiple apps are installed on the same Kindle, they may reuse read-only static assets under `/var/local/kindle-shared` (fonts, binary IME dictionary, CA bundle) with zero shared runtime daemons.
 
 2. **Zero Legacy Compatibility Burden**
    - Because the suite is pre-release, caches, IPC frames, directory layouts, manifests, and dead historical code are redesigned cleanly without backward-compatibility shims.
@@ -57,7 +57,7 @@ This document defines the multi-wave technical overhaul spanning `kindle-dev-kit
 +-----------------------------------------------------------------------------+
 |  Platform Runtime & Shared Tooling                                          |
 |  - KindleAppRunner: CLI, fonts/IME, panic/log bridge, preview, benchmarks   |
-|  - kindled (C11 resident daemon, <150 KiB RSS): D-Bus/Upstart/power/USB/fb  |
+|  - Per-app static C11 launcher/supervisor: D-Bus/Upstart/power/USB/fb       |
 |  - EPDC pipeline: UPDATE_SUBMISSION fence, direct scanout, EMR A2 fast path |
 |  - Zero-copy assets: dict.kime (mmap trie), ext3 mmap glyph cache, CA cert  |
 |  - Unified build/package/launcher/lint + QEMU/golden/soak verification      |
@@ -74,7 +74,7 @@ Waves are designed for incremental delivery and high parallelism. **Wave 2 and W
 |---|---|---|---|---|
 | **Wave 0** | Critical bug fixes, dead-code removal & observability | 5 repos in parallel (SDK first) | Fix confirmed regressions/bugs, remove ~100k LOC dead code & repo bloat, enable panic/log telemetry and `--check-app` | Baseline re-measure |
 | **Wave 1** | Submodule platformization, declarative builds & test parity | SDK first -> 4 apps parallel | `kindle-app.toml`, unified build/package/launcher, ELF slimming, versioned shared assets, QEMU/golden/soak/full `--preview` | Optional smoke |
-| **Wave 2** | Resident `kindled` daemon, `<100 ms` submit & low-latency turns | 3 SDK tracks parallel | `kindled`, overlapped first-screen + takeover, `UPDATE_SUBMISSION` + direct scanout, EMR non-degrading fast path, zero-copy assets | Mandatory perf verify |
+| **Wave 2** | `<100 ms` submit & low-latency turns | 3 SDK tracks parallel | Overlapped first-screen + takeover, `UPDATE_SUBMISSION` + direct scanout, EMR non-degrading fast path, zero-copy assets | Mandatory perf verify |
 | **Wave 3** | Layer compositor, publication typography/imaging & `kindle-reader-kit` | 3 SDK tracks parallel | 4-layer compositor, Flexbox, `rustybuzz` rich boxes, fused streaming imaging, single unified `PageScene` reader & control panel | Dual-device golden + Scribe UX |
 | **Wave 4** | Deep per-app domain refactors & unified reader migration | 4 apps fully parallel | Delete 4 forked reader UIs; overhaul Legado QuickJS/rules, Aidoku WASM/sources, WeRead sync/HTML, BiliComics streaming/signing | End-to-end 4-app verify |
 | **Wave 5** | Full-matrix dual-device soak & 4 independent release bundles | Full stack | Complete KSC+KPW6 matrix, build & deploy 4 official Fat-LTO release bundles + shared assets to physical Scribe | Official release deploy |
@@ -135,14 +135,13 @@ Waves are designed for incremental delivery and high parallelism. **Wave 2 and W
 
 ---
 
-### Wave 2: Shared Resident `kindled` & `<100 ms` Submit / Low-Latency Turns
+### Wave 2: `<100 ms` Submit & Low-Latency Turns
 
 **Goal:** Drive first-screen submission under `100 ms` (panel complete ~180–220 ms), bring non-flashing comic turns near hardware waveform floors (`GL16` ~240–270 ms), and achieve zero-downgrade low-latency EMR handwriting. Runs in **3 parallel SDK tracks** (concurrently with Wave 3).
 
-#### Track 2A: Idempotent Resident Daemon (`kindled`) & Overlapped Cold Start
-- Implement a tiny static C11 resident daemon `kindled` (`<150 KiB` RSS) in `kindle-dev-kit`, idempotently provisioned with version checks to `/var/local/kindle-shared/bin/kindled` by any app's standalone installer.
-- `kindled` owns persistent authenticated D-Bus & Upstart P2P connections (with auto-reconnect and cached Upstart object paths), queued sleep/wake/USB-unmount state handling, frontlight/WiFi/battery RPCs (eliminating all periodic `lipc-get-prop`/`lipc-set-prop` subprocess forks and duplicate Rust D-Bus/evdev/hot-pages code), and crash recovery of `/dev/fb0` `grayscale`/rotation state.
-- Launch apps via an abstract Unix socket `@kindled`; spawn the Rust binary immediately before display takeover, overlap Frame #0 layout + rasterization with `statusbar`/`awesome` quiesce (gating only the final blit + ioctl on `DISPLAY_READY`), and defer Serif font, touch/stylus, frontlight, and worker/Tokio startup into the ~110 ms EPDC panel-drive window.
+#### Track 2A: Self-Contained Per-App Supervisor & Overlapped Cold Start
+- Keep each app runtime strictly self-contained (no shared resident daemon): the static C11 launcher/supervisor owns D-Bus & Upstart P2P connections (with auto-reconnect), queued sleep/wake/USB-unmount state handling, and `/dev/fb0` `grayscale` recovery on abnormal exit.
+- Spawn the Rust binary immediately before display takeover, overlap Frame #0 layout + rasterization with `statusbar`/`awesome` quiesce (gating only the final blit + ioctl on `DISPLAY_READY`), and defer Serif font, touch/stylus, frontlight, and worker/Tokio startup into the EPDC panel-drive window.
 - Store active runtime SQLite (`WAL + NORMAL`) and warm glyph caches on `/var/local/` ext3, flushing durable snapshots back to `/mnt/us` on sleep, exit, or `usbConfigured`.
 
 #### Track 2B: EPDC Concurrency Pipeline & Direct Scanout
@@ -215,7 +214,7 @@ All four app repos execute **fully in parallel**, deleting ~3,500+ LOC of duplic
 ### Wave 5: Full-Matrix Verification & Official Independent Release Delivery
 
 - Run the full `test-env` verification matrix across all 5 repositories (Rust, C, Python, ARMv7 Fat-LTO cross-builds, QEMU-arm NEON, KSC+KPW6 golden regression, and 500-turn / 100-sleep soak tests).
-- Merge and push `main` in dependency order (`kindle-dev-kit` -> 4 apps), then build 4 independent official Fat-LTO release bundles plus the updated `/var/local/kindle-shared` asset pack (`kindled`, `dict.kime`, full Noto fonts, CA bundle, `manifest.json`).
+- Merge and push `main` in dependency order (`kindle-dev-kit` -> 4 apps), then build 4 independent official Fat-LTO release bundles plus the updated `/var/local/kindle-shared` read-only asset pack (`dict.kime`, full Noto fonts, CA bundle, `manifest.json`).
 - Acquire the physical Kindle exclusive lock, deploy shared assets and all 4 official bundles to physical Kindle Scribe (preserving `/mnt/us/*/data`), verify end-to-end online/offline flows, record final first-screen and page-turn performance metrics, clean temporary artifacts, and release the lock.
 
 ---
@@ -225,6 +224,6 @@ All four app repos execute **fully in parallel**, deleting ~3,500+ LOC of duplic
 - **Submodule Synchronization Cadence:** Every wave closes with a clean `kindle-dev-kit` `main` anchor commit followed immediately by synchronized bumps across all 4 app repos, preventing long-lived SDK skew.
 - **Physical Device Lock Discipline:** Never hold the exclusive Kindle lock while debugging, editing code, or waiting on builds; run `test-env` first, acquire the lock only when artifacts and scripts are ready, clean temporary files on device, and release immediately.
 - **Key Risk Mitigations:**
-  - *Kindle 5.19+ firmware drift:* Capability probing replaces exact-firmware lockouts (Wave 1), and all OS/D-Bus/Upstart coupling is isolated inside `kindled` (Wave 2).
+  - *Kindle 5.19+ firmware drift:* Capability probing replaces exact-firmware lockouts (Wave 1), and all OS/D-Bus/Upstart coupling is isolated inside `kindle-dev-kit`'s C supervisor library.
   - *512 MiB KPW6 memory ceiling:* Enforced by 500-page soak tests (Wave 1), `MAP_SHARED` `dict.kime` & glyph tables (Wave 2), and streaming tiled strips + bounded media budgets (Wave 3).
   - *Anti-bot / Cloudflare sources:* Handled pragmatically via optional companion relay (`legado-kindle`) and companion cookie import (`aidokuForKindle`) in Wave 4 rather than attempting to run a browser engine on Kindle hardware.

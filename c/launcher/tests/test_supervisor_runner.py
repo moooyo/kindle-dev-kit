@@ -1110,20 +1110,40 @@ class SupervisorRunnerTests(unittest.TestCase):
         cap0.mkdir(parents=True)
         (cap0 / "abs").write_text("0\n", encoding="utf-8")
         (cap0 / "key").write_text("100000\n", encoding="utf-8")
+        (sysfs_input / "event0" / "device" / "name").write_text("gpio-keys\n", encoding="utf-8")
 
-        # event2: capacitive MT touch (ABS_MT_POSITION_X=0x35, ABS_MT_POSITION_Y=0x36)
-        (dev_input / "event2").write_text("TOUCH-AUTO-EVENT2\n", encoding="utf-8")
+        # event1: non-Wacom stylus node (`stylus-custom`) with BTN_TOOL_PEN + ABS_X/Y;
+        # must be skipped as touchscreen and overridden by WacomDigitizer on event3.
+        (dev_input / "event1").write_text("STYLUS-CUSTOM-EVENT1\n", encoding="utf-8")
+        cap1 = sysfs_input / "event1" / "device" / "capabilities"
+        cap1.mkdir(parents=True)
+        (cap1 / "abs").write_text(fmt_bitmap(0x00, 0x01) + "\n", encoding="utf-8")
+        (cap1 / "key").write_text(fmt_bitmap(0x140, 0x14a) + "\n", encoding="utf-8")
+        (sysfs_input / "event1" / "device" / "name").write_text("stylus-custom\n", encoding="utf-8")
+
+        # event2: accelerometer with ABS_X/ABS_Y but no BTN_TOUCH; must never match touch.
+        (dev_input / "event2").write_text("ACCEL-EVENT2\n", encoding="utf-8")
         cap2 = sysfs_input / "event2" / "device" / "capabilities"
         cap2.mkdir(parents=True)
-        (cap2 / "abs").write_text(fmt_bitmap(0x35, 0x36) + "\n", encoding="utf-8")
+        (cap2 / "abs").write_text(fmt_bitmap(0x00, 0x01) + "\n", encoding="utf-8")
         (cap2 / "key").write_text("0\n", encoding="utf-8")
+        (sysfs_input / "event2" / "device" / "name").write_text("bma4xy_feature\n", encoding="utf-8")
 
         # event3: Wacom EMR stylus (BTN_TOOL_PEN=0x140 -> bit 320; also has ABS_X/ABS_Y)
         (dev_input / "event3").write_text("STYLUS-AUTO-EVENT3\n", encoding="utf-8")
         cap3 = sysfs_input / "event3" / "device" / "capabilities"
         cap3.mkdir(parents=True)
         (cap3 / "abs").write_text(fmt_bitmap(0x00, 0x01) + "\n", encoding="utf-8")
-        (cap3 / "key").write_text(fmt_bitmap(0x140) + "\n", encoding="utf-8")
+        (cap3 / "key").write_text(fmt_bitmap(0x140, 0x14a) + "\n", encoding="utf-8")
+        (sysfs_input / "event3" / "device" / "name").write_text("WacomDigitizer\n", encoding="utf-8")
+
+        # event4: capacitive MT touch (ABS_MT_POSITION_X=0x35, ABS_MT_POSITION_Y=0x36)
+        (dev_input / "event4").write_text("TOUCH-AUTO-EVENT4\n", encoding="utf-8")
+        cap4 = sysfs_input / "event4" / "device" / "capabilities"
+        cap4.mkdir(parents=True)
+        (cap4 / "abs").write_text(fmt_bitmap(0x35, 0x36) + "\n", encoding="utf-8")
+        (cap4 / "key").write_text("0\n", encoding="utf-8")
+        (sysfs_input / "event4" / "device" / "name").write_text("pt_mt\n", encoding="utf-8")
 
         dbus = MockKindleDBus(sock)
         try:
@@ -1147,7 +1167,7 @@ class SupervisorRunnerTests(unittest.TestCase):
             log = log_path.read_text(encoding="utf-8")
             self.assertIn(
                 "hello gen=1 epdc=1 portrait=1 rot=0 mode=0 wait=0 fd_mask=7 "
-                "fds=FB0-AUTOPROBE|TOUCH-AUTO-EVENT2|STYLUS-AUTO-EVENT3",
+                "fds=FB0-AUTOPROBE|TOUCH-AUTO-EVENT4|STYLUS-AUTO-EVENT3",
                 log,
             )
         finally:

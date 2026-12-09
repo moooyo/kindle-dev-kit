@@ -2890,31 +2890,11 @@ mod linux_runner {
                 }
             });
 
-        // Fast path: when standalone startup (without supervisor-passed input FDs)
-        // has a resident `kindled` daemon running on `/tmp/kindled.sock` (or
-        // `KINDLED_SOCKET`), query its cached `HW_SNAPSHOT` in < 0.2 ms to skip
-        // scanning `/sys/class/input/event*` on every cold launch.
-        let need_touch_disc =
-            config.touch_device_override.is_none() && received_fds.touch.is_none();
-        let need_stylus_disc =
-            config.stylus_device_override.is_none() && received_fds.stylus.is_none();
-        let kindled_snap = if need_touch_disc || need_stylus_disc {
-            query_kindled_hw_snapshot()
-        } else {
-            None
-        };
-
         let touch = match &config.touch_device_override {
             Some(path) => Some(EvdevTouchReader::open_path(path, obs.xres, obs.yres)?),
             None => match received_fds.take_touch() {
                 Some(fd) => Some(EvdevTouchReader::from_fd(fd, obs.xres, obs.yres)?),
-                None => match kindled_snap.as_ref().and_then(|s| s.touch_path.as_deref()) {
-                    Some(path) => match EvdevTouchReader::open_path(path, obs.xres, obs.yres) {
-                        Ok(r) => Some(r),
-                        Err(_) => EvdevTouchReader::discover(obs.xres, obs.yres)?,
-                    },
-                    None => EvdevTouchReader::discover(obs.xres, obs.yres)?,
-                },
+                None => EvdevTouchReader::discover(obs.xres, obs.yres)?,
             },
         };
 
@@ -2922,22 +2902,7 @@ mod linux_runner {
             Some(path) => Some(EvdevStylusReader::open_path(path, obs.xres, obs.yres)?),
             None => match received_fds.take_stylus() {
                 Some(fd) => Some(EvdevStylusReader::from_fd(fd, obs.xres, obs.yres)?),
-                None => match kindled_snap.as_ref().and_then(|s| s.stylus_path.as_deref()) {
-                    Some(path) => match EvdevStylusReader::open_path(path, obs.xres, obs.yres) {
-                        Ok(r) => Some(r),
-                        Err(_) => EvdevStylusReader::discover(obs.xres, obs.yres)?,
-                    },
-                    None => {
-                        // When `kindled` answered `stylus=none`, we already know
-                        // the device has no EMR stylus (e.g. KPW6) and can skip
-                        // scanning `/sys/class/input`.
-                        if kindled_snap.is_some() {
-                            None
-                        } else {
-                            EvdevStylusReader::discover(obs.xres, obs.yres)?
-                        }
-                    }
-                },
+                None => EvdevStylusReader::discover(obs.xres, obs.yres)?,
             },
         };
 
@@ -2949,85 +2914,6 @@ mod linux_runner {
             supervisor,
             initial_hello,
         })
-    }
-
-    /// Cached hardware topology returned by the resident `kindled` daemon (`HW_SNAPSHOT`).
-    #[derive(Clone, Debug, Eq, PartialEq)]
-    pub struct KindledHwSnapshot {
-        pub touch_path: Option<String>,
-        pub stylus_path: Option<String>,
-        pub fb_saved: bool,
-        pub fb_grayscale: u32,
-        pub fb_rotate: u32,
-    }
-
-    fn kindled_socket_path() -> String {
-        std::env::var("KINDLED_SOCKET")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/tmp/kindled.sock".to_owned())
-    }
-
-    fn kindled_roundtrip(socket_path: &str, cmd: &str) -> Option<String> {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixStream;
-
-        let mut stream = UnixStream::connect(socket_path).ok()?;
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(30)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(30)));
-        stream.write_all(cmd.as_bytes()).ok()?;
-        stream.write_all(b"\n").ok()?;
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
-        let n = reader.read_line(&mut line).ok()?;
-        if n == 0 {
-            return None;
-        }
-        Some(line.trim_end_matches(['\r', '\n']).to_owned())
-    }
-
-    /// Parse a single `HW_SNAPSHOT` response line from `kindled`.
-    pub fn parse_kindled_hw_snapshot(resp: &str) -> Option<KindledHwSnapshot> {
-        let rest = resp.strip_prefix("OK ")?;
-        let mut snap = KindledHwSnapshot {
-            touch_path: None,
-            stylus_path: None,
-            fb_saved: false,
-            fb_grayscale: 0,
-            fb_rotate: 0,
-        };
-        for token in rest.split_whitespace() {
-            let Some((k, v)) = token.split_once('=') else {
-                continue;
-            };
-            match k {
-                "touch" if v != "none" && !v.is_empty() => snap.touch_path = Some(v.to_owned()),
-                "stylus" if v != "none" && !v.is_empty() => snap.stylus_path = Some(v.to_owned()),
-                "fb_saved" => snap.fb_saved = v == "1",
-                "grayscale" => snap.fb_grayscale = v.parse().unwrap_or(0),
-                "rotate" => snap.fb_rotate = v.parse().unwrap_or(0),
-                _ => {}
-            }
-        }
-        Some(snap)
-    }
-
-    /// Query `HW_SNAPSHOT` from `kindled` at `socket_path` (returns `None` if unavailable).
-    pub fn query_kindled_hw_snapshot_from(socket_path: &str) -> Option<KindledHwSnapshot> {
-        let line = kindled_roundtrip(socket_path, "HW_SNAPSHOT")?;
-        parse_kindled_hw_snapshot(&line)
-    }
-
-    /// Query `HW_SNAPSHOT` from the active `kindled` socket (`KINDLED_SOCKET` or `/tmp/kindled.sock`).
-    pub fn query_kindled_hw_snapshot() -> Option<KindledHwSnapshot> {
-        let sock = kindled_socket_path();
-        query_kindled_hw_snapshot_from(&sock)
-    }
-
-    /// Send zero-subprocess `TOUCH_IDLE` keep-awake to resident `kindled`.
-    pub fn kindled_touch_idle() -> bool {
-        let sock = kindled_socket_path();
-        kindled_roundtrip(&sock, "TOUCH_IDLE").is_some_and(|r| r.starts_with("OK"))
     }
 
     fn adopt_passed_input_fds(
@@ -3434,10 +3320,9 @@ mod linux_runner {
 
 #[cfg(target_os = "linux")]
 pub use linux_runner::{
-    EvdevStylusReader, EvdevTouchReader, KindleHardware, KindleRunConfig, KindledHwSnapshot,
-    kindled_touch_idle, libc_event_to_raw, open_hardware_with_supervisor,
-    parse_kindled_hw_snapshot, query_kindled_hw_snapshot, query_kindled_hw_snapshot_from,
-    run_kindle_app, run_kindle_event_loop, run_kindle_event_loop_with_stylus,
+    EvdevStylusReader, EvdevTouchReader, KindleHardware, KindleRunConfig, libc_event_to_raw,
+    open_hardware_with_supervisor, run_kindle_app, run_kindle_event_loop,
+    run_kindle_event_loop_with_stylus,
 };
 
 #[cfg(test)]
@@ -4473,41 +4358,6 @@ mod tests {
             .unwrap();
         assert!(up.is_none());
         assert_eq!(core.runtime().app().touch_count, 1);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn kindled_hw_snapshot_roundtrip_parses_cached_evdev_and_fb_paths() {
-        use std::io::{BufRead, BufReader, Write};
-        use std::os::unix::net::UnixListener;
-
-        let sock_path = format!(
-            "/tmp/kdk-kindled-rust-test-{}.sock",
-            std::process::id()
-        );
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).expect("bind test kindled sock");
-        let srv = std::thread::spawn(move || {
-            let (mut conn, _) = listener.accept().expect("accept");
-            let mut reader = BufReader::new(conn.try_clone().unwrap());
-            let mut line = String::new();
-            let _ = reader.read_line(&mut line);
-            assert_eq!(line.trim(), "HW_SNAPSHOT");
-            let _ = conn.write_all(
-                b"OK touch=/dev/input/event2 stylus=/dev/input/event3 fb_saved=1 grayscale=1 rotate=1 xres=1860 yres=2480\n",
-            );
-        });
-
-        let snap = query_kindled_hw_snapshot_from(&sock_path)
-            .expect("query kindled HW_SNAPSHOT");
-        assert_eq!(snap.touch_path.as_deref(), Some("/dev/input/event2"));
-        assert_eq!(snap.stylus_path.as_deref(), Some("/dev/input/event3"));
-        assert!(snap.fb_saved);
-        assert_eq!(snap.fb_grayscale, 1);
-        assert_eq!(snap.fb_rotate, 1);
-
-        let _ = srv.join();
-        let _ = std::fs::remove_file(&sock_path);
     }
 
     #[test]

@@ -4,8 +4,6 @@
  * (`weread`, `legado-kindle`, `bilicomics`, `aidokuForKindle`, and new apps):
  * - Self-reexecs when a cached launcher under `/var/local/` is stale relative
  *   to `/mnt/us/<app>/app/<launcher>` (size or mtime mismatch).
- * - Best-effort ensures resident `kindled` (`/var/local/kindle-shared/bin/kindled`)
- *   is running so hardware snapshots & framebuffer polarity recovery are cached.
  * - Supports `--detached`, `--library`, `--supervise`, `--home`, `--cache-dir`,
  *   `--data-dir`, `--lock-dir`, `--profile`, `--allowlist`, `--log-file`, and
  *   pass-through `-- <args...>` across all app entrypoints.
@@ -22,7 +20,6 @@
 
 #include "../hot_pages/kindle_hot_pages.h"
 #include "kindle_supervisor_runner.h"
-#include "../kindled/kindled_client.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -410,10 +407,6 @@ int main(int argc, char **argv) {
             return parent_rc;
         }
     }
-
-    /* Best-effort ensure shared resident `kindled` daemon is running so
-     * hardware snapshots & framebuffer polarity guards are immediately warm. */
-    kindled_ensure_running(getenv("KINDLED_SOCKET"), "/var/local/kindle-shared/bin/kindled");
 
     /* Probe canonical `device-profile` file under data_dir (falling back to app_dir). */
     char profile_buf[64];

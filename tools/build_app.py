@@ -54,7 +54,6 @@ COMMON_LAUNCHER_INCLUDES = (
     "c/dbus_lipc",
     "c/native_query",
     "c/launcher",
-    "c/kindled",
 )
 
 

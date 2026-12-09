@@ -1,7 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "kindle_supervisor_runner.h"
-#include "../kindled/kindled_client.h"
 #include "../native_query/kindle_evdev_probe.h"
 
 #include <errno.h>
@@ -100,8 +99,6 @@ static void sup_fb_save_grayscale(const struct kindle_supervisor_config *cfg,
     }
     rt->fb_grayscale_saved = false;
     rt->fb_saved_grayscale = 0;
-    const char *kindled_sock = getenv("KINDLED_SOCKET");
-    (void)kindled_fb_save(kindled_sock, 30);
 #if defined(__linux__)
     const char *fb_path = (cfg->fb_path && cfg->fb_path[0] != '\0') ? cfg->fb_path : "/dev/fb0";
     int fd = open(fb_path, O_RDONLY | O_CLOEXEC);
@@ -135,6 +132,7 @@ static void sup_mark_power_obs_disconnected(struct kindle_supervisor_ctx *ctx,
 #define SUP_EVDEV_ABS_MT_POS_X 0x35U
 #define SUP_EVDEV_ABS_MT_POS_Y 0x36U
 #define SUP_EVDEV_BTN_TOOL_PEN 0x140U
+#define SUP_EVDEV_BTN_TOUCH 0x14aU
 
 static volatile sig_atomic_t g_sup_terminate = 0;
 static volatile sig_atomic_t g_sup_child_exited = 0;
@@ -333,6 +331,44 @@ static bool sup_read_sysfs_cap_file(const char *sysfs_root,
     return total > 0;
 }
 
+static bool sup_read_sysfs_name(const char *sysfs_root,
+                                unsigned index,
+                                char *buf,
+                                size_t cap) {
+    if (!buf || cap == 0) {
+        return false;
+    }
+    buf[0] = '\0';
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof(path), "%s/event%u/device/name", sysfs_root, index);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return false;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+    size_t total = 0;
+    while (total + 1 < cap) {
+        ssize_t r = read(fd, buf + total, cap - 1 - total);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            close(fd);
+            buf[0] = '\0';
+            return false;
+        }
+        if (r == 0) {
+            break;
+        }
+        total += (size_t)r;
+    }
+    close(fd);
+    buf[total] = '\0';
+    return total > 0;
+}
+
 /* Discover touch and EMR stylus `/dev/input/eventN` paths purely via sysfs
  * capability bitmaps (zero opens on unrelated `/dev/input/event*` nodes). */
 static void sup_probe_input_paths(const struct kindle_supervisor_config *cfg,
@@ -360,6 +396,7 @@ static void sup_probe_input_paths(const struct kindle_supervisor_config *cfg,
 
     char st_touch_fallback[PATH_MAX];
     st_touch_fallback[0] = '\0';
+    bool stylus_is_wacom = false;
 
     for (unsigned idx = 0; idx < KINDLE_EVDEV_MAX_EVENTS; ++idx) {
         char dev_path[PATH_MAX];
@@ -384,14 +421,27 @@ static void sup_probe_input_paths(const struct kindle_supervisor_config *cfg,
         char cap_buf[512];
         size_t cap_len = 0;
         bool is_stylus = false;
+        bool has_btn_touch = false;
         if (sup_read_sysfs_cap_file(sys_root, idx, "key", cap_buf, sizeof(cap_buf), &cap_len)) {
             unsigned long key_bits[KINDLE_EVDEV_KEY_WORDS];
             if (kindle_evdev_parse_sysfs_bitmap(cap_buf, cap_len, key_bits,
-                                                KINDLE_EVDEV_KEY_WORDS) &&
-                kindle_evdev_has_bit(key_bits, KINDLE_EVDEV_KEY_WORDS, SUP_EVDEV_BTN_TOOL_PEN)) {
-                is_stylus = true;
-                if (stylus_out && stylus_cap > 0 && stylus_out[0] == '\0') {
-                    snprintf(stylus_out, stylus_cap, "%s", dev_path);
+                                                KINDLE_EVDEV_KEY_WORDS)) {
+                has_btn_touch =
+                    kindle_evdev_has_bit(key_bits, KINDLE_EVDEV_KEY_WORDS, SUP_EVDEV_BTN_TOUCH);
+                if (kindle_evdev_has_bit(key_bits, KINDLE_EVDEV_KEY_WORDS,
+                                         SUP_EVDEV_BTN_TOOL_PEN)) {
+                    is_stylus = true;
+                    if (stylus_out && stylus_cap > 0) {
+                        char name_buf[128];
+                        bool is_wacom =
+                            sup_read_sysfs_name(sys_root, idx, name_buf, sizeof(name_buf)) &&
+                            (strstr(name_buf, "Wacom") != NULL ||
+                             strstr(name_buf, "wacom") != NULL);
+                        if (stylus_out[0] == '\0' || (is_wacom && !stylus_is_wacom)) {
+                            snprintf(stylus_out, stylus_cap, "%s", dev_path);
+                            stylus_is_wacom = is_wacom;
+                        }
+                    }
                 }
             }
         }
@@ -405,6 +455,7 @@ static void sup_probe_input_paths(const struct kindle_supervisor_config *cfg,
                     kindle_evdev_has_bit(abs_bits, KINDLE_EVDEV_ABS_WORDS, SUP_EVDEV_ABS_MT_POS_X) &&
                     kindle_evdev_has_bit(abs_bits, KINDLE_EVDEV_ABS_WORDS, SUP_EVDEV_ABS_MT_POS_Y);
                 bool has_st =
+                    has_btn_touch &&
                     kindle_evdev_has_bit(abs_bits, KINDLE_EVDEV_ABS_WORDS, SUP_EVDEV_ABS_X) &&
                     kindle_evdev_has_bit(abs_bits, KINDLE_EVDEV_ABS_WORDS, SUP_EVDEV_ABS_Y);
                 if (has_mt) {
@@ -441,24 +492,6 @@ static void sup_collect_device_fds(const struct kindle_supervisor_config *cfg,
     bool need_stylus_probe =
         cfg->pass_device_fds && cfg->pass_stylus_fd < 0 &&
         (!cfg->stylus_dev_path || cfg->stylus_dev_path[0] == '\0');
-    if (need_touch_probe || need_stylus_probe) {
-        /* Fast path: query resident `kindled` for pre-probed evdev paths in < 0.2 ms
-         * so cold starts avoid scanning `/sys/class/input/event*` on every launch. */
-        const char *kindled_sock = getenv("KINDLED_SOCKET");
-        struct kindled_hw_snapshot snap;
-        if ((!cfg->sysfs_input_root || cfg->sysfs_input_root[0] == '\0') &&
-            (!cfg->dev_input_root || cfg->dev_input_root[0] == '\0') &&
-            kindled_hw_snapshot(kindled_sock, &snap, 30)) {
-            if (need_touch_probe && snap.touch_path[0] != '\0') {
-                (void)snprintf(probed_touch, sizeof(probed_touch), "%s", snap.touch_path);
-                need_touch_probe = false;
-            }
-            if (need_stylus_probe && snap.stylus_path[0] != '\0') {
-                (void)snprintf(probed_stylus, sizeof(probed_stylus), "%s", snap.stylus_path);
-                need_stylus_probe = false;
-            }
-        }
-    }
     if (need_touch_probe || need_stylus_probe) {
         sup_probe_input_paths(cfg,
                               need_touch_probe ? probed_touch : NULL,
@@ -689,8 +722,6 @@ static void sup_fb_restore_grayscale(struct kindle_supervisor_ctx *ctx,
     if (!ctx || !ctx->cfg || !rt) {
         return;
     }
-    const char *kindled_sock = getenv("KINDLED_SOCKET");
-    (void)kindled_fb_restore(kindled_sock, 40);
     if (!rt->fb_grayscale_saved) {
         return;
     }
