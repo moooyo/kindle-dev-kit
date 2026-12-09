@@ -1,9 +1,8 @@
 //! Kindle bounded storage, atomic file I/O, private record directories,
-//! archive guards, SQLite pragmas, disk cache, and weighted LRU primitives.
+//! archive guards, SQLite pragmas, disk cache, memory governor, and weighted LRU primitives.
 
 pub mod archive_guard;
 pub mod disk_cache;
-pub mod hot_sqlite;
 pub mod memory_governor;
 pub mod sqlite_pragma;
 pub mod storage_io;
@@ -16,10 +15,6 @@ pub use archive_guard::{
 pub use disk_cache::{
     DEFAULT_DISK_BUDGET_BYTES, DEFAULT_DISK_FILE_LIMIT, DEFAULT_MAX_OBJECT_BYTES, DiskCache,
     DiskCacheConfig, MaintenanceRequest, MaintenanceResult,
-};
-pub use hot_sqlite::{
-    DEFAULT_HOT_SQLITE_MIN_FREE_BYTES, FlushReport, HotExt3SqliteMirror, HotSqliteConfig,
-    HotSqliteFlushError,
 };
 pub use memory_governor::{
     KPW6_MEMORY_BUDGET_BYTES, MemoryDomain, MemoryGovernor, MemoryLease, MemoryPressure,

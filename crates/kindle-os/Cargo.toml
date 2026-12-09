@@ -3,10 +3,9 @@ name = "kindle-os"
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Kindle OS integration primitives (powerd, D-Bus/LIPC, frontlight, input discovery, sleep runtime, device policy, gestures, logging, bounded commands)"
+description = "Kindle OS integration primitives (powerd, frontlight, input discovery, gestures, wake guard, bounded commands)"
 
 [dependencies]
 kindle-ipc = { path = "../kindle-ipc" }
 kindle-storage = { path = "../kindle-storage" }
 libc = "0.2"
-log = "0.4"

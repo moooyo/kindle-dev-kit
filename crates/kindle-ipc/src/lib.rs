@@ -1,14 +1,11 @@
 //! Kindle `KIPC` v2 supervisor wire protocol, `SCM_RIGHTS` socket lifecycle,
-//! prepared handoff, and wake-gate/wake-pipe synchronization primitives.
+//! and wake-pipe synchronization primitives.
 
 pub mod kipc_wire;
-pub mod prepared_handoff;
 pub mod supervisor_protocol;
 pub mod supervisor_sock;
-pub mod wake_gate;
 pub mod wake_pipe;
 
-pub use prepared_handoff::{HandoffSample, PreparedHandoff};
 pub use supervisor_protocol::{
     LaunchMode, NativeSnapshot, SnapshotEpdc, SnapshotPortrait, SupervisorLifecycleClient,
     SupervisorLockIdentity, is_valid_hex_nonce, read_proc_parent, read_proc_parent_at,
@@ -21,5 +18,4 @@ pub use supervisor_sock::{
     ReceivedFds, RecvFdsOutcome, RecvOutcome, SocketLifecycleEvent, SupervisorSockEndpoint,
     pack_snapshot_flags, parse_fd_env_value,
 };
-pub use wake_gate::WakeGate;
 pub use wake_pipe::{TouchPreemptGuard, WakePipe, drain_pipe, poke_pipe};
