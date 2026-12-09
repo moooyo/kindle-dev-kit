@@ -81,13 +81,21 @@ fn render_page_scene<A>(
     let t = *ui.theme();
     match scene {
         PageScene::FullBleedRaster(img) => {
-            ui.panel(
-                LayoutStyle::fill(),
-                BoxStyle::solid(t.palette.paper),
-                |ui| {
-                    ui.image(img.clone(), ImageFit::Contain, LayoutStyle::fill());
-                },
-            );
+            if img.preencoded_spec.is_some() {
+                // Emit a single full-screen DrawImage command without an extra
+                // background FillRect so KindleFbBackend hits its zero-copy
+                // direct-scanout fast path while keeping TileDiffer hashes
+                // identical whether chrome is shown or hidden.
+                ui.image(img.clone(), ImageFit::Contain, LayoutStyle::fill());
+            } else {
+                ui.panel(
+                    LayoutStyle::fill(),
+                    BoxStyle::solid(t.palette.paper),
+                    |ui| {
+                        ui.image(img.clone(), ImageFit::Contain, LayoutStyle::fill());
+                    },
+                );
+            }
         }
         PageScene::Composite(comp) => {
             let margins = match &controller.panel.profile {
@@ -408,7 +416,7 @@ fn render_bottom_bar<A, F>(
     let scrub_row_h = if compact_bar {
         t.touch
     } else {
-        t.touch + t.body_size + t.gap_sm + 14
+        t.touch + t.body_size + t.gap_sm + 6
     };
     let bottom_h = scrub_row_h + t.touch + pad_v * 2 + row_gap + t.control_border * 2;
 
