@@ -60,6 +60,72 @@ class Wave1ToolsTests(unittest.TestCase):
                 "pw6",
             )
 
+    def test_build_app_extended_declarative_schema_and_staging_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "demo"\nversion = "1.2.3"\n', encoding="utf-8"
+            )
+            (root / "assets").mkdir()
+            (root / "assets/a.txt").write_text("alpha", encoding="utf-8")
+            (root / "assets/b.txt").write_text("beta", encoding="utf-8")
+            (root / "packaging").mkdir()
+            (root / "packaging/launch.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+            (root / "kindle-app.toml").write_text(
+                '[app]\n'
+                'id = "demo"\n'
+                'name = "Demo App"\n'
+                'version = "@cargo"\n'
+                '[build]\n'
+                'features = ["kindle"]\n'
+                'symbol_order_file = "packaging/startup-trace-symbols.txt"\n'
+                'offline = true\n'
+                '[launcher]\n'
+                'sources = ["packaging/demo_launcher.c"]\n'
+                'cpu = "cortex_a8"\n'
+                'cflags = ["-O2", "-s"]\n'
+                '[staging]\n'
+                'dir = "dist/kindle"\n'
+                'notices_dir = "demo/licenses/kindle-dev-kit"\n'
+                '[[staging.files]]\n'
+                'src = "packaging/launch.sh"\n'
+                'dst = "demo/launch.sh"\n'
+                'mode = "0755"\n'
+                '[[staging.files]]\n'
+                'src = "assets/*.txt"\n'
+                'dst = "demo/assets"\n'
+                'glob = true\n'
+                '[[staging.files]]\n'
+                'src = "missing-optional.txt"\n'
+                'dst = "demo/optional.txt"\n'
+                'optional = true\n'
+                '[package]\n'
+                'mode = "dev_bundle"\n'
+                'output = "dist/demo-{version}.zip"\n'
+                'bundle_app_name = "demo-kindle"\n',
+                encoding="utf-8",
+            )
+            manifest = build_app.load_app_manifest(root / "kindle-app.toml")
+            self.assertEqual(manifest.version, "1.2.3")
+            self.assertEqual(manifest.launcher.cpu, "cortex_a8")
+            self.assertEqual(manifest.launcher.sources, ("packaging/demo_launcher.c",))
+            self.assertFalse(manifest.staging.use_declarative_launch_sh)
+            self.assertEqual(manifest.package.bundle_app_name, "demo-kindle")
+
+            staging = root / "stage-out"
+            build_app._stage_explicit_rules(
+                manifest, root, TOOLS_DIR.parent, root / "target", root / "target/p", staging
+            )
+            self.assertTrue((staging / "demo/launch.sh").is_file())
+            self.assertEqual((staging / "demo/assets/a.txt").read_text(encoding="utf-8"), "alpha")
+            self.assertEqual((staging / "demo/assets/b.txt").read_text(encoding="utf-8"), "beta")
+            self.assertFalse((staging / "demo/optional.txt").exists())
+
+            with self.assertRaises(ValueError):
+                build_app.build_and_package(
+                    root, TOOLS_DIR.parent, profile="release-fast", byte_verified=True
+                )
+
     def test_build_shared_assets_supports_ca_bundle(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

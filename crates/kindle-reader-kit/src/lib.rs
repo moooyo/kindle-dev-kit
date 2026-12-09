@@ -480,4 +480,93 @@ mod tests {
             .unwrap();
         assert_eq!(rt.app().last_ext.as_deref(), Some("source_settings"));
     }
+
+    #[test]
+    fn render_reader_view_mapped_hits_direct_scanout_on_rotated_scribe_framebuffer() {
+        use kindle_eink_ui::runtime::DisplayBackend;
+        use kindle_eink_ui::surface::{PhysicalSurface, Rotation, SurfaceGeometry};
+        use kindle_hw::epdc::FrameRenderSpec;
+
+        struct ScanoutSpyBackend {
+            inner: HeadlessBackend,
+            direct_scanout_calls: usize,
+        }
+        impl DisplayBackend for ScanoutSpyBackend {
+            fn geometry(&self) -> SurfaceGeometry {
+                self.inner.geometry()
+            }
+            fn surface_mut(&mut self) -> PhysicalSurface<'_> {
+                self.inner.surface_mut()
+            }
+            fn present(&mut self, plan: &kindle_eink_ui::diff::DamagePlan) -> std::io::Result<()> {
+                self.inner.present(plan)
+            }
+            fn present_direct_scanout(
+                &mut self,
+                image: &GrayImageRef,
+                plan: &kindle_eink_ui::diff::DamagePlan,
+            ) -> std::io::Result<()> {
+                self.direct_scanout_calls += 1;
+                self.inner.present_direct_scanout(image, plan)
+            }
+        }
+
+        let now = Instant::now();
+        let mut ctrl = ReaderController::new(
+            "b-ksc",
+            "Scribe Comic",
+            ControlProfile::Comic(ComicControlState::default()),
+            now,
+        );
+        ctrl.set_chapter_info(0, 2, "Ch 1", 0, 8);
+        let inner =
+            HeadlessBackend::new_for_profile(DeviceProfile::Scribe, Rotation::Deg90, false);
+        let geom = inner.geometry();
+        let spec = FrameRenderSpec {
+            width: geom.fb_width,
+            height: geom.fb_height,
+            rotation: 90,
+            invert: false,
+            black_and_white: false,
+        };
+        let img = GrayImageRef::from_preencoded(
+            Arc::from(vec![0xD0u8; (geom.fb_width * geom.fb_height) as usize]),
+            spec,
+            1,
+            SurfaceClass::PhotoRaw,
+        );
+        let app = HostMappedApp {
+            controller: ctrl,
+            scene: PageScene::FullBleedRaster(img),
+            toc: vec![TocItem::new(0, "Ch 1")],
+            last_ext: None,
+            now,
+        };
+        let spy = ScanoutSpyBackend {
+            inner,
+            direct_scanout_calls: 0,
+        };
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Scribe, true);
+        let mut rt = EinkRuntime::new(app, spy, theme);
+        let _ = rt
+            .render_frame(RefreshIntent::PageTurn { swipe: None })
+            .unwrap();
+        assert_eq!(
+            rt.backend().direct_scanout_calls,
+            1,
+            "render_reader_view_mapped must hit direct scanout on 90°-rotated Scribe framebuffer"
+        );
+        let chrome_plan = rt
+            .dispatch(HostAction::Reader(ReaderAction::ToggleChrome))
+            .unwrap();
+        let (pw, ph) = geom.canvas_size();
+        let dirty = chrome_plan.dirty_ratio(pw, ph);
+        // Landscape logical height is 930 dp vs 1240 dp portrait, so top + bottom
+        // chrome bars + 64 px tile rounding span ~31% of the shorter vertical axis
+        // (while portrait stays strictly < 25%).
+        assert!(
+            dirty < 0.35,
+            "rotated landscape Scribe chrome toggle dirty ratio must stay compact, got {dirty:.4}"
+        );
+    }
 }

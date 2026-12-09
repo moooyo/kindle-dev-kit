@@ -85,8 +85,11 @@ fn render_page_scene<A>(
                 // Emit a single full-screen DrawImage command without an extra
                 // background FillRect so KindleFbBackend hits its zero-copy
                 // direct-scanout fast path while keeping TileDiffer hashes
-                // identical whether chrome is shown or hidden.
-                ui.image(img.clone(), ImageFit::Contain, LayoutStyle::fill());
+                // identical whether chrome is shown or hidden. Use
+                // `ImageFit::Stretch` because a `preencoded_spec` image is
+                // already aspect-ratio-fitted and stored in raw physical
+                // framebuffer orientation (e.g. 2480x1860 rotated 90° on KSC).
+                ui.image(img.clone(), ImageFit::Stretch, LayoutStyle::fill());
             } else {
                 ui.panel(
                     LayoutStyle::fill(),

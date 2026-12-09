@@ -316,9 +316,26 @@ fn emit_node<A>(
                     ImageFit::Stretch => FitMode::Stretch,
                     ImageFit::Original => FitMode::Original,
                 };
+                // A `preencoded_spec` image is already stored in raw framebuffer
+                // coordinates (e.g. 2480x1860 for a 90°/270°-rotated portrait
+                // Scribe panel). Compute layout fit against its upright canvas
+                // orientation while keeping `src_crop` in raw image dimensions
+                // so `detect_direct_scanout_image` and rotated blits always
+                // fill the full viewport instead of letterboxing.
+                let (eff_w, eff_h, is_preencoded) = match image.preencoded_spec {
+                    Some(spec) => match crate::surface::Rotation::from_degrees(spec.rotation) {
+                        crate::surface::Rotation::Deg90 | crate::surface::Rotation::Deg270 => {
+                            (image.height, image.width, true)
+                        }
+                        crate::surface::Rotation::Deg0 | crate::surface::Rotation::Deg180 => {
+                            (image.width, image.height, true)
+                        }
+                    },
+                    None => (image.width, image.height, false),
+                };
                 if let Some(plan) = plan_image_fit(
-                    image.width,
-                    image.height,
+                    eff_w,
+                    eff_h,
                     phys_rect.w as u32,
                     phys_rect.h as u32,
                     fit_mode,
@@ -332,12 +349,16 @@ fn emit_node<A>(
                         plan.dst_width as i32,
                         plan.dst_height as i32,
                     );
-                    let src_crop = RectI32::new(
-                        plan.src_crop.x as i32,
-                        plan.src_crop.y as i32,
-                        plan.src_crop.width as i32,
-                        plan.src_crop.height as i32,
-                    );
+                    let src_crop = if is_preencoded {
+                        RectI32::new(0, 0, image.width as i32, image.height as i32)
+                    } else {
+                        RectI32::new(
+                            plan.src_crop.x as i32,
+                            plan.src_crop.y as i32,
+                            plan.src_crop.width as i32,
+                            plan.src_crop.height as i32,
+                        )
+                    };
                     out.push(TaggedCmd {
                         cmd: PaintCmd::DrawImage {
                             dst,

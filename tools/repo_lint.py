@@ -519,11 +519,27 @@ def check_app(app_root: Path) -> list[str]:
     # 8. Declarative kindle-app.toml schema validation (when present).
     app_toml = root / "kindle-app.toml"
     if app_toml.is_file() and not app_toml.is_symlink():
-        app_sections = _parse_simple_toml(app_toml.read_text(encoding="utf-8"))
-        app_sec = app_sections.get("app", {})
-        for req_key in ("id", "name", "version"):
-            if not app_sec.get(req_key):
-                errors.append(f"kindle-app.toml: [app] missing required key {req_key!r}")
+        try:
+            import build_app as _build_app  # type: ignore[import-not-found]
+        except ImportError:
+            _build_app = None
+        if _build_app is not None:
+            try:
+                manifest = _build_app.load_app_manifest(app_toml)
+                for rule in manifest.staging.files:
+                    if _SHARED_FONT_STAGE_RE.search(rule.src) and "/var/local/kindle-shared" not in rule.src:
+                        errors.append(
+                            f"kindle-app.toml: staging.files rule {rule.src!r} stages shared Noto CJK font directly "
+                            "(use /var/local/kindle-shared instead of per-app release ZIP)"
+                        )
+            except Exception as exc:
+                errors.append(f"kindle-app.toml: {exc}")
+        else:
+            app_sections = _parse_simple_toml(app_toml.read_text(encoding="utf-8"))
+            app_sec = app_sections.get("app", {})
+            for req_key in ("id", "name", "version"):
+                if not app_sec.get(req_key):
+                    errors.append(f"kindle-app.toml: [app] missing required key {req_key!r}")
 
     if clap_declared_in and not _CLAP_REF_RE.search(combined_rust):
         for manifest in clap_declared_in:

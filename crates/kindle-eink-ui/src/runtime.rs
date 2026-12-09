@@ -2011,4 +2011,106 @@ mod tests {
         assert_eq!(hb_rt.backend().pixel_luma(10, 10), Some(0x55));
         assert_eq!(hb_rt.backend().history().len(), 1);
     }
+
+    #[test]
+    fn rotated_scribe_preencoded_image_hits_direct_scanout_for_stretch_and_contain() {
+        use std::sync::Arc;
+
+        use crate::headless::HeadlessBackend;
+        use crate::surface::Rotation;
+        use crate::types::{GrayImageRef, ImageFit, LayoutStyle, SurfaceClass};
+        use kindle_hw::epdc::FrameRenderSpec;
+        use kindle_hw::profile::DeviceProfile;
+
+        struct RotatedSpyBackend {
+            inner: HeadlessBackend,
+            direct_scanout_calls: usize,
+            surface_calls: usize,
+        }
+        impl DisplayBackend for RotatedSpyBackend {
+            fn geometry(&self) -> SurfaceGeometry {
+                self.inner.geometry()
+            }
+            fn surface_mut(&mut self) -> PhysicalSurface<'_> {
+                self.surface_calls += 1;
+                self.inner.surface_mut()
+            }
+            fn present(&mut self, plan: &DamagePlan) -> io::Result<()> {
+                self.inner.present(plan)
+            }
+            fn present_direct_scanout(
+                &mut self,
+                image: &GrayImageRef,
+                plan: &DamagePlan,
+            ) -> io::Result<()> {
+                self.direct_scanout_calls += 1;
+                self.inner.present_direct_scanout(image, plan)
+            }
+        }
+
+        struct RotatedApp {
+            page: GrayImageRef,
+            fit: ImageFit,
+        }
+        impl EinkApp for RotatedApp {
+            type Action = ();
+            fn update(&mut self, _: (), _: &mut AppContext<()>) {}
+            fn view(&self, ui: &mut Ui<'_, ()>) {
+                ui.zstack(LayoutStyle::fill(), |ui| {
+                    ui.image(self.page.clone(), self.fit, LayoutStyle::fill());
+                });
+            }
+        }
+
+        // Rotated Kindle Scribe framebuffer (raw 1860x2480 rotated 90° -> canvas 2480x1860).
+        let base = HeadlessBackend::new_for_profile(DeviceProfile::Scribe, Rotation::Deg90, false);
+        let geom = base.geometry();
+        assert_eq!((geom.fb_width, geom.fb_height), (1860, 2480));
+        assert_eq!(geom.canvas_size(), (2480, 1860));
+        let spec = FrameRenderSpec {
+            width: geom.fb_width,
+            height: geom.fb_height,
+            rotation: 90,
+            invert: false,
+            black_and_white: false,
+        };
+        let page = GrayImageRef::from_preencoded(
+            Arc::from(vec![0x68u8; (geom.fb_width * geom.fb_height) as usize]),
+            spec,
+            1,
+            SurfaceClass::PhotoRaw,
+        );
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Scribe, true);
+
+        for fit in [ImageFit::Stretch, ImageFit::Contain] {
+            let spy = RotatedSpyBackend {
+                inner: HeadlessBackend::new_for_profile(
+                    DeviceProfile::Scribe,
+                    Rotation::Deg90,
+                    false,
+                ),
+                direct_scanout_calls: 0,
+                surface_calls: 0,
+            };
+            let mut rt = EinkRuntime::new(
+                RotatedApp {
+                    page: page.clone(),
+                    fit,
+                },
+                spy,
+                theme,
+            );
+            let _ = rt.render_frame(RefreshIntent::PageTurn { swipe: None }).unwrap();
+            assert_eq!(
+                rt.backend().direct_scanout_calls,
+                1,
+                "rotated Scribe preencoded image with {fit:?} must hit direct scanout"
+            );
+            assert_eq!(
+                rt.backend().surface_calls,
+                0,
+                "direct scanout must bypass shadow surface rasterization for {fit:?}"
+            );
+        }
+    }
 }
