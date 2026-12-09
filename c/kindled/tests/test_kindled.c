@@ -165,6 +165,187 @@ int main(int argc, char **argv) {
         return fail("socket file still exists after clean shutdown", -1, sock_path);
     }
 
+#if defined(__linux__)
+    /* Test deterministic input-device probing across Kindle Scribe, reversed
+     * stylus ordering, KPW6 (no stylus), and single-touch fallback topologies. */
+    {
+        char root[128];
+        snprintf(root, sizeof(root), "/tmp/test-kindled-probe-%ld", (long)getpid());
+
+        /* Helper lambda-style macros for building synthetic sysfs/dev trees. */
+        #define MKDIR_OR_FAIL(p) do { \
+            if (mkdir((p), 0700) != 0 && errno != EEXIST) { \
+                perror(p); return 1; \
+            } \
+        } while (0)
+
+        #define WRITE_TEXT(p, txt) do { \
+            FILE *fp_ = fopen((p), "w"); \
+            if (!fp_) { perror(p); return 1; } \
+            fputs((txt), fp_); \
+            fclose(fp_); \
+        } while (0)
+
+        /* Format a Linux sysfs hex bitmask matching host `sizeof(unsigned long) * 8`
+         * word width (MSB word first, space-separated) for a list of bit indices. */
+        char abs_buf[256];
+        char key_buf[256];
+        #define FORMAT_BITS(out_buf, ...) do { \
+            const unsigned bits_[] = { __VA_ARGS__ }; \
+            size_t nb_ = sizeof(bits_) / sizeof(bits_[0]); \
+            unsigned wb_ = (unsigned)(sizeof(unsigned long) * 8U); \
+            unsigned long words_[16]; \
+            memset(words_, 0, sizeof(words_)); \
+            size_t max_w_ = 0; \
+            for (size_t bi_ = 0; bi_ < nb_; ++bi_) { \
+                unsigned b_ = bits_[bi_]; \
+                if (b_ == 0xFFFFU) continue; \
+                unsigned wi_ = b_ / wb_; \
+                words_[wi_] |= (1UL << (b_ % wb_)); \
+                if (wi_ > max_w_) max_w_ = wi_; \
+            } \
+            size_t pos_ = 0; \
+            (out_buf)[0] = '\0'; \
+            for (size_t wi_ = max_w_ + 1U; wi_ > 0; --wi_) { \
+                int wn_ = snprintf((out_buf) + pos_, sizeof(out_buf) - pos_, \
+                                   "%s%lx", pos_ > 0 ? " " : "", words_[wi_ - 1U]); \
+                if (wn_ > 0) pos_ += (size_t)wn_; \
+            } \
+            (void)snprintf((out_buf) + pos_, sizeof(out_buf) - pos_, "\n"); \
+        } while (0)
+
+        #define ADD_EVENT(case_dir, ev_idx, dev_name, abs_str, key_str) do { \
+            char p_[256]; \
+            snprintf(p_, sizeof(p_), "%s/dev/event%u", (case_dir), (ev_idx)); \
+            WRITE_TEXT(p_, ""); \
+            snprintf(p_, sizeof(p_), "%s/sys/event%u", (case_dir), (ev_idx)); \
+            MKDIR_OR_FAIL(p_); \
+            snprintf(p_, sizeof(p_), "%s/sys/event%u/device", (case_dir), (ev_idx)); \
+            MKDIR_OR_FAIL(p_); \
+            snprintf(p_, sizeof(p_), "%s/sys/event%u/device/capabilities", (case_dir), (ev_idx)); \
+            MKDIR_OR_FAIL(p_); \
+            snprintf(p_, sizeof(p_), "%s/sys/event%u/device/name", (case_dir), (ev_idx)); \
+            WRITE_TEXT(p_, (dev_name)); \
+            snprintf(p_, sizeof(p_), "%s/sys/event%u/device/capabilities/abs", (case_dir), (ev_idx)); \
+            WRITE_TEXT(p_, (abs_str)); \
+            snprintf(p_, sizeof(p_), "%s/sys/event%u/device/capabilities/key", (case_dir), (ev_idx)); \
+            WRITE_TEXT(p_, (key_str)); \
+        } while (0)
+
+        #define RUN_PROBE_CASE(case_name, exp_touch, exp_stylus, setup_block) do { \
+            char cdir_[192], ddir_[224], sdir_[224], csock_[224]; \
+            snprintf(cdir_, sizeof(cdir_), "%s/%s", root, (case_name)); \
+            snprintf(ddir_, sizeof(ddir_), "%s/dev", cdir_); \
+            snprintf(sdir_, sizeof(sdir_), "%s/sys", cdir_); \
+            snprintf(csock_, sizeof(csock_), "%s/kindled.sock", cdir_); \
+            MKDIR_OR_FAIL(root); \
+            MKDIR_OR_FAIL(cdir_); \
+            MKDIR_OR_FAIL(ddir_); \
+            MKDIR_OR_FAIL(sdir_); \
+            (void)unlink(csock_); \
+            setup_block \
+            pid_t cpid_ = fork(); \
+            if (cpid_ < 0) { perror("fork"); return 1; } \
+            if (cpid_ == 0) { \
+                char *const cargs_[] = { \
+                    (char *)daemon_bin, \
+                    (char *)"--socket", csock_, \
+                    (char *)"--fb", (char *)"/nonexistent/fb0", \
+                    (char *)"--dbus-socket", (char *)"/nonexistent/dbus.sock", \
+                    (char *)"--dev-input", ddir_, \
+                    (char *)"--sysfs-input", sdir_, \
+                    NULL \
+                }; \
+                execv(daemon_bin, cargs_); \
+                _exit(127); \
+            } \
+            bool crdy_ = false; \
+            for (int ci_ = 0; ci_ < 100; ++ci_) { \
+                if (kindled_ping(csock_, 200)) { crdy_ = true; break; } \
+                sleep_ms(20U); \
+            } \
+            if (!crdy_) return fail(case_name ": kindled did not start", cpid_, csock_); \
+            struct kindled_hw_snapshot csnap_; \
+            if (!kindled_hw_snapshot(csock_, &csnap_, 500)) { \
+                return fail(case_name ": HW_SNAPSHOT failed", cpid_, csock_); \
+            } \
+            (void)kindled_shutdown(csock_, 500); \
+            int wst_ = 0; \
+            (void)waitpid(cpid_, &wst_, 0); \
+            if (strcmp(csnap_.touch_path, (exp_touch)) != 0 || \
+                strcmp(csnap_.stylus_path, (exp_stylus)) != 0) { \
+                fprintf(stderr, "FAIL %s: got touch='%s' stylus='%s', expected touch='%s' stylus='%s'\n", \
+                        (case_name), csnap_.touch_path, csnap_.stylus_path, (exp_touch), (exp_stylus)); \
+                return 1; \
+            } \
+        } while (0)
+
+        /* Case 1: Real Kindle Scribe 6-device topology (event3=Wacom, event4=pt_mt, event5=stylus-custom). */
+        RUN_PROBE_CASE("scribe", "/dev/input/event4", "/dev/input/event3", {
+            FORMAT_BITS(key_buf, 0x74U); /* KEY_POWER */
+            ADD_EVENT(cdir_, 0U, "bd71828-pwrkey\n", "0\n", key_buf);
+
+            FORMAT_BITS(abs_buf, 0x00U, 0x01U, 0x02U); /* ABS_X/Y/Z accel */
+            ADD_EVENT(cdir_, 1U, "bma4xy_acc\n", abs_buf, "0\n");
+
+            FORMAT_BITS(abs_buf, 0x18U); /* ABS_PRESSURE orientation */
+            ADD_EVENT(cdir_, 2U, "bma4xy_feature\n", abs_buf, "0\n");
+
+            FORMAT_BITS(abs_buf, 0x00U, 0x01U, 0x18U, 0x19U, 0x1aU, 0x1bU);
+            FORMAT_BITS(key_buf, 0x140U, 0x141U, 0x14aU, 0x14bU, 0x14cU);
+            ADD_EVENT(cdir_, 3U, "WacomDigitizer\n", abs_buf, key_buf);
+
+            FORMAT_BITS(abs_buf, 0x2fU, 0x35U, 0x36U, 0x39U);
+            ADD_EVENT(cdir_, 4U, "pt_mt\n", abs_buf, "0\n");
+
+            FORMAT_BITS(abs_buf, 0x00U, 0x01U, 0x18U);
+            FORMAT_BITS(key_buf, 0x140U, 0x141U, 0x14aU);
+            ADD_EVENT(cdir_, 5U, "stylus-custom\n", abs_buf, key_buf);
+        });
+
+        /* Case 2: Reversed stylus order (stylus-custom before WacomDigitizer) still prefers Wacom. */
+        RUN_PROBE_CASE("scribe_rev_stylus", "/dev/input/event4", "/dev/input/event3", {
+            FORMAT_BITS(abs_buf, 0x00U, 0x01U, 0x18U);
+            FORMAT_BITS(key_buf, 0x140U, 0x14aU);
+            ADD_EVENT(cdir_, 2U, "stylus-custom\n", abs_buf, key_buf);
+            ADD_EVENT(cdir_, 3U, "WacomDigitizer\n", abs_buf, key_buf);
+
+            FORMAT_BITS(abs_buf, 0x35U, 0x36U);
+            ADD_EVENT(cdir_, 4U, "pt_mt\n", abs_buf, "0\n");
+        });
+
+        /* Case 3: KPW6 topology (no stylus, multi-touch only). */
+        RUN_PROBE_CASE("kpw6", "/dev/input/event2", "", {
+            FORMAT_BITS(key_buf, 0x74U);
+            ADD_EVENT(cdir_, 0U, "bd71828-pwrkey\n", "0\n", key_buf);
+
+            FORMAT_BITS(abs_buf, 0x2fU, 0x35U, 0x36U, 0x39U);
+            ADD_EVENT(cdir_, 2U, "ft5x06_ts\n", abs_buf, "0\n");
+        });
+
+        /* Case 4: Single-touch fallback still skips BTN_TOOL_PEN stylus devices. */
+        RUN_PROBE_CASE("single_touch_fallback", "/dev/input/event3", "/dev/input/event1", {
+            FORMAT_BITS(abs_buf, 0x00U, 0x01U);
+            FORMAT_BITS(key_buf, 0x140U, 0x14aU);
+            ADD_EVENT(cdir_, 1U, "WacomDigitizer\n", abs_buf, key_buf);
+
+            FORMAT_BITS(abs_buf, 0x00U, 0x01U);
+            FORMAT_BITS(key_buf, 0x14aU);
+            ADD_EVENT(cdir_, 3U, "zforce2\n", abs_buf, key_buf);
+        });
+
+        #undef RUN_PROBE_CASE
+        #undef ADD_EVENT
+        #undef FORMAT_BITS
+        #undef WRITE_TEXT
+        #undef MKDIR_OR_FAIL
+
+        char rm_cmd[256];
+        snprintf(rm_cmd, sizeof(rm_cmd), "rm -rf '%s'", root);
+        (void)system(rm_cmd);
+    }
+#endif
+
     printf("test_kindled: PASS\n");
     return 0;
 }

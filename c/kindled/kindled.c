@@ -487,6 +487,8 @@ struct kindled_state {
     const char *socket_path;
     const char *fb_path;
     const char *dbus_socket;
+    const char *dev_input_root;
+    const char *sysfs_input_root;
     bool is_abstract;
     uint64_t start_ms;
     uint64_t total_clients;
@@ -550,23 +552,35 @@ static void kindled_probe_input_devices(struct kindled_state *st) {
     st->touch_path[0] = '\0';
     st->stylus_path[0] = '\0';
 #if defined(__linux__)
+    const char *dev_root =
+        (st->dev_input_root && st->dev_input_root[0] != '\0') ? st->dev_input_root : "/dev/input";
+    const char *sysfs_root =
+        (st->sysfs_input_root && st->sysfs_input_root[0] != '\0') ? st->sysfs_input_root
+                                                                  : "/sys/class/input";
     char st_touch_fallback[64];
     st_touch_fallback[0] = '\0';
     bool stylus_is_wacom = false;
 
     for (unsigned idx = 0; idx < 32U; ++idx) {
+        char probe_dev_path[PATH_MAX];
         char dev_path[64];
         char abs_cap[PATH_MAX];
         char key_cap[PATH_MAX];
         char name_path[PATH_MAX];
-        if (snprintf(dev_path, sizeof(dev_path), "/dev/input/event%u", idx) >= (int)sizeof(dev_path) ||
-            snprintf(abs_cap, sizeof(abs_cap), "/sys/class/input/event%u/device/capabilities/abs", idx) >= (int)sizeof(abs_cap) ||
-            snprintf(key_cap, sizeof(key_cap), "/sys/class/input/event%u/device/capabilities/key", idx) >= (int)sizeof(key_cap) ||
-            snprintf(name_path, sizeof(name_path), "/sys/class/input/event%u/device/name", idx) >= (int)sizeof(name_path)) {
+        if (snprintf(probe_dev_path, sizeof(probe_dev_path), "%s/event%u", dev_root, idx) >=
+                (int)sizeof(probe_dev_path) ||
+            snprintf(dev_path, sizeof(dev_path), "/dev/input/event%u", idx) >=
+                (int)sizeof(dev_path) ||
+            snprintf(abs_cap, sizeof(abs_cap), "%s/event%u/device/capabilities/abs", sysfs_root,
+                     idx) >= (int)sizeof(abs_cap) ||
+            snprintf(key_cap, sizeof(key_cap), "%s/event%u/device/capabilities/key", sysfs_root,
+                     idx) >= (int)sizeof(key_cap) ||
+            snprintf(name_path, sizeof(name_path), "%s/event%u/device/name", sysfs_root, idx) >=
+                (int)sizeof(name_path)) {
             continue;
         }
         struct stat st_node;
-        if (stat(dev_path, &st_node) != 0) {
+        if (stat(probe_dev_path, &st_node) != 0) {
             continue;
         }
 
@@ -899,7 +913,8 @@ static void kindled_service_client(struct kindled_state *st,
 
 static void kindled_usage(const char *prog) {
     fprintf(stderr,
-            "Usage: %s [--socket <path|@name>] [--fb <path>] [--dbus-socket <path>]\n",
+            "Usage: %s [--socket <path|@name>] [--fb <path>] [--dbus-socket <path>]\n"
+            "          [--dev-input <dir>] [--sysfs-input <dir>]\n",
             prog);
 }
 
@@ -909,6 +924,8 @@ int main(int argc, char **argv) {
     st.socket_path = KINDLED_DEFAULT_SOCKET;
     st.fb_path = KINDLED_DEFAULT_FB;
     st.dbus_socket = NULL;
+    st.dev_input_root = "/dev/input";
+    st.sysfs_input_root = "/sys/class/input";
     st.start_ms = kindled_monotonic_ms();
 
     for (int i = 1; i < argc; ++i) {
@@ -918,6 +935,10 @@ int main(int argc, char **argv) {
             st.fb_path = argv[++i];
         } else if (strcmp(argv[i], "--dbus-socket") == 0 && i + 1 < argc) {
             st.dbus_socket = argv[++i];
+        } else if (strcmp(argv[i], "--dev-input") == 0 && i + 1 < argc) {
+            st.dev_input_root = argv[++i];
+        } else if (strcmp(argv[i], "--sysfs-input") == 0 && i + 1 < argc) {
+            st.sysfs_input_root = argv[++i];
         } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
             kindled_usage(argv[0]);
             return 0;
