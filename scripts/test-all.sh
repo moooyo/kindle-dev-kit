@@ -182,6 +182,18 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test --workspace --manifest-pat
 echo "==> Rust kindle-imaging c-neon + jpeg-luma + png-luma + turbo-jpeg FFI parity tests"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-imaging --features c-neon,jpeg-luma,png-luma,turbo-jpeg --manifest-path "$ROOT/Cargo.toml"
 
+echo "==> C kindled resident daemon host tests"
+"$CC_BIN" "${CFLAGS[@]}" \
+    -I "$ROOT/c/dbus_lipc" \
+    "$ROOT/c/dbus_lipc/kindle_dbus.c" \
+    "$ROOT/c/kindled/kindled.c" \
+    -o "$TMP_BIN/kindled"
+"$CC_BIN" "${CFLAGS[@]}" \
+    -I "$ROOT/c/kindled" \
+    "$ROOT/c/kindled/tests/test_kindled.c" \
+    -o "$TMP_BIN/test_kindled"
+"$TMP_BIN/test_kindled" "$TMP_BIN/kindled"
+
 echo "==> Rust kindle-eink-ui zero-skrifa feature check"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-eink-ui --no-default-features --manifest-path "$ROOT/Cargo.toml"
 
@@ -298,6 +310,13 @@ if command -v zig >/dev/null 2>&1; then
         -o "$TMP_BIN/kindle_generic_launcher.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/kindle_generic_launcher.arm"
     echo "ARMv7 musl static kindle_generic_launcher link + ELF check OK: $(ls -lh "$TMP_BIN/kindle_generic_launcher.arm" | awk '{print $5}')"
+    zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static -Os -s -ffunction-sections -fdata-sections -Wl,--gc-sections "${CFLAGS[@]}" \
+        -I "$ROOT/c/dbus_lipc" \
+        "$ROOT/c/dbus_lipc/kindle_dbus.c" \
+        "$ROOT/c/kindled/kindled.c" \
+        -o "$TMP_BIN/kindled.arm"
+    python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/kindled.arm"
+    echo "ARMv7 musl static kindled link + ELF check OK: $(ls -lh "$TMP_BIN/kindled.arm" | awk '{print $5}')"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -mfpu=neon -static -UNDEBUG "${CFLAGS[@]}" \
         "$ROOT/c/imaging_neon/kindle_imaging_neon.c" \
         "$ROOT/c/imaging_neon/tests/test_imaging_neon.c" \
