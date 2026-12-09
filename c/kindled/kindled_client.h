@@ -14,8 +14,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -266,6 +268,124 @@ static inline bool kindled_ping(const char *socket_path, int timeout_ms) {
     char resp[64];
     return kindled_request(socket_path, "PING", resp, sizeof(resp), timeout_ms) &&
            strcmp(resp, "PONG") == 0;
+}
+
+struct kindled_hw_snapshot {
+    char touch_path[64];
+    char stylus_path[64];
+    bool fb_saved;
+    uint32_t fb_grayscale;
+    uint32_t fb_rotate;
+    uint32_t fb_xres;
+    uint32_t fb_yres;
+};
+
+static inline bool kindled_parse_kv_str(const char *line, const char *key, char *out, size_t cap) {
+    if (!line || !key || !out || cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    size_t klen = strlen(key);
+    const char *p = line;
+    while ((p = strstr(p, key)) != NULL) {
+        if ((p == line || p[-1] == ' ') && p[klen] == '=') {
+            const char *val = p + klen + 1U;
+            size_t len = 0;
+            while (val[len] != '\0' && val[len] != ' ' && val[len] != '\r' && val[len] != '\n') {
+                ++len;
+            }
+            if (len == 0 || len >= cap) {
+                return false;
+            }
+            memcpy(out, val, len);
+            out[len] = '\0';
+            return true;
+        }
+        p += klen;
+    }
+    return false;
+}
+
+static inline bool kindled_parse_kv_u32(const char *line, const char *key, uint32_t *out) {
+    char buf[32];
+    if (!out || !kindled_parse_kv_str(line, key, buf, sizeof(buf))) {
+        return false;
+    }
+    char *end = NULL;
+    unsigned long v = strtoul(buf, &end, 10);
+    if (end == buf || *end != '\0') {
+        return false;
+    }
+    *out = (uint32_t)v;
+    return true;
+}
+
+/* Query cached evdev touch/stylus paths and /dev/fb0 baseline from `kindled`. */
+static inline bool kindled_hw_snapshot(const char *socket_path,
+                                       struct kindled_hw_snapshot *out,
+                                       int timeout_ms) {
+    if (!out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    char resp[256];
+    if (!kindled_request(socket_path, "HW_SNAPSHOT", resp, sizeof(resp), timeout_ms) ||
+        strncmp(resp, "OK ", 3) != 0) {
+        return false;
+    }
+    char val[64];
+    if (kindled_parse_kv_str(resp, "touch", val, sizeof(val)) && strcmp(val, "none") != 0) {
+        (void)snprintf(out->touch_path, sizeof(out->touch_path), "%s", val);
+    }
+    if (kindled_parse_kv_str(resp, "stylus", val, sizeof(val)) && strcmp(val, "none") != 0) {
+        (void)snprintf(out->stylus_path, sizeof(out->stylus_path), "%s", val);
+    }
+    uint32_t saved = 0;
+    if (kindled_parse_kv_u32(resp, "fb_saved", &saved)) {
+        out->fb_saved = (saved != 0U);
+    }
+    (void)kindled_parse_kv_u32(resp, "grayscale", &out->fb_grayscale);
+    (void)kindled_parse_kv_u32(resp, "rotate", &out->fb_rotate);
+    (void)kindled_parse_kv_u32(resp, "xres", &out->fb_xres);
+    (void)kindled_parse_kv_u32(resp, "yres", &out->fb_yres);
+    return true;
+}
+
+/* Best-effort ensure `kindled` is running in the background when the shared
+ * daemon binary exists on disk (never blocks startup). */
+static inline void kindled_ensure_running(const char *socket_path, const char *daemon_bin) {
+    if (!daemon_bin || daemon_bin[0] == '\0') {
+        daemon_bin = "/var/local/kindle-shared/bin/kindled";
+    }
+    if (access(daemon_bin, X_OK) != 0) {
+        return;
+    }
+    if (kindled_ping(socket_path, 25)) {
+        return;
+    }
+    pid_t p = fork();
+    if (p == 0) {
+        (void)setsid();
+        pid_t p2 = fork();
+        if (p2 == 0) {
+            int null_fd = open("/dev/null", O_RDWR);
+            if (null_fd >= 0) {
+                (void)dup2(null_fd, STDIN_FILENO);
+                (void)dup2(null_fd, STDOUT_FILENO);
+                (void)dup2(null_fd, STDERR_FILENO);
+                if (null_fd > STDERR_FILENO) {
+                    close(null_fd);
+                }
+            }
+            if (socket_path && socket_path[0] != '\0') {
+                execl(daemon_bin, daemon_bin, "--socket", socket_path, (char *)NULL);
+            } else {
+                execl(daemon_bin, daemon_bin, (char *)NULL);
+            }
+            _exit(127);
+        }
+        _exit(0);
+    }
 }
 
 static inline bool kindled_status(const char *socket_path,

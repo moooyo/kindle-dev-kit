@@ -1,26 +1,39 @@
 /* Unified parameterized static C11 Kindle launcher (`kindle-launcher`).
  *
- * Replaces per-app hand-forked C launchers across all Kindle apps:
+ * Replaces per-app hand-forked C launchers across ALL Kindle apps
+ * (`weread`, `legado-kindle`, `bilicomics`, `aidokuForKindle`, and new apps):
  * - Self-reexecs when a cached launcher under `/var/local/` is stale relative
  *   to `/mnt/us/<app>/app/<launcher>` (size or mtime mismatch).
+ * - Best-effort ensures resident `kindled` (`/var/local/kindle-shared/bin/kindled`)
+ *   is running so hardware snapshots & framebuffer polarity recovery are cached.
+ * - Supports `--detached`, `--library`, `--supervise`, `--home`, `--cache-dir`,
+ *   `--data-dir`, `--lock-dir`, `--profile`, `--allowlist`, `--log-file`, and
+ *   pass-through `-- <args...>` across all app entrypoints.
  * - Mirrors both the app executable and itself into `/var/local/<app>-app-cache`.
- * - Warms the mirrored ext3 binary inode via KHOT0001 hot-pages prefetch.
- * - Uses runtime capability probing by default (no static firmware allowlist
- *   lockout unless `--allowlist` is explicitly passed).
+ * - Warms the mirrored ext3 binary inode via KHOT0001 hot-pages prefetch plus
+ *   optional app SQLite database prefix prefetch (`APP_SQLITE_PREFETCH_1/2`).
+ * - Optional allowlist verification and native catalog notification hook
+ *   (`APP_CATALOG_ENV_VAR`, strictly pinned to `/var/local/kindle-catalog-entry/v1-*`).
  * - Delegates single-instance locking, D-Bus powerd/startup-snapshot, KIPC v2
  *   FD passing, cover-sleep, and bounded FIFO log rotation to
  *   `kindle_supervisor_run()`.
  */
 #define _POSIX_C_SOURCE 200809L
 
+#include "../hot_pages/kindle_hot_pages.h"
 #include "kindle_supervisor_runner.h"
+#include "../kindled/kindled_client.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef APP_ID
@@ -38,8 +51,23 @@
 #ifndef APP_CACHE_DIR_DEFAULT
 #define APP_CACHE_DIR_DEFAULT "/var/local/" APP_ID "-app-cache"
 #endif
+#ifndef APP_LOCK_DIR_DEFAULT
+#define APP_LOCK_DIR_DEFAULT "/tmp/" APP_ID "-launcher.lock"
+#endif
 #ifndef APP_LOG_MAX_BYTES_DEFAULT
 #define APP_LOG_MAX_BYTES_DEFAULT (256U * 1024U)
+#endif
+#ifndef APP_MIN_FREE_BYTES
+#define APP_MIN_FREE_BYTES (16ULL * 1024ULL * 1024ULL)
+#endif
+#ifndef APP_SQLITE_PREFETCH_BYTES
+#define APP_SQLITE_PREFETCH_BYTES (4ULL * 1024ULL * 1024ULL)
+#endif
+#ifndef APP_DEFAULT_PROFILE
+#define APP_DEFAULT_PROFILE "scribe"
+#endif
+#ifndef APP_REQUIRE_ALLOWLIST
+#define APP_REQUIRE_ALLOWLIST 0
 #endif
 
 static bool resolve_path(char *dst, size_t cap, const char *override,
@@ -47,6 +75,11 @@ static bool resolve_path(char *dst, size_t cap, const char *override,
     int n = override ? snprintf(dst, cap, "%s", override)
                      : snprintf(dst, cap, "%s/%s", dir, leaf);
     return n > 0 && (size_t)n < cap;
+}
+
+static bool is_regular_no_symlink(const char *path) {
+    struct stat st;
+    return path && path[0] != '\0' && lstat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
 /* When launched from `/var/local/...`, compare against the canonical launcher
@@ -107,27 +140,152 @@ static bool read_profile_file(const char *path, char *buf, size_t cap) {
     return len > 0;
 }
 
+static bool daemonize_detached(void) {
+    pid_t pid = fork();
+    if (pid < 0) {
+        return false;
+    }
+    if (pid > 0) {
+        _exit(0);
+    }
+    (void)setsid();
+    pid_t pid2 = fork();
+    if (pid2 < 0) {
+        return false;
+    }
+    if (pid2 > 0) {
+        _exit(0);
+    }
+    int null_fd = open("/dev/null", O_RDWR);
+    if (null_fd >= 0) {
+        (void)dup2(null_fd, STDIN_FILENO);
+        (void)dup2(null_fd, STDOUT_FILENO);
+        (void)dup2(null_fd, STDERR_FILENO);
+        if (null_fd > STDERR_FILENO) {
+            close(null_fd);
+        }
+    }
+    return true;
+}
+
+struct generic_catalog_hook {
+    char helper_path[PATH_MAX];
+    bool pending;
+};
+
+static void finish_catalog_notification(struct generic_catalog_hook *cs) {
+    if (!cs || !cs->pending) {
+        return;
+    }
+    cs->pending = false;
+    /* Restrict helper path strictly to the verified catalog-entry directory. */
+    if (strncmp(cs->helper_path, "/var/local/kindle-catalog-entry/v1-", 35) != 0 ||
+        !is_regular_no_symlink(cs->helper_path)) {
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        execl(cs->helper_path, cs->helper_path, "--notify-protocol", (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0) {
+        (void)waitpid(pid, NULL, 0);
+    }
+}
+
+static bool generic_on_release_hook(struct kindle_supervisor_ctx *ctx,
+                                    enum kindle_sup_release_reason reason,
+                                    void *user_data) {
+    (void)ctx;
+    (void)reason;
+    finish_catalog_notification((struct generic_catalog_hook *)user_data);
+    return true;
+}
+
+#if defined(APP_SQLITE_PREFETCH_1) || defined(APP_SQLITE_PREFETCH_2)
+static void prefetch_optional_sqlite(const char *data_dir, const char *rel_leaf) {
+    if (!data_dir || !rel_leaf || rel_leaf[0] == '\0') {
+        return;
+    }
+    char db_path[PATH_MAX];
+    if (resolve_path(db_path, sizeof(db_path), NULL, data_dir, rel_leaf) &&
+        is_regular_no_symlink(db_path)) {
+        (void)kindle_hp_prefetch_prefix(
+            db_path, APP_SQLITE_PREFETCH_BYTES, KINDLE_HP_DEFAULT_CHUNK_BYTES, false);
+    }
+}
+#endif
+
+static bool path_ends_with_leaf(const char *path, const char *leaf) {
+    if (!path || !leaf || path[0] != '/') {
+        return false;
+    }
+    size_t plen = strlen(path);
+    size_t llen = strlen(leaf);
+    if (plen <= llen) {
+        return false;
+    }
+    return path[plen - llen - 1U] == '/' && strcmp(path + plen - llen, leaf) == 0;
+}
+
 int main(int argc, char **argv) {
     const char *app_id = APP_ID;
     const char *app_dir = APP_DIR_DEFAULT;
     const char *cache_dir = APP_CACHE_DIR_DEFAULT;
+    const char *lock_dir = APP_LOCK_DIR_DEFAULT;
     const char *bin_leaf = APP_BIN_LEAF;
     const char *launcher_leaf = APP_LAUNCHER_LEAF;
     const char *exe_override = NULL;
     const char *data_override = NULL;
     const char *profile = NULL;
     const char *allowlist = NULL;
+    const char *prettyversion = NULL;
     const char *log_file_override = NULL;
     size_t log_max_bytes = APP_LOG_MAX_BYTES_DEFAULT;
     bool cover_sleep = true;
     bool wait_display_ready = true;
+    bool detached = false;
     char *app_argv_buf[48];
     size_t app_argc = 0;
+
+#ifdef APP_HOME_ENV_VAR
+    {
+        const char *e = getenv(APP_HOME_ENV_VAR);
+        if (e && e[0] == '/') {
+            app_dir = e;
+        }
+    }
+#endif
+#ifdef APP_CACHE_ENV_VAR
+    {
+        const char *e = getenv(APP_CACHE_ENV_VAR);
+        if (e && e[0] == '/') {
+            cache_dir = e;
+        }
+    }
+#endif
+#ifdef APP_LOCK_ENV_VAR
+    {
+        const char *e = getenv(APP_LOCK_ENV_VAR);
+        if (e && e[0] == '/') {
+            lock_dir = e;
+        }
+    }
+#endif
+#ifdef APP_FIRMWARE_ENV_VAR
+    {
+        const char *e = getenv(APP_FIRMWARE_ENV_VAR);
+        if (e && e[0] == '/') {
+            prettyversion = e;
+        }
+    }
+#endif
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--app-id") == 0 && i + 1 < argc) {
             app_id = argv[++i];
-        } else if (strcmp(argv[i], "--app-dir") == 0 && i + 1 < argc) {
+        } else if ((strcmp(argv[i], "--app-dir") == 0 || strcmp(argv[i], "--home") == 0) &&
+                   i + 1 < argc) {
             app_dir = argv[++i];
         } else if (strcmp(argv[i], "--bin-leaf") == 0 && i + 1 < argc) {
             bin_leaf = argv[++i];
@@ -139,6 +297,8 @@ int main(int argc, char **argv) {
             data_override = argv[++i];
         } else if (strcmp(argv[i], "--cache-dir") == 0 && i + 1 < argc) {
             cache_dir = argv[++i];
+        } else if (strcmp(argv[i], "--lock-dir") == 0 && i + 1 < argc) {
+            lock_dir = argv[++i];
         } else if (strcmp(argv[i], "--profile") == 0 && i + 1 < argc) {
             profile = argv[++i];
         } else if (strcmp(argv[i], "--allowlist") == 0 && i + 1 < argc) {
@@ -151,8 +311,18 @@ int main(int argc, char **argv) {
             cover_sleep = false;
         } else if (strcmp(argv[i], "--no-wait-display-ready") == 0) {
             wait_display_ready = false;
+        } else if (strcmp(argv[i], "--detached") == 0 || strcmp(argv[i], "--library") == 0) {
+            detached = true;
+        } else if (strcmp(argv[i], "--supervise") == 0 ||
+                   strcmp(argv[i], "--managed-logs") == 0 ||
+                   strcmp(argv[i], "--library-catalog-worker") == 0) {
+            /* Accepted launcher mode flags (foreground supervision). */
         } else if (strcmp(argv[i], "--") == 0) {
-            for (int j = i + 1; j < argc && app_argc + 1 < 48; ++j) {
+            int j = i + 1;
+            if (j < argc && path_ends_with_leaf(argv[j], bin_leaf)) {
+                exe_override = argv[j++];
+            }
+            for (; j < argc && app_argc + 1 < 48; ++j) {
                 app_argv_buf[app_argc++] = argv[j];
             }
             break;
@@ -163,6 +333,7 @@ int main(int argc, char **argv) {
 
     char exe_path[PATH_MAX], launcher_src[PATH_MAX], data_dir[PATH_MAX];
     char hot_pages_path[PATH_MAX], log_fifo_path[PATH_MAX], log_file_path[PATH_MAX];
+    char allowlist_buf[PATH_MAX];
     char exe_rel[NAME_MAX + 8], launcher_rel[NAME_MAX + 8], log_leaf[NAME_MAX + 8];
     if (snprintf(exe_rel, sizeof(exe_rel), "app/%s", bin_leaf) >= (int)sizeof(exe_rel) ||
         snprintf(launcher_rel, sizeof(launcher_rel), "app/%s", launcher_leaf) >= (int)sizeof(launcher_rel) ||
@@ -179,6 +350,14 @@ int main(int argc, char **argv) {
 
     maybe_reexec_if_cached_launcher_stale(launcher_src, argv);
 
+    if (detached) {
+        (void)daemonize_detached();
+    }
+
+    /* Best-effort ensure shared resident `kindled` daemon is running so
+     * hardware snapshots & framebuffer polarity guards are immediately warm. */
+    kindled_ensure_running(getenv("KINDLED_SOCKET"), "/var/local/kindle-shared/bin/kindled");
+
     /* Probe canonical `device-profile` file under data_dir (falling back to app_dir). */
     char profile_buf[64];
     if (!profile) {
@@ -189,8 +368,48 @@ int main(int argc, char **argv) {
         } else if (resolve_path(p2, sizeof(p2), NULL, app_dir, "device-profile") &&
                    read_profile_file(p2, profile_buf, sizeof(profile_buf))) {
             profile = profile_buf;
+        } else {
+            profile = APP_DEFAULT_PROFILE;
         }
     }
+
+    /* Optional allowlist file in data_dir. */
+    if (!allowlist && resolve_path(allowlist_buf, sizeof(allowlist_buf), NULL, data_dir, "device-allowlist")) {
+        if (is_regular_no_symlink(allowlist_buf)) {
+            allowlist = allowlist_buf;
+        } else if (APP_REQUIRE_ALLOWLIST) {
+            fprintf(stderr, "%s-launcher: missing required %s\n", app_id, allowlist_buf);
+            return 1;
+        }
+    }
+
+    /* Warm app SQLite hot prefixes concurrently with binary mirroring. */
+#ifdef APP_SQLITE_PREFETCH_1
+    prefetch_optional_sqlite(data_dir, APP_SQLITE_PREFETCH_1);
+#endif
+#ifdef APP_SQLITE_PREFETCH_2
+    prefetch_optional_sqlite(data_dir, APP_SQLITE_PREFETCH_2);
+#endif
+
+    struct generic_catalog_hook catalog;
+    memset(&catalog, 0, sizeof(catalog));
+#ifdef APP_CATALOG_ENV_VAR
+    {
+        const char *ch = getenv(APP_CATALOG_ENV_VAR);
+        if (ch && ch[0] == '/') {
+            (void)snprintf(catalog.helper_path, sizeof(catalog.helper_path), "%s", ch);
+            catalog.pending = true;
+        }
+    }
+#endif
+
+    /* Default child arguments if none were supplied via CLI. */
+    if (app_argc == 0) {
+        app_argv_buf[app_argc++] = (char *)"--kindle";
+        app_argv_buf[app_argc++] = (char *)"--data-dir";
+        app_argv_buf[app_argc++] = data_dir;
+    }
+    app_argv_buf[app_argc] = NULL;
 
     struct kindle_sup_mirror_file mirror_files[2] = {
         { .src_path = exe_path, .dst_leaf = bin_leaf, .mode = 0755, .required = true },
@@ -208,15 +427,17 @@ int main(int argc, char **argv) {
     struct kindle_supervisor_config cfg;
     kindle_supervisor_config_init(&cfg);
     cfg.app_id = app_id;
+    cfg.lock_dir = lock_dir;
     cfg.exe_path = exe_path;
     cfg.data_dir = data_dir;
     cfg.device_profile = profile;
     cfg.allowlist_path = allowlist;
+    cfg.prettyversion_path = prettyversion;
     cfg.cache_dir = cache_dir;
     cfg.cache_exe_leaf = bin_leaf;
     cfg.mirror_files = mirror_files;
     cfg.mirror_file_count = 2;
-    cfg.mirror_min_free_bytes = 16U * 1024U * 1024U;
+    cfg.mirror_min_free_bytes = APP_MIN_FREE_BYTES;
     cfg.prefetch_plan = &prefetch_plan;
     cfg.manage_statusbar = true;
     cfg.cover_sleep_enabled = cover_sleep;
@@ -225,9 +446,13 @@ int main(int argc, char **argv) {
     cfg.log_fifo_path = log_fifo_path;
     cfg.log_file_path = log_file_path;
     cfg.log_max_bytes = log_max_bytes;
-    if (app_argc > 0) {
-        app_argv_buf[app_argc] = NULL;
-        cfg.app_argv = app_argv_buf;
+    cfg.app_argv = app_argv_buf;
+    if (catalog.pending) {
+        cfg.on_before_release_display = generic_on_release_hook;
+        cfg.user_data = &catalog;
     }
-    return kindle_supervisor_run(&cfg);
+
+    int rc = kindle_supervisor_run(&cfg);
+    finish_catalog_notification(&catalog);
+    return rc;
 }

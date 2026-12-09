@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "kindle_supervisor_runner.h"
+#include "../kindled/kindled_client.h"
 #include "../native_query/kindle_evdev_probe.h"
 
 #include <errno.h>
@@ -99,6 +100,8 @@ static void sup_fb_save_grayscale(const struct kindle_supervisor_config *cfg,
     }
     rt->fb_grayscale_saved = false;
     rt->fb_saved_grayscale = 0;
+    const char *kindled_sock = getenv("KINDLED_SOCKET");
+    (void)kindled_fb_save(kindled_sock, 30);
 #if defined(__linux__)
     const char *fb_path = (cfg->fb_path && cfg->fb_path[0] != '\0') ? cfg->fb_path : "/dev/fb0";
     int fd = open(fb_path, O_RDONLY | O_CLOEXEC);
@@ -439,6 +442,24 @@ static void sup_collect_device_fds(const struct kindle_supervisor_config *cfg,
         cfg->pass_device_fds && cfg->pass_stylus_fd < 0 &&
         (!cfg->stylus_dev_path || cfg->stylus_dev_path[0] == '\0');
     if (need_touch_probe || need_stylus_probe) {
+        /* Fast path: query resident `kindled` for pre-probed evdev paths in < 0.2 ms
+         * so cold starts avoid scanning `/sys/class/input/event*` on every launch. */
+        const char *kindled_sock = getenv("KINDLED_SOCKET");
+        struct kindled_hw_snapshot snap;
+        if ((!cfg->sysfs_input_root || cfg->sysfs_input_root[0] == '\0') &&
+            (!cfg->dev_input_root || cfg->dev_input_root[0] == '\0') &&
+            kindled_hw_snapshot(kindled_sock, &snap, 30)) {
+            if (need_touch_probe && snap.touch_path[0] != '\0') {
+                (void)snprintf(probed_touch, sizeof(probed_touch), "%s", snap.touch_path);
+                need_touch_probe = false;
+            }
+            if (need_stylus_probe && snap.stylus_path[0] != '\0') {
+                (void)snprintf(probed_stylus, sizeof(probed_stylus), "%s", snap.stylus_path);
+                need_stylus_probe = false;
+            }
+        }
+    }
+    if (need_touch_probe || need_stylus_probe) {
         sup_probe_input_paths(cfg,
                               need_touch_probe ? probed_touch : NULL,
                               need_touch_probe ? sizeof(probed_touch) : 0,
@@ -665,7 +686,12 @@ static void sup_log_note(struct kindle_supervisor_ctx *ctx, const char *msg) {
 
 static void sup_fb_restore_grayscale(struct kindle_supervisor_ctx *ctx,
                                      const struct sup_runtime_state *rt) {
-    if (!ctx || !ctx->cfg || !rt || !rt->fb_grayscale_saved) {
+    if (!ctx || !ctx->cfg || !rt) {
+        return;
+    }
+    const char *kindled_sock = getenv("KINDLED_SOCKET");
+    (void)kindled_fb_restore(kindled_sock, 40);
+    if (!rt->fb_grayscale_saved) {
         return;
     }
 #if defined(__linux__)

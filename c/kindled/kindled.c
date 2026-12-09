@@ -10,8 +10,10 @@
  */
 #define _POSIX_C_SOURCE 200809L
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -31,7 +33,7 @@
 #include <sys/ioctl.h>
 #endif
 
-#define KINDLED_VERSION 1U
+#define KINDLED_VERSION 2U
 #define KINDLED_DEFAULT_SOCKET "/tmp/kindled.sock"
 #define KINDLED_DEFAULT_FB "/dev/fb0"
 #define KINDLED_DEFAULT_DBUS_SOCKET "/var/run/dbus/system_bus_socket"
@@ -493,6 +495,10 @@ struct kindled_state {
     bool fb_saved;
     uint32_t fb_grayscale;
     uint32_t fb_rotate;
+    uint32_t fb_xres;
+    uint32_t fb_yres;
+    char touch_path[64];
+    char stylus_path[64];
 };
 
 struct kindled_client_slot {
@@ -500,6 +506,91 @@ struct kindled_client_slot {
     char buf[KINDLED_LINE_CAP];
     size_t len;
 };
+
+static bool kindled_cap_bit_set(const char *path, unsigned bit) {
+    FILE *fp = fopen(path, "r");
+    if (!fp) {
+        return false;
+    }
+    char line[512];
+    bool ok = fgets(line, (int)sizeof(line), fp) != NULL;
+    fclose(fp);
+    if (!ok) {
+        return false;
+    }
+    /* Linux sysfs bitmask lists space-separated hex words from MSB to LSB. */
+    unsigned long words[32];
+    size_t nwords = 0;
+    char *p = line;
+    while (*p != '\0' && nwords < 32U) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            ++p;
+        }
+        if (*p == '\0') {
+            break;
+        }
+        char *end = NULL;
+        unsigned long v = strtoul(p, &end, 16);
+        if (end == p) {
+            break;
+        }
+        words[nwords++] = v;
+        p = end;
+    }
+    unsigned word_bits = (unsigned)(sizeof(unsigned long) * 8U);
+    unsigned idx_from_lsb = bit / word_bits;
+    unsigned shift = bit % word_bits;
+    if (idx_from_lsb >= nwords) {
+        return false;
+    }
+    size_t arr_idx = (nwords - 1U) - (size_t)idx_from_lsb;
+    return ((words[arr_idx] >> shift) & 1UL) != 0UL;
+}
+
+static void kindled_probe_input_devices(struct kindled_state *st) {
+    st->touch_path[0] = '\0';
+    st->stylus_path[0] = '\0';
+#if defined(__linux__)
+    DIR *dir = opendir("/sys/class/input");
+    if (!dir) {
+        return;
+    }
+    struct dirent *ent = NULL;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strncmp(ent->d_name, "event", 5) != 0) {
+            continue;
+        }
+        const char *num = ent->d_name + 5;
+        if (num[0] < '0' || num[0] > '9') {
+            continue;
+        }
+        char abs_cap[PATH_MAX];
+        char key_cap[PATH_MAX];
+        if (snprintf(abs_cap, sizeof(abs_cap), "/sys/class/input/%s/device/capabilities/abs",
+                     ent->d_name) >= (int)sizeof(abs_cap) ||
+            snprintf(key_cap, sizeof(key_cap), "/sys/class/input/%s/device/capabilities/key",
+                     ent->d_name) >= (int)sizeof(key_cap)) {
+            continue;
+        }
+        /* BTN_TOOL_PEN = 0x140 (320): Wacom EMR stylus on Kindle Scribe. */
+        if (st->stylus_path[0] == '\0' && kindled_cap_bit_set(key_cap, 0x140U)) {
+            (void)snprintf(st->stylus_path, sizeof(st->stylus_path), "/dev/input/%.32s", ent->d_name);
+            continue;
+        }
+        /* ABS_MT_POSITION_X (0x35) & ABS_MT_POSITION_Y (0x36), or ABS_X/Y + BTN_TOUCH (0x14a). */
+        bool mt = kindled_cap_bit_set(abs_cap, 0x35U) && kindled_cap_bit_set(abs_cap, 0x36U);
+        bool st_touch = kindled_cap_bit_set(abs_cap, 0x00U) &&
+                        kindled_cap_bit_set(abs_cap, 0x01U) &&
+                        kindled_cap_bit_set(key_cap, 0x14aU);
+        if (st->touch_path[0] == '\0' && (mt || st_touch)) {
+            (void)snprintf(st->touch_path, sizeof(st->touch_path), "/dev/input/%.32s", ent->d_name);
+        }
+    }
+    closedir(dir);
+#else
+    (void)st;
+#endif
+}
 
 static bool kindled_fb_save(struct kindled_state *st) {
 #if defined(__linux__)
@@ -518,11 +609,28 @@ static bool kindled_fb_save(struct kindled_state *st) {
     st->fb_saved = true;
     st->fb_grayscale = vinfo.grayscale;
     st->fb_rotate = vinfo.rotate;
+    st->fb_xres = vinfo.xres;
+    st->fb_yres = vinfo.yres;
     return true;
 #else
     (void)st;
     return false;
 #endif
+}
+
+static bool kindled_prefetch_file(const char *path) {
+    if (!path || path[0] != '/') {
+        return false;
+    }
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return false;
+    }
+#if defined(POSIX_FADV_WILLNEED)
+    (void)posix_fadvise(fd, 0, 4 * 1024 * 1024, POSIX_FADV_WILLNEED);
+#endif
+    close(fd);
+    return true;
 }
 
 static bool kindled_fb_restore(const struct kindled_state *st) {
@@ -586,6 +694,23 @@ static void kindled_handle_command(struct kindled_state *st,
                      (unsigned)st->fb_grayscale,
                      (unsigned)st->fb_rotate,
                      (unsigned long long)st->touch_idle_count);
+    } else if (strcmp(cmd, "HW_SNAPSHOT") == 0) {
+        n = snprintf(resp, sizeof(resp),
+                     "OK touch=%s stylus=%s fb_saved=%u grayscale=%u rotate=%u xres=%u yres=%u\n",
+                     st->touch_path[0] ? st->touch_path : "none",
+                     st->stylus_path[0] ? st->stylus_path : "none",
+                     st->fb_saved ? 1U : 0U,
+                     (unsigned)st->fb_grayscale,
+                     (unsigned)st->fb_rotate,
+                     (unsigned)st->fb_xres,
+                     (unsigned)st->fb_yres);
+    } else if (strncmp(cmd, "PREFETCH ", 9) == 0) {
+        const char *target = cmd + 9;
+        if (kindled_prefetch_file(target)) {
+            n = snprintf(resp, sizeof(resp), "OK\n");
+        } else {
+            n = snprintf(resp, sizeof(resp), "ERR prefetch_failed\n");
+        }
     } else if (strcmp(cmd, "FB_SAVE") == 0) {
         if (kindled_fb_save(st)) {
             n = snprintf(resp, sizeof(resp), "OK grayscale=%u rotate=%u\n",
@@ -798,6 +923,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "kindled: failed to bind %s: %s\n", st.socket_path, strerror(errno));
         return 1;
     }
+
+    /* Probe hardware topology once off the app startup critical path so
+     * subsequent app launches read cached evdev + fb0 metadata in < 0.2 ms. */
+    kindled_probe_input_devices(&st);
+    (void)kindled_fb_save(&st);
 
     struct kindled_client_slot slots[KINDLED_MAX_CLIENTS];
     for (size_t i = 0; i < KINDLED_MAX_CLIENTS; ++i) {

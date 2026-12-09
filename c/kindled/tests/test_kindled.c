@@ -77,12 +77,23 @@ int main(int argc, char **argv) {
     if (!kindled_status(sock_path, status_buf, sizeof(status_buf), 500)) {
         return fail("STATUS failed", pid, sock_path);
     }
-    if (!strstr(status_buf, "version=1") ||
+    if (!strstr(status_buf, "version=2") ||
         !strstr(status_buf, "uptime_ms=") ||
         !strstr(status_buf, "clients=") ||
         !strstr(status_buf, "fb_saved=0")) {
         fprintf(stderr, "unexpected STATUS: %s\n", status_buf);
         return fail("STATUS missing expected fields", pid, sock_path);
+    }
+
+    /* Verify HW_SNAPSHOT and PREFETCH commands. */
+    struct kindled_hw_snapshot snap;
+    if (!kindled_hw_snapshot(sock_path, &snap, 500)) {
+        return fail("HW_SNAPSHOT failed", pid, sock_path);
+    }
+    char pf_resp[128];
+    if (!kindled_request(sock_path, "PREFETCH /etc/hosts", pf_resp, sizeof(pf_resp), 500) ||
+        strcmp(pf_resp, "OK") != 0) {
+        return fail("PREFETCH /etc/hosts failed", pid, sock_path);
     }
 
     /* Exercise persistent connection with multiple sequential requests. */

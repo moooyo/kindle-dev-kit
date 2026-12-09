@@ -54,6 +54,7 @@ COMMON_LAUNCHER_INCLUDES = (
     "c/dbus_lipc",
     "c/native_query",
     "c/launcher",
+    "c/kindled",
 )
 
 
@@ -79,6 +80,7 @@ class LauncherSpec:
     sources: tuple[str, ...]
     cpu: str
     cflags: tuple[str, ...]
+    defines: tuple[tuple[str, str], ...]
     out_leaf: str
     out_subdir: str
 
@@ -246,6 +248,19 @@ def load_app_manifest(manifest_path: Path) -> AppManifest:
     launcher_raw = raw.get("launcher", {})
     if not isinstance(launcher_raw, dict):
         raise ValueError(f"{manifest_path}: [launcher] must be a table")
+    defines_raw = launcher_raw.get("defines", {})
+    if not isinstance(defines_raw, dict):
+        raise ValueError(f"{manifest_path}: [launcher.defines] must be a table")
+    launcher_defines: list[tuple[str, str]] = []
+    for k, v in sorted(defines_raw.items()):
+        if isinstance(v, bool):
+            launcher_defines.append((str(k), "1" if v else "0"))
+        elif isinstance(v, int):
+            launcher_defines.append((str(k), str(v)))
+        elif isinstance(v, str):
+            launcher_defines.append((str(k), json.dumps(v)))
+        else:
+            raise ValueError(f"{manifest_path}: launcher.defines.{k} must be str, int, or bool")
     launcher_spec = LauncherSpec(
         sources=_req_str_list(launcher_raw, "sources", manifest_path),
         cpu=str(launcher_raw.get("cpu", "cortex_a7")).strip(),
@@ -255,6 +270,7 @@ def load_app_manifest(manifest_path: Path) -> AppManifest:
             manifest_path,
             default=["-Os", "-s", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"],
         ),
+        defines=tuple(launcher_defines),
         out_leaf=str(launcher_raw.get("out_leaf", f"{app_id}-launcher")).strip(),
         out_subdir=str(launcher_raw.get("out_subdir", "")).strip(),
     )
@@ -512,6 +528,8 @@ def compile_generic_launcher(
             f'-DAPP_BIN_LEAF="{manifest.bin_name}"',
             f'-DAPP_LAUNCHER_LEAF="{manifest.launcher.out_leaf}"',
         ]
+        for dk, dv in manifest.launcher.defines:
+            defines.append(f"-D{dk}={dv}")
     cmd = [
         zig,
         "cc",
