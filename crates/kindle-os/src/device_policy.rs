@@ -9,14 +9,21 @@
 //! - explicit user network demand releases the lease and waits for a fresh
 //!   connected observation taken after the request.
 
+use std::cell::RefCell;
 use std::fmt;
-use std::io;
+use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::dbus_powerd::{
+    DbusLipcClient, LIPC_DEFAULT_PATH, LIPC_MAX_STRING_BYTES, system_bus_socket_path,
+};
 use crate::system::bounded_command;
 
 pub const DEFAULT_OBSERVATION_INTERVAL: Duration = Duration::from_secs(10);
@@ -25,6 +32,24 @@ pub const WIFI_SERVICE: &str = "com.lab126.wifid";
 pub const COMMAND_SERVICE: &str = "com.lab126.cmd";
 pub const POWERD_SERVICE: &str = "com.lab126.powerd";
 const NATIVE_COMMAND_TIMEOUT: Duration = Duration::from_millis(2000);
+const DBUS_MAX_SASL_LINE_BYTES: usize = 512;
+const DBUS_MAX_FRAME_BYTES: usize = 65_536;
+
+const DBUS_SERVICE: &str = "org.freedesktop.DBus";
+const DBUS_PATH: &str = "/org/freedesktop/DBus";
+const DBUS_INTERFACE: &str = "org.freedesktop.DBus";
+
+const MSG_METHOD_CALL: u8 = 1;
+const MSG_METHOD_RETURN: u8 = 2;
+const MSG_SIGNAL: u8 = 4;
+
+const FIELD_PATH: u8 = 1;
+const FIELD_INTERFACE: u8 = 2;
+const FIELD_MEMBER: u8 = 3;
+const FIELD_ERROR_NAME: u8 = 4;
+const FIELD_REPLY_SERIAL: u8 = 5;
+const FIELD_DESTINATION: u8 = 6;
+const FIELD_SIGNATURE: u8 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DevicePolicyError(String);
@@ -81,23 +106,820 @@ pub trait DeviceServices {
     fn write(&mut self, service: &str, property: &str, value: bool) -> DevicePolicyResult<()>;
 }
 
-/// Native LIPC transport backed by `lipc-get-prop` / `lipc-set-prop` with a
-/// bounded timeout.
+/// Native LIPC transport that queries/updates `com.lab126.powerd`,
+/// `com.lab126.wifid`, and `com.lab126.cmd` directly over the system D-Bus Unix
+/// socket first, falling back to `lipc-get-prop` / `lipc-set-prop` subprocesses
+/// only when native D-Bus is unavailable.
 #[derive(Debug, Default)]
 pub struct NativeDeviceServices;
 
 impl DeviceServices for NativeDeviceServices {
     fn read(&mut self, service: &str, property: &str) -> DevicePolicyResult<String> {
+        if let Ok(value) = dbus_read_property_cached(service, property, NATIVE_COMMAND_TIMEOUT) {
+            return Ok(value);
+        }
         native_command("lipc-get-prop", &[service, property])
     }
 
     fn write(&mut self, service: &str, property: &str, value: bool) -> DevicePolicyResult<()> {
+        let int_val = i32::from(value);
+        if dbus_write_int_property_cached(service, property, int_val, NATIVE_COMMAND_TIMEOUT)
+            .is_ok()
+        {
+            return Ok(());
+        }
         native_command(
             "lipc-set-prop",
             &["-i", service, property, if value { "1" } else { "0" }],
         )
         .map(|_| ())
     }
+}
+
+/// Direct D-Bus LIPC [`DeviceServices`] backend targeting a specific Unix
+/// socket path (or the resolved system bus when `None`), with persistent
+/// connection reuse and transparent reconnect on EOF.
+#[derive(Debug)]
+pub struct DbusDeviceServices {
+    socket_path: Option<PathBuf>,
+    timeout: Duration,
+    conn: Option<PolicyDbusConn>,
+}
+
+impl DbusDeviceServices {
+    pub fn new(socket_path: Option<PathBuf>, timeout: Duration) -> Self {
+        Self {
+            socket_path,
+            timeout,
+            conn: None,
+        }
+    }
+
+    fn with_conn<T>(
+        &mut self,
+        f: impl Fn(&mut PolicyDbusConn, Instant) -> io::Result<T>,
+    ) -> DevicePolicyResult<T> {
+        let deadline = Instant::now() + self.timeout;
+        if let Some(conn) = self.conn.as_mut() {
+            match f(conn, deadline) {
+                Ok(v) => return Ok(v),
+                Err(_) => self.conn = None,
+            }
+        }
+        let mut conn = PolicyDbusConn::connect(self.socket_path.as_deref(), deadline)?;
+        let res = f(&mut conn, deadline);
+        if res.is_ok() {
+            self.conn = Some(conn);
+        }
+        res.map_err(DevicePolicyError::from)
+    }
+}
+
+impl DeviceServices for DbusDeviceServices {
+    fn read(&mut self, service: &str, property: &str) -> DevicePolicyResult<String> {
+        self.with_conn(|conn, deadline| conn.read_property(service, property, deadline))
+    }
+
+    fn write(&mut self, service: &str, property: &str, value: bool) -> DevicePolicyResult<()> {
+        let int_val = i32::from(value);
+        self.with_conn(|conn, deadline| conn.set_int_property(service, property, int_val, deadline))
+    }
+}
+
+thread_local! {
+    static POLICY_DBUS_CONN: RefCell<Option<PolicyDbusConn>> = const { RefCell::new(None) };
+}
+
+fn is_string_property(property: &str) -> bool {
+    matches!(property, "cmState")
+}
+
+fn dbus_read_property_cached(
+    service: &str,
+    property: &str,
+    timeout: Duration,
+) -> io::Result<String> {
+    let deadline = Instant::now() + timeout;
+    // Fast-path for string properties using the shared `dbus_powerd::DbusLipcClient`
+    // if no persistent policy connection is open yet, or reuse our persistent socket.
+    POLICY_DBUS_CONN.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(conn) = guard.as_mut() {
+            match conn.read_property(service, property, deadline) {
+                Ok(val) => return Ok(val),
+                Err(_) => *guard = None,
+            }
+        }
+        if is_string_property(property) {
+            if let Ok(mut client) = DbusLipcClient::connect_deadline(None, deadline) {
+                if let Ok(val) = client.get_lipc_string_property(service, property, timeout) {
+                    return Ok(val);
+                }
+            }
+        }
+        let mut conn = PolicyDbusConn::connect(None, deadline)?;
+        let res = conn.read_property(service, property, deadline);
+        if res.is_ok() {
+            *guard = Some(conn);
+        }
+        res
+    })
+}
+
+fn dbus_write_int_property_cached(
+    service: &str,
+    property: &str,
+    value: i32,
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    POLICY_DBUS_CONN.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if let Some(conn) = guard.as_mut() {
+            match conn.set_int_property(service, property, value, deadline) {
+                Ok(()) => return Ok(()),
+                Err(_) => *guard = None,
+            }
+        }
+        let mut conn = PolicyDbusConn::connect(None, deadline)?;
+        let res = conn.set_int_property(service, property, value, deadline);
+        if res.is_ok() {
+            *guard = Some(conn);
+        }
+        res
+    })
+}
+
+#[derive(Debug)]
+struct PolicyDbusConn {
+    stream: UnixStream,
+    read_buf: Vec<u8>,
+    next_serial: u32,
+}
+
+impl PolicyDbusConn {
+    fn connect(socket_path: Option<&Path>, deadline: Instant) -> io::Result<Self> {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "D-Bus connection deadline expired",
+            ));
+        }
+        let path = match socket_path {
+            Some(p) => p.to_path_buf(),
+            None => system_bus_socket_path()?,
+        };
+        let stream = UnixStream::connect(&path)?;
+        stream.set_nonblocking(true)?;
+        let mut conn = Self {
+            stream,
+            read_buf: Vec::with_capacity(1024),
+            next_serial: 1,
+        };
+        conn.sasl_auth_external(deadline)?;
+        conn.call_hello(deadline)?;
+        Ok(conn)
+    }
+
+    fn alloc_serial(&mut self) -> io::Result<u32> {
+        let s = self.next_serial;
+        self.next_serial = s.checked_add(1).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "D-Bus serial overflow")
+        })?;
+        Ok(s)
+    }
+
+    fn sasl_auth_external(&mut self, deadline: Instant) -> io::Result<()> {
+        // SAFETY: `geteuid` has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let uid_str = uid.to_string();
+        let mut hex_uid = String::with_capacity(uid_str.len() * 2);
+        for b in uid_str.as_bytes() {
+            hex_uid.push_str(&format!("{b:02x}"));
+        }
+        let req = format!("\0AUTH EXTERNAL {hex_uid}\r\n");
+        self.write_all_until(req.as_bytes(), deadline)?;
+        let line = self.read_sasl_line_until(deadline)?;
+        let Some(guid) = line.strip_prefix(b"OK ") else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "D-Bus SASL EXTERNAL rejected",
+            ));
+        };
+        if guid.is_empty() || !guid.iter().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "D-Bus SASL OK line has invalid GUID",
+            ));
+        }
+        self.write_all_until(b"BEGIN\r\n", deadline)
+    }
+
+    fn call_hello(&mut self, deadline: Instant) -> io::Result<()> {
+        let serial = self.alloc_serial()?;
+        let msg = dbus_build_call(
+            serial,
+            DBUS_PATH,
+            DBUS_INTERFACE,
+            "Hello",
+            DBUS_SERVICE,
+            None,
+        );
+        self.write_all_until(&msg, deadline)?;
+        let frame = self.wait_reply(serial, deadline)?;
+        if frame.msg_type == MSG_METHOD_RETURN {
+            return Ok(());
+        }
+        Err(io::Error::other(format!(
+            "D-Bus Hello rejected (error={})",
+            frame.error_name
+        )))
+    }
+
+    fn read_property(
+        &mut self,
+        service: &str,
+        property: &str,
+        deadline: Instant,
+    ) -> io::Result<String> {
+        if is_string_property(property) {
+            match self.get_string_property(service, property, deadline) {
+                Ok(val) => Ok(val),
+                Err(first_err) => self
+                    .get_int_property(service, property, deadline)
+                    .map(|v| v.to_string())
+                    .map_err(|_| first_err),
+            }
+        } else {
+            match self.get_int_property(service, property, deadline) {
+                Ok(val) => Ok(val.to_string()),
+                Err(first_err) => self
+                    .get_string_property(service, property, deadline)
+                    .map_err(|_| first_err),
+            }
+        }
+    }
+
+    fn get_int_property(
+        &mut self,
+        service: &str,
+        property: &str,
+        deadline: Instant,
+    ) -> io::Result<i32> {
+        let serial = self.alloc_serial()?;
+        let member = format!("get{property}Int");
+        let msg = dbus_build_call(serial, LIPC_DEFAULT_PATH, service, &member, service, None);
+        self.write_all_until(&msg, deadline)?;
+        let frame = self.wait_reply(serial, deadline)?;
+        if frame.msg_type != MSG_METHOD_RETURN {
+            return Err(io::Error::other(format!(
+                "LIPC {service}.{property} getInt error: {}",
+                frame.error_name
+            )));
+        }
+        if (frame.body_sig == "ui" || frame.body_sig == "ii") && frame.body.len() >= 8 {
+            let status = dbus_read_u32(&frame.body[0..4], frame.big_endian);
+            if status != 0 {
+                return Err(io::Error::other(format!(
+                    "LIPC {service}.{property} getInt status {status}"
+                )));
+            }
+            let val = dbus_read_u32(&frame.body[4..8], frame.big_endian) as i32;
+            return Ok(val);
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed LIPC getInt reply",
+        ))
+    }
+
+    fn get_string_property(
+        &mut self,
+        service: &str,
+        property: &str,
+        deadline: Instant,
+    ) -> io::Result<String> {
+        let serial = self.alloc_serial()?;
+        let member = format!("get{property}Str");
+        let msg = dbus_build_call(serial, LIPC_DEFAULT_PATH, service, &member, service, None);
+        self.write_all_until(&msg, deadline)?;
+        let frame = self.wait_reply(serial, deadline)?;
+        if frame.msg_type != MSG_METHOD_RETURN {
+            return Err(io::Error::other(format!(
+                "LIPC {service}.{property} getStr error: {}",
+                frame.error_name
+            )));
+        }
+        dbus_decode_lipc_string_reply(&frame, LIPC_MAX_STRING_BYTES)
+    }
+
+    fn set_int_property(
+        &mut self,
+        service: &str,
+        property: &str,
+        value: i32,
+        deadline: Instant,
+    ) -> io::Result<()> {
+        let serial = self.alloc_serial()?;
+        let member = format!("set{property}Int");
+        let msg = dbus_build_call(
+            serial,
+            LIPC_DEFAULT_PATH,
+            service,
+            &member,
+            service,
+            Some(value),
+        );
+        self.write_all_until(&msg, deadline)?;
+        let frame = self.wait_reply(serial, deadline)?;
+        if frame.msg_type != MSG_METHOD_RETURN {
+            return Err(io::Error::other(format!(
+                "LIPC {service}.{property} setInt error: {}",
+                frame.error_name
+            )));
+        }
+        if (frame.body_sig == "u" || frame.body_sig == "i") && frame.body.len() >= 4 {
+            let status = dbus_read_u32(&frame.body[0..4], frame.big_endian);
+            if status == 0 {
+                return Ok(());
+            }
+            return Err(io::Error::other(format!(
+                "LIPC {service}.{property} setInt status {status}"
+            )));
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed LIPC setInt reply",
+        ))
+    }
+
+    fn wait_reply(&mut self, serial: u32, deadline: Instant) -> io::Result<PolicyDbusFrame> {
+        loop {
+            let frame = self.read_frame_until(deadline)?;
+            if frame.msg_type == MSG_SIGNAL {
+                continue;
+            }
+            if frame.reply_serial == Some(serial) {
+                return Ok(frame);
+            }
+        }
+    }
+
+    fn write_all_until(&mut self, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+        while !bytes.is_empty() {
+            match self.stream.write(bytes) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "D-Bus socket closed during write",
+                    ));
+                }
+                Ok(n) => bytes = &bytes[n..],
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    dbus_poll_single(self.stream.as_raw_fd(), libc::POLLOUT, deadline)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_sasl_line_until(&mut self, deadline: Instant) -> io::Result<Vec<u8>> {
+        let mut chunk = [0u8; 256];
+        loop {
+            if let Some(pos) = self.read_buf.windows(2).position(|w| w == b"\r\n") {
+                if pos > DBUS_MAX_SASL_LINE_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "D-Bus SASL line exceeded bounds",
+                    ));
+                }
+                let line = self.read_buf[..pos].to_vec();
+                self.read_buf.drain(..pos + 2);
+                return Ok(line);
+            }
+            if self.read_buf.len() > DBUS_MAX_SASL_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "D-Bus SASL line exceeded bounds",
+                ));
+            }
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "D-Bus peer closed during SASL auth",
+                    ));
+                }
+                Ok(n) => self.read_buf.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    dbus_poll_single(self.stream.as_raw_fd(), libc::POLLIN, deadline)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn read_frame_until(&mut self, deadline: Instant) -> io::Result<PolicyDbusFrame> {
+        let mut chunk = [0u8; 4096];
+        loop {
+            if let Some(frame) = dbus_try_decode_frame(&mut self.read_buf)? {
+                return Ok(frame);
+            }
+            match self.stream.read(&mut chunk) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "D-Bus peer closed connection",
+                    ));
+                }
+                Ok(n) => {
+                    if self.read_buf.len().saturating_add(n) > DBUS_MAX_FRAME_BYTES * 2 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "D-Bus receive buffer exceeded bounds",
+                        ));
+                    }
+                    self.read_buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    dbus_poll_single(self.stream.as_raw_fd(), libc::POLLIN, deadline)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+struct PolicyDbusFrame {
+    big_endian: bool,
+    msg_type: u8,
+    reply_serial: Option<u32>,
+    error_name: String,
+    body_sig: String,
+    body: Vec<u8>,
+}
+
+fn dbus_poll_single(fd: RawFd, events: libc::c_short, deadline: Instant) -> io::Result<()> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "D-Bus deadline expired",
+            ));
+        }
+        let wait_ms = (deadline - now)
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is valid stack storage for a live file descriptor.
+        let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "D-Bus deadline expired",
+            ));
+        }
+        if pfd.revents & libc::POLLNVAL != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "D-Bus file descriptor became invalid",
+            ));
+        }
+        return Ok(());
+    }
+}
+
+fn dbus_read_u32(bytes: &[u8], big_endian: bool) -> u32 {
+    let arr: [u8; 4] = bytes.try_into().expect("4 bytes");
+    if big_endian {
+        u32::from_be_bytes(arr)
+    } else {
+        u32::from_le_bytes(arr)
+    }
+}
+
+fn dbus_align_up(value: usize, align: usize) -> usize {
+    (value + (align - 1)) & !(align - 1)
+}
+
+fn dbus_align_vec(buf: &mut Vec<u8>, align: usize) {
+    let rem = buf.len() % align;
+    if rem != 0 {
+        buf.resize(buf.len() + (align - rem), 0);
+    }
+}
+
+fn dbus_push_str(buf: &mut Vec<u8>, s: &str) {
+    dbus_align_vec(buf, 4);
+    buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+    buf.push(0);
+}
+
+fn dbus_push_header_str(fields: &mut Vec<u8>, code: u8, sig: u8, value: &str) {
+    dbus_align_vec(fields, 8);
+    fields.push(code);
+    fields.push(1);
+    fields.push(sig);
+    fields.push(0);
+    dbus_push_str(fields, value);
+}
+
+fn dbus_push_header_sig(fields: &mut Vec<u8>, code: u8, sig_val: &str) {
+    dbus_align_vec(fields, 8);
+    fields.push(code);
+    fields.push(1);
+    fields.push(b'g');
+    fields.push(0);
+    fields.push(sig_val.len() as u8);
+    fields.extend_from_slice(sig_val.as_bytes());
+    fields.push(0);
+}
+
+fn dbus_build_call(
+    serial: u32,
+    path: &str,
+    interface: &str,
+    member: &str,
+    destination: &str,
+    i32_arg: Option<i32>,
+) -> Vec<u8> {
+    let mut fields = Vec::with_capacity(128);
+    dbus_push_header_str(&mut fields, FIELD_PATH, b'o', path);
+    dbus_push_header_str(&mut fields, FIELD_INTERFACE, b's', interface);
+    dbus_push_header_str(&mut fields, FIELD_MEMBER, b's', member);
+    dbus_push_header_str(&mut fields, FIELD_DESTINATION, b's', destination);
+
+    let mut body = Vec::new();
+    if let Some(arg) = i32_arg {
+        dbus_push_header_sig(&mut fields, FIELD_SIGNATURE, "i");
+        body.extend_from_slice(&arg.to_le_bytes());
+    }
+
+    let mut msg = Vec::with_capacity(16 + fields.len() + 8 + body.len());
+    msg.push(b'l');
+    msg.push(MSG_METHOD_CALL);
+    msg.push(0);
+    msg.push(1);
+    msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&serial.to_le_bytes());
+    msg.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+    msg.extend_from_slice(&fields);
+    dbus_align_vec(&mut msg, 8);
+    msg.extend_from_slice(&body);
+    msg
+}
+
+fn dbus_decode_lipc_string_reply(frame: &PolicyDbusFrame, max_len: usize) -> io::Result<String> {
+    let offset = if frame.body_sig == "s" {
+        0usize
+    } else {
+        if frame.body.len() < 8 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated LIPC string reply body",
+            ));
+        }
+        let status = dbus_read_u32(&frame.body[0..4], frame.big_endian);
+        if status != 0 {
+            return Err(io::Error::other(format!(
+                "LIPC string query rejected with status {status}"
+            )));
+        }
+        4usize
+    };
+    if offset + 4 > frame.body.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated LIPC string length",
+        ));
+    }
+    let slen = dbus_read_u32(&frame.body[offset..offset + 4], frame.big_endian) as usize;
+    if slen > max_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LIPC string value exceeded bounds",
+        ));
+    }
+    let start = offset + 4;
+    let end = start
+        .checked_add(slen)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "LIPC string overflow"))?;
+    if end + 1 > frame.body.len() || frame.body[end] != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed LIPC string framing",
+        ));
+    }
+    let raw = &frame.body[start..end];
+    if raw.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "LIPC string contains NUL",
+        ));
+    }
+    std::str::from_utf8(raw)
+        .map(str::to_owned)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn dbus_try_decode_frame(buf: &mut Vec<u8>) -> io::Result<Option<PolicyDbusFrame>> {
+    if buf.len() < 16 {
+        return Ok(None);
+    }
+    let big_endian = match buf[0] {
+        b'l' => false,
+        b'B' => true,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid D-Bus endian marker",
+            ));
+        }
+    };
+    let msg_type = buf[1];
+    if !(1..=4).contains(&msg_type) || buf[3] != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid D-Bus frame header",
+        ));
+    }
+    let body_len = dbus_read_u32(&buf[4..8], big_endian) as usize;
+    let fields_len = dbus_read_u32(&buf[12..16], big_endian) as usize;
+    let fields_end = 16usize
+        .checked_add(fields_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "D-Bus header overflow"))?;
+    let header_total = dbus_align_up(fields_end, 8);
+    let total_len = header_total
+        .checked_add(body_len)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "D-Bus length overflow"))?;
+    if total_len > DBUS_MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "D-Bus frame exceeds 64 KiB cap",
+        ));
+    }
+    if buf.len() < total_len {
+        return Ok(None);
+    }
+
+    let mut out = PolicyDbusFrame {
+        big_endian,
+        msg_type,
+        reply_serial: None,
+        error_name: String::new(),
+        body_sig: String::new(),
+        body: Vec::new(),
+    };
+    let fields = &buf[16..fields_end];
+    let mut pos = 0usize;
+    while pos < fields.len() {
+        pos = (pos + 7) & !7;
+        if pos >= fields.len() {
+            break;
+        }
+        if pos + 2 > fields.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated D-Bus field",
+            ));
+        }
+        let code = fields[pos];
+        let sig_len = fields[pos + 1] as usize;
+        pos += 2;
+        if pos + sig_len + 1 > fields.len() || fields[pos + sig_len] != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated D-Bus signature",
+            ));
+        }
+        let sig = &fields[pos..pos + sig_len];
+        pos += sig_len + 1;
+        match sig {
+            b"s" | b"o" => {
+                pos = (pos + 3) & !3;
+                if pos + 4 > fields.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated D-Bus string len",
+                    ));
+                }
+                let slen = dbus_read_u32(&fields[pos..pos + 4], big_endian) as usize;
+                pos += 4;
+                if pos + slen + 1 > fields.len() || fields[pos + slen] != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated D-Bus string",
+                    ));
+                }
+                if code == FIELD_ERROR_NAME {
+                    out.error_name = String::from_utf8_lossy(&fields[pos..pos + slen]).into_owned();
+                }
+                pos += slen + 1;
+            }
+            b"g" => {
+                if pos >= fields.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated D-Bus g len",
+                    ));
+                }
+                let slen = fields[pos] as usize;
+                if pos + 1 + slen + 1 > fields.len() || fields[pos + 1 + slen] != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated D-Bus g",
+                    ));
+                }
+                if code == FIELD_SIGNATURE {
+                    out.body_sig =
+                        String::from_utf8_lossy(&fields[pos + 1..pos + 1 + slen]).into_owned();
+                }
+                pos += 1 + slen + 1;
+            }
+            b"u" => {
+                pos = (pos + 3) & !3;
+                if pos + 4 > fields.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated D-Bus u32",
+                    ));
+                }
+                let val = dbus_read_u32(&fields[pos..pos + 4], big_endian);
+                pos += 4;
+                if code == FIELD_REPLY_SERIAL {
+                    out.reply_serial = Some(val);
+                }
+            }
+            b"y" => {
+                if pos + 1 > fields.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated D-Bus byte",
+                    ));
+                }
+                pos += 1;
+            }
+            b"b" | b"i" | b"h" => {
+                pos = (pos + 3) & !3;
+                if pos + 4 > fields.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated D-Bus 32-bit field",
+                    ));
+                }
+                pos += 4;
+            }
+            b"n" | b"q" => {
+                pos = (pos + 1) & !1;
+                if pos + 2 > fields.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated D-Bus 16-bit field",
+                    ));
+                }
+                pos += 2;
+            }
+            b"x" | b"t" | b"d" => {
+                pos = (pos + 7) & !7;
+                if pos + 8 > fields.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated D-Bus 64-bit field",
+                    ));
+                }
+                pos += 8;
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported D-Bus header field signature",
+                ));
+            }
+        }
+    }
+    if msg_type == MSG_METHOD_RETURN && body_len > 0 {
+        out.body = buf[header_total..total_len].to_vec();
+    }
+    buf.drain(..total_len);
+    Ok(Some(out))
 }
 
 fn native_command(program: &str, arguments: &[&str]) -> DevicePolicyResult<String> {
@@ -921,5 +1743,205 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(worker.restored());
+    }
+
+    #[test]
+    fn dbus_device_services_reads_and_writes_powerd_and_wifid_without_subprocesses() {
+        use std::os::unix::net::UnixListener;
+
+        fn server_sasl(conn: &mut UnixStream) {
+            let mut b = [0u8; 1];
+            conn.read_exact(&mut b).unwrap();
+            assert_eq!(b[0], 0);
+            let mut line = Vec::new();
+            while !line.ends_with(b"\r\n") {
+                conn.read_exact(&mut b).unwrap();
+                line.push(b[0]);
+            }
+            assert!(line.starts_with(b"AUTH EXTERNAL "));
+            conn.write_all(b"OK cafebabe\r\n").unwrap();
+            line.clear();
+            while !line.ends_with(b"\r\n") {
+                conn.read_exact(&mut b).unwrap();
+                line.push(b[0]);
+            }
+            assert_eq!(line, b"BEGIN\r\n");
+        }
+
+        fn read_call(conn: &mut UnixStream) -> Option<(u32, String, Vec<u8>)> {
+            let mut fixed = [0u8; 16];
+            if conn.read_exact(&mut fixed).is_err() {
+                return None;
+            }
+            let body_len = u32::from_le_bytes(fixed[4..8].try_into().unwrap()) as usize;
+            let serial = u32::from_le_bytes(fixed[8..12].try_into().unwrap());
+            let flen = u32::from_le_bytes(fixed[12..16].try_into().unwrap()) as usize;
+            let pad = (8 - (flen % 8)) % 8;
+            let mut rest = vec![0u8; flen + pad + body_len];
+            conn.read_exact(&mut rest).ok()?;
+            let fields = &rest[..flen];
+            let mut pos = 0usize;
+            let mut member = String::new();
+            while pos < fields.len() {
+                pos = (pos + 7) & !7;
+                if pos + 2 > fields.len() {
+                    break;
+                }
+                let code = fields[pos];
+                let slen = fields[pos + 1] as usize;
+                let sig = &fields[pos + 2..pos + 2 + slen];
+                pos += 2 + slen + 1;
+                match sig {
+                    b"s" | b"o" => {
+                        pos = (pos + 3) & !3;
+                        let n = u32::from_le_bytes(fields[pos..pos + 4].try_into().unwrap()) as usize;
+                        pos += 4;
+                        if code == FIELD_MEMBER {
+                            member = String::from_utf8(fields[pos..pos + n].to_vec()).unwrap();
+                        }
+                        pos += n + 1;
+                    }
+                    b"g" => {
+                        let n = fields[pos] as usize;
+                        pos += 1 + n + 1;
+                    }
+                    b"u" | b"i" | b"b" => {
+                        pos = (pos + 3) & !3;
+                        pos += 4;
+                    }
+                    _ => break,
+                }
+            }
+            Some((serial, member, rest[flen + pad..].to_vec()))
+        }
+
+        fn build_reply(serial: u32, reply_serial: u32, sig: Option<&str>, body: &[u8]) -> Vec<u8> {
+            let mut fields = Vec::new();
+            dbus_align_vec(&mut fields, 8);
+            fields.extend_from_slice(&[FIELD_REPLY_SERIAL, 1, b'u', 0]);
+            fields.extend_from_slice(&reply_serial.to_le_bytes());
+            if let Some(s) = sig {
+                dbus_push_header_sig(&mut fields, FIELD_SIGNATURE, s);
+            }
+            let mut msg = Vec::new();
+            msg.extend_from_slice(&[b'l', MSG_METHOD_RETURN, 0, 1]);
+            msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            msg.extend_from_slice(&serial.to_le_bytes());
+            msg.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+            msg.extend_from_slice(&fields);
+            dbus_align_vec(&mut msg, 8);
+            msg.extend_from_slice(body);
+            msg
+        }
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "kindle-os-policy-dbus-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            server_sasl(&mut conn);
+            let mut wifi_en = 1i32;
+            let mut wireless_en = 1i32;
+            let mut next_ser = 100u32;
+            while let Some((serial, member, body)) = read_call(&mut conn) {
+                next_ser += 1;
+                match member.as_str() {
+                    "Hello" => {
+                        conn.write_all(&build_reply(next_ser, serial, None, &[]))
+                            .unwrap();
+                    }
+                    "getisChargingInt" => {
+                        let mut b = Vec::new();
+                        b.extend_from_slice(&0u32.to_le_bytes());
+                        b.extend_from_slice(&1i32.to_le_bytes());
+                        conn.write_all(&build_reply(next_ser, serial, Some("ui"), &b))
+                            .unwrap();
+                    }
+                    "getenableInt" => {
+                        let mut b = Vec::new();
+                        b.extend_from_slice(&0u32.to_le_bytes());
+                        b.extend_from_slice(&wifi_en.to_le_bytes());
+                        conn.write_all(&build_reply(next_ser, serial, Some("ui"), &b))
+                            .unwrap();
+                    }
+                    "getwirelessEnableInt" => {
+                        let mut b = Vec::new();
+                        b.extend_from_slice(&0u32.to_le_bytes());
+                        b.extend_from_slice(&wireless_en.to_le_bytes());
+                        conn.write_all(&build_reply(next_ser, serial, Some("ui"), &b))
+                            .unwrap();
+                    }
+                    "getcmStateStr" => {
+                        let state = if wifi_en != 0 { "connected" } else { "disconnected" };
+                        let mut b = Vec::new();
+                        b.extend_from_slice(&0u32.to_le_bytes());
+                        b.extend_from_slice(&(state.len() as u32).to_le_bytes());
+                        b.extend_from_slice(state.as_bytes());
+                        b.push(0);
+                        conn.write_all(&build_reply(next_ser, serial, Some("us"), &b))
+                            .unwrap();
+                    }
+                    "setenableInt" => {
+                        wifi_en = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                        conn.write_all(&build_reply(
+                            next_ser,
+                            serial,
+                            Some("u"),
+                            &0u32.to_le_bytes(),
+                        ))
+                        .unwrap();
+                    }
+                    "setwirelessEnableInt" => {
+                        wireless_en = i32::from_le_bytes(body[0..4].try_into().unwrap());
+                        conn.write_all(&build_reply(
+                            next_ser,
+                            serial,
+                            Some("u"),
+                            &0u32.to_le_bytes(),
+                        ))
+                        .unwrap();
+                    }
+                    other => panic!("unexpected D-Bus member: {other}"),
+                }
+            }
+        });
+
+        let mut services = DbusDeviceServices::new(Some(sock_path.clone()), Duration::from_secs(2));
+        assert!(read_switch(&mut services, POWERD_SERVICE, "isCharging").unwrap());
+        assert_eq!(
+            connected_state(&services.read(WIFI_SERVICE, "cmState").unwrap()),
+            Some(true)
+        );
+        let mut policy = WifiPolicy::default();
+        policy.reconcile(&mut services, true).unwrap();
+        assert!(policy.owns_wifi());
+        assert_eq!(
+            read_wifi(&mut services).unwrap(),
+            WifiState {
+                enabled: false,
+                wireless_enabled: false,
+            }
+        );
+        assert_eq!(
+            connected_state(&services.read(WIFI_SERVICE, "cmState").unwrap()),
+            Some(false)
+        );
+        policy.reconcile(&mut services, false).unwrap();
+        assert!(!policy.owns_wifi());
+        assert_eq!(
+            read_wifi(&mut services).unwrap(),
+            WifiState {
+                enabled: true,
+                wireless_enabled: true,
+            }
+        );
+
+        drop(services);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

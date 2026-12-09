@@ -176,7 +176,7 @@ impl DiskCache {
                 .create_new(true)
                 .open(&temp_path)?;
             file.write_all(bytes)?;
-            file.flush()
+            file.sync_data()
         })();
         if let Err(err) = write_res {
             let _ = fs::remove_file(&temp_path);

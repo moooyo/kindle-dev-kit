@@ -4,13 +4,15 @@
 //! On Kindle devices, `/mnt/us` is mounted through `fuse.fsp` / FAT32 where
 //! SQLite WAL shared-memory (`-shm`) files are unreliable or unsupported,
 //! whereas `/var/local` (ext3) supports `WAL` safely. This module detects the
-//! backing filesystem via `storage_io::is_fat_filesystem_path` and generates
-//! the appropriate `PRAGMA` statements and `user_version` migration runner.
+//! backing filesystem via `storage_io::is_fat_or_fuse_filesystem_path`
+//! (matching `MSDOS_SUPER_MAGIC`, `EXFAT_SUPER_MAGIC`, and `FUSE_SUPER_MAGIC`)
+//! and generates the appropriate `PRAGMA` statements and `user_version`
+//! migration runner.
 
 use std::fmt;
 use std::path::Path;
 
-use crate::storage_io::is_fat_filesystem_path;
+use crate::storage_io::{is_fat_or_fuse_filesystem_path, is_fat_or_fuse_magic};
 
 pub const DEFAULT_BUSY_TIMEOUT_MS: u32 = 5_000;
 pub const DEFAULT_CACHE_SIZE_KIB: i32 = -4_096; // 4 MiB page cache cap
@@ -59,14 +61,22 @@ pub struct SqliteOpenPolicy {
 
 impl SqliteOpenPolicy {
     /// Choose Kindle-safe pragmas for `db_path`: `DELETE` + `FULL` on FAT/FUSE
-    /// (`/mnt/us`), and `WAL` + `NORMAL` on POSIX ext3/tmpfs filesystems.
+    /// (`/mnt/us`, `FUSE_SUPER_MAGIC = 0x65735546`), and `WAL` + `NORMAL` on
+    /// POSIX ext3/tmpfs filesystems.
     pub fn for_path(db_path: &Path) -> Self {
         let probe = db_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(db_path);
-        let on_fat_or_fuse = is_fat_filesystem_path(probe) || is_kindle_fuse_path(db_path);
+        let on_fat_or_fuse = is_fat_or_fuse_filesystem_path(probe) || is_kindle_fuse_path(db_path);
         Self::for_filesystem(on_fat_or_fuse)
+    }
+
+    /// Choose Kindle-safe pragmas directly from a Linux `statfs.f_type` magic
+    /// value (`MSDOS_SUPER_MAGIC`, `EXFAT_SUPER_MAGIC`, or `FUSE_SUPER_MAGIC`
+    /// select `DELETE` + `FULL`; POSIX filesystems select `WAL` + `NORMAL`).
+    pub const fn for_statfs_magic(magic: u64) -> Self {
+        Self::for_filesystem(is_fat_or_fuse_magic(magic))
     }
 
     pub const fn for_filesystem(is_fat_or_fuse: bool) -> Self {
@@ -290,6 +300,15 @@ mod tests {
                 .pragma_batch_sql()
                 .contains("PRAGMA journal_mode = WAL;")
         );
+
+        let fuse_magic_policy =
+            SqliteOpenPolicy::for_statfs_magic(crate::storage_io::FUSE_SUPER_MAGIC);
+        assert_eq!(fuse_magic_policy.journal_mode, JournalMode::Delete);
+        assert_eq!(fuse_magic_policy.synchronous, SynchronousMode::Full);
+
+        let ext3_magic_policy = SqliteOpenPolicy::for_statfs_magic(0xef53);
+        assert_eq!(ext3_magic_policy.journal_mode, JournalMode::Wal);
+        assert_eq!(ext3_magic_policy.synchronous, SynchronousMode::Normal);
     }
 
     #[test]

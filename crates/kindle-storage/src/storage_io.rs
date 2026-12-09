@@ -79,6 +79,22 @@ pub fn commit_staged_file_durable(
     Ok(())
 }
 
+/// Linux `statfs.f_type` magic for FAT/VFAT (`MSDOS_SUPER_MAGIC`).
+pub const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+/// Linux `statfs.f_type` magic for exFAT (`EXFAT_SUPER_MAGIC`).
+pub const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
+/// Linux `statfs.f_type` magic for FUSE mounts such as Kindle's `/mnt/us`
+/// (`fuse.fsp`, `FUSE_SUPER_MAGIC`).
+pub const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+
+/// Return `true` if `magic` identifies a FAT/VFAT, exFAT, or FUSE filesystem.
+pub const fn is_fat_or_fuse_magic(magic: u64) -> bool {
+    matches!(
+        magic,
+        MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC | FUSE_SUPER_MAGIC
+    )
+}
+
 /// Return `true` if `err` is an expected permission/chmod/link rejection on
 /// Kindle's FAT32/exFAT `/mnt/us` volume (`EPERM`, `EOPNOTSUPP`, `ENOSYS`).
 pub fn is_fat_permission_error(err: &io::Error) -> bool {
@@ -88,20 +104,38 @@ pub fn is_fat_permission_error(err: &io::Error) -> bool {
     )
 }
 
+#[cfg(target_os = "linux")]
+fn statfs_magic_fd(fd: RawFd) -> Option<u64> {
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `st` points to valid stack storage.
+    if unsafe { libc::fstatfs(fd, st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `fstatfs` succeeded.
+    Some(unsafe { st.assume_init().f_type } as u64)
+}
+
+#[cfg(target_os = "linux")]
+fn statfs_magic_path(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `c_path` is NUL-terminated and `st` is valid stack storage.
+    if unsafe { libc::statfs(c_path.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: `statfs` succeeded.
+    Some(unsafe { st.assume_init().f_type } as u64)
+}
+
 /// Return `true` if the open file descriptor resides on a Linux FAT/VFAT
 /// (`MSDOS_SUPER_MAGIC = 0x4d44`) or exFAT (`EXFAT_SUPER_MAGIC = 0x2011_bab0`)
 /// filesystem. Always returns `false` on non-Linux hosts.
 pub fn is_fat_filesystem_fd(fd: RawFd) -> bool {
     #[cfg(target_os = "linux")]
     {
-        let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        // SAFETY: `st` points to valid stack storage.
-        if unsafe { libc::fstatfs(fd, st.as_mut_ptr()) } != 0 {
-            return false;
-        }
-        // SAFETY: `fstatfs` succeeded.
-        let magic = unsafe { st.assume_init().f_type } as u64;
-        matches!(magic, 0x4d44 | 0x2011_bab0)
+        statfs_magic_fd(fd)
+            .is_some_and(|magic| matches!(magic, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC))
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -114,18 +148,37 @@ pub fn is_fat_filesystem_fd(fd: RawFd) -> bool {
 pub fn is_fat_filesystem_path(path: &Path) -> bool {
     #[cfg(target_os = "linux")]
     {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-            return false;
-        };
-        let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        // SAFETY: `c_path` is NUL-terminated and `st` is valid stack storage.
-        if unsafe { libc::statfs(c_path.as_ptr(), st.as_mut_ptr()) } != 0 {
-            return false;
-        }
-        // SAFETY: `statfs` succeeded.
-        let magic = unsafe { st.assume_init().f_type } as u64;
-        matches!(magic, 0x4d44 | 0x2011_bab0)
+        statfs_magic_path(path)
+            .is_some_and(|magic| matches!(magic, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Return `true` if the open file descriptor resides on a Linux FAT/VFAT,
+/// exFAT, or FUSE (`FUSE_SUPER_MAGIC = 0x65735546`) filesystem.
+pub fn is_fat_or_fuse_filesystem_fd(fd: RawFd) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        statfs_magic_fd(fd).is_some_and(is_fat_or_fuse_magic)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fd;
+        false
+    }
+}
+
+/// Return `true` if `path` resides on a Linux FAT/VFAT, exFAT, or FUSE
+/// (`FUSE_SUPER_MAGIC = 0x65735546`, e.g. Kindle `/mnt/us` `fuse.fsp`)
+/// filesystem.
+pub fn is_fat_or_fuse_filesystem_path(path: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        statfs_magic_path(path).is_some_and(is_fat_or_fuse_magic)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -135,7 +188,7 @@ pub fn is_fat_filesystem_path(path: &Path) -> bool {
 }
 
 /// Ensure `path` exists as a real non-symlink directory with `0o700` permissions
-/// (tolerating FAT/exFAT permission errors on Kindle `/mnt/us`).
+/// (tolerating FAT/exFAT/FUSE permission errors on Kindle `/mnt/us`).
 pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -152,7 +205,7 @@ pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
         Err(err) => return Err(err),
     }
     if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(0o700)) {
-        if !is_fat_permission_error(&err) && !is_fat_filesystem_path(path) {
+        if !is_fat_permission_error(&err) && !is_fat_or_fuse_filesystem_path(path) {
             return Err(err);
         }
     }
@@ -224,7 +277,7 @@ pub fn write_file_atomic(path: &Path, bytes: &[u8], mode: u32, durable: bool) ->
     }
 
     if let Err(err) = fs::set_permissions(path, fs::Permissions::from_mode(mode)) {
-        if !is_fat_permission_error(&err) && !is_fat_filesystem_path(path) {
+        if !is_fat_permission_error(&err) && !is_fat_or_fuse_filesystem_path(path) {
             return Err(err);
         }
     }
@@ -630,6 +683,12 @@ mod tests {
         assert!(is_fat_permission_error(&io::Error::from_raw_os_error(libc::EPERM)));
         assert!(is_fat_permission_error(&io::Error::from_raw_os_error(libc::EOPNOTSUPP)));
         assert!(!is_fat_permission_error(&io::Error::from_raw_os_error(libc::ENOENT)));
+        assert!(is_fat_or_fuse_magic(MSDOS_SUPER_MAGIC));
+        assert!(is_fat_or_fuse_magic(EXFAT_SUPER_MAGIC));
+        assert!(is_fat_or_fuse_magic(FUSE_SUPER_MAGIC));
+        assert_eq!(FUSE_SUPER_MAGIC, 0x6573_5546);
+        assert!(!is_fat_or_fuse_magic(0xef53)); // EXT2/3/4_SUPER_MAGIC
+        assert!(!is_fat_or_fuse_magic(0x0102_1994)); // TMPFS_MAGIC
 
         let priv_dir = base.join("priv");
         ensure_private_dir(&priv_dir).unwrap();
