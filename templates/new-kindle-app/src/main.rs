@@ -144,6 +144,7 @@ enum StarterAction {
     SetFrontlightPreset(u8, u8),
     RunAsyncTask,
     AsyncTaskFinished(String),
+    RecordStartupHotPages(PathBuf),
     DismissToast,
     Quit,
 }
@@ -262,6 +263,9 @@ impl EinkApp for StarterApp {
                 self.status_line = summary.clone();
                 self.show_toast(summary, ctx);
                 ctx.request_refresh(RefreshIntent::UiNormal);
+            }
+            StarterAction::RecordStartupHotPages(data_dir) => {
+                record_hot_pages(&data_dir);
             }
             StarterAction::DismissToast => {
                 self.toast_message = None;
@@ -425,6 +429,7 @@ fn run_headless(opts: &CliOptions, font_bundle: &SharedFontBundle) -> io::Result
     let fonts = font_bundle.build_registry(None);
     let mut runtime = EinkRuntime::new(app, backend, theme).with_fonts(fonts);
     let _ = runtime.render_frame(RefreshIntent::FastFirstScreen { fast_text: true })?;
+    record_hot_pages(&opts.data_dir);
     let _ = font_bundle.save_warm_cache(runtime.fonts(), 512);
     Ok(())
 }
@@ -477,6 +482,11 @@ fn run_native_kindle(opts: &CliOptions, font_bundle: &SharedFontBundle) -> io::R
 
     let worker = Arc::new(BackgroundWorker::spawn_default(core.proxy())?);
     core.runtime_mut().app_mut().attach_worker(worker);
+    core.timers_mut().schedule_after(
+        TOAST_TIMER_ID + 1,
+        Duration::from_millis(50),
+        StarterAction::RecordStartupHotPages(opts.data_dir.clone()),
+    );
 
     let loop_res = run_kindle_event_loop_with_stylus(
         &mut core,
@@ -503,6 +513,12 @@ fn main() -> io::Result<()> {
     }
 
     let _ = std::fs::create_dir_all(&opts.data_dir);
+    let _diag_guard = kindle_diag::init_app_diagnostics(
+        &opts.data_dir,
+        env!("CARGO_PKG_NAME"),
+        env!("CARGO_PKG_VERSION"),
+        "dev",
+    );
     let font_bundle = SharedFontBundle::load_from_shared_store(
         &opts.data_dir,
         DEFAULT_SANS_STEM,
@@ -511,7 +527,7 @@ fn main() -> io::Result<()> {
         None,
     );
 
-    let run_result = if let Some(bind_addr) = &opts.preview_addr {
+    if let Some(bind_addr) = &opts.preview_addr {
         let preview_cfg = PreviewConfig {
             bind_addr: bind_addr.clone(),
             initial_profile: opts.profile,
@@ -532,8 +548,5 @@ fn main() -> io::Result<()> {
         {
             run_headless(&opts, &font_bundle)
         }
-    };
-
-    record_hot_pages(&opts.data_dir);
-    run_result
+    }
 }

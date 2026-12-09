@@ -103,7 +103,8 @@ int main(int argc, char **argv) {
     }};
     struct kindle_sup_prefetch_plan prefetch_plan;
     memset(&prefetch_plan, 0, sizeof(prefetch_plan));
-    prefetch_plan.exe_path = exe_path;
+    /* Left NULL so kindle_supervisor_run warms the mirrored ext3 binary inode. */
+    prefetch_plan.exe_path = NULL;
     prefetch_plan.hot_pages_path = hot_pages_path;
     prefetch_plan.fallback_prefix_bytes = 2U * 1024U * 1024U;
     prefetch_plan.filter_non_resident = true;

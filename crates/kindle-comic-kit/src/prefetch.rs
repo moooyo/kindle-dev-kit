@@ -60,7 +60,16 @@ pub struct PrefetchPipelineConfig {
     pub viewport_w: u32,
     pub viewport_h: u32,
     pub rotation_deg: u16,
+    /// Hardware framebuffer polarity (`true` when `/dev/fb0` is in `Y8INV` mode).
     pub invert_y8: bool,
+    /// Logical reader dark mode. Combined via XOR with `invert_y8` so software
+    /// dark mode pre-inverts pixels while `FrameRenderSpec.invert` always matches
+    /// the hardware framebuffer polarity (`invert_y8`).
+    pub dark_mode: bool,
+    /// Center-pad the fitted image into a full `(viewport_w, viewport_h)` canvas
+    /// prior to native pre-encoding so `PhysicalSurface::blit_image` hits its
+    /// zero-copy scanout path without UI-thread re-encoding.
+    pub pad_to_viewport: bool,
     /// Target physical framebuffer row stride in bytes (`0` = tightly packed).
     pub dst_stride: usize,
     pub crop_borders: bool,
@@ -86,10 +95,12 @@ impl Default for PrefetchPipelineConfig {
 impl PrefetchPipelineConfig {
     pub fn for_kpw6() -> Self {
         Self {
-            viewport_w: 1236,
-            viewport_h: 1648,
+            viewport_w: 1272,
+            viewport_h: 1696,
             rotation_deg: 0,
             invert_y8: false,
+            dark_mode: false,
+            pad_to_viewport: true,
             dst_stride: 0,
             crop_borders: true,
             white_threshold: 247,
@@ -518,14 +529,41 @@ fn process_single_page<D: ComicPageDecoder>(
     };
 
     let rot_deg = normalize_rotation_deg(cfg.rotation_deg);
-    let (fb_w, fb_h) = preencode_output_dimensions(plan.dst_width, plan.dst_height, rot_deg);
+    let pixel_invert = cfg.invert_y8 ^ cfg.dark_mode;
+    let (pre_src_w, pre_src_h, pre_src_buf): (u32, u32, Vec<u8>) =
+        if cfg.pad_to_viewport
+            && cfg.viewport_w > 0
+            && cfg.viewport_h > 0
+            && (plan.dst_width != cfg.viewport_w || plan.dst_height != cfg.viewport_h)
+        {
+            let cw = cfg.viewport_w as usize;
+            let ch = cfg.viewport_h as usize;
+            let dw = plan.dst_width as usize;
+            let dh = plan.dst_height as usize;
+            let mut canvas = vec![0xFFu8; cw.checked_mul(ch)?];
+            let ox = cw.saturating_sub(dw) / 2;
+            let oy = ch.saturating_sub(dh) / 2;
+            let copy_w = dw.min(cw.saturating_sub(ox));
+            let copy_h = dh.min(ch.saturating_sub(oy));
+            for row in 0..copy_h {
+                let src_off = row * dw;
+                let dst_off = (oy + row) * cw + ox;
+                canvas[dst_off..dst_off + copy_w]
+                    .copy_from_slice(&resized[src_off..src_off + copy_w]);
+            }
+            (cfg.viewport_w, cfg.viewport_h, canvas)
+        } else {
+            (plan.dst_width, plan.dst_height, resized)
+        };
+
+    let (fb_w, fb_h) = preencode_output_dimensions(pre_src_w, pre_src_h, rot_deg);
     let stride = cfg.dst_stride.max(fb_w as usize);
     let preencoded = preencode_native_gray(
-        &resized,
-        plan.dst_width,
-        plan.dst_height,
+        &pre_src_buf,
+        pre_src_w,
+        pre_src_h,
         rot_deg,
-        cfg.invert_y8,
+        pixel_invert,
         stride,
     );
     if preencoded.is_empty() || cancel.load(Ordering::Acquire) {
@@ -535,7 +573,7 @@ fn process_single_page<D: ComicPageDecoder>(
     let spec = FrameRenderSpec {
         width: fb_w,
         height: fb_h,
-        rotation: u32::from(rot_deg / 90),
+        rotation: u32::from(rot_deg),
         invert: cfg.invert_y8,
         black_and_white: false,
     };
@@ -636,14 +674,52 @@ mod tests {
 
         assert_eq!(p2.image.class, SurfaceClass::PhotoRaw);
         assert!(p2.image.preencoded_spec.is_some());
-        assert_eq!(p2.image.preencoded_spec.unwrap().rotation, 1);
+        assert_eq!(p2.image.preencoded_spec.unwrap().rotation, 90);
         assert!(p2.image.preencoded_spec.unwrap().invert);
+        assert_eq!(p2.image.preencoded_spec.unwrap().width, 72);
+        assert_eq!(p2.image.preencoded_spec.unwrap().height, 48);
         assert!(p2.canonical_gray.is_some());
         // Border crop trimmed the 8px/12px white margins.
         assert!(p2.crop_box.0 > 0 && p2.crop_box.1 > 0);
 
         let recorded = decoder.order.lock().unwrap().clone();
         assert_eq!(recorded, vec![2, 3, 4, 1]);
+    }
+
+    #[test]
+    fn kpw6_default_config_matches_native_framebuffer_and_pads_to_viewport() {
+        let kpw6 = PrefetchPipelineConfig::for_kpw6();
+        assert_eq!((kpw6.viewport_w, kpw6.viewport_h), (1272, 1696));
+        assert!(kpw6.pad_to_viewport);
+        assert!(!kpw6.dark_mode);
+
+        let decoder = Arc::new(RecordingDecoder {
+            order: Mutex::new(Vec::new()),
+            delay: Duration::ZERO,
+        });
+        // Wide viewport forces horizontal letterboxing when fitting 64x96 source.
+        let cfg = PrefetchPipelineConfig {
+            viewport_w: 80,
+            viewport_h: 60,
+            rotation_deg: 0,
+            invert_y8: false,
+            dark_mode: true,
+            pad_to_viewport: true,
+            crop_borders: false,
+            ram_budget_bytes: 1024 * 1024,
+            ..PrefetchPipelineConfig::for_kpw6()
+        };
+        let pipeline = ComicPrefetchPipeline::new(decoder, cfg);
+        pipeline.set_current_page(0, 1);
+        let p0 = pipeline
+            .wait_for_page(0, Duration::from_secs(2))
+            .expect("page ready");
+        let spec = p0.image.preencoded_spec.expect("preencoded_spec present");
+        assert_eq!((spec.width, spec.height), (80, 60));
+        assert_eq!(spec.rotation, 0);
+        // Hardware invert stays false in software dark mode while border pixels are inverted to 0x00.
+        assert!(!spec.invert);
+        assert_eq!(p0.image.pixels[0], 0x00);
     }
 
     #[test]

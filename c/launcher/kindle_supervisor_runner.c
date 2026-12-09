@@ -533,6 +533,33 @@ static void sup_log_sink_drain(struct kindle_supervisor_ctx *ctx) {
     }
 }
 
+static void sup_log_note(struct kindle_supervisor_ctx *ctx, const char *msg) {
+    if (!msg || msg[0] == '\0') {
+        return;
+    }
+    char line[256];
+    int n = snprintf(line, sizeof(line), "[supervisor:%s] %s\n",
+                     (ctx && ctx->cfg && ctx->cfg->app_id) ? ctx->cfg->app_id : "app",
+                     msg);
+    if (n <= 0) {
+        return;
+    }
+    size_t len = (size_t)n >= sizeof(line) ? sizeof(line) - 1U : (size_t)n;
+    if (ctx && ctx->log_file_fd >= 0) {
+        size_t max_bytes = (ctx->cfg && ctx->cfg->log_max_bytes)
+                               ? ctx->cfg->log_max_bytes
+                               : SUP_DEFAULT_LOG_MAX_BYTES;
+        if (ctx->log_file_bytes + len > max_bytes) {
+            (void)sup_log_sink_rotate(ctx);
+        }
+        if (sup_log_sink_write_all(ctx->log_file_fd, line, len)) {
+            ctx->log_file_bytes += len;
+        }
+        return;
+    }
+    (void)fwrite(line, 1U, len, stderr);
+}
+
 static void sup_log_sink_close(struct kindle_supervisor_ctx *ctx) {
     if (!ctx) {
         return;
@@ -905,12 +932,31 @@ static bool sup_reap_app_nonblocking(struct kindle_supervisor_ctx *ctx, int *exi
         ctx->ipc_peer_ready = false;
         ctx->app_running = false;
         ctx->app_sigstopped = false;
-        if (exit_code_out) {
-            if (WIFEXITED(status)) {
-                *exit_code_out = WEXITSTATUS(status);
-            } else if (WIFSIGNALED(status)) {
-                *exit_code_out = 128 + WTERMSIG(status);
-            } else {
+        char exit_msg[128];
+        if (WIFEXITED(status)) {
+            int code = WEXITSTATUS(status);
+            if (code != 0) {
+                snprintf(exit_msg, sizeof(exit_msg),
+                         "app pid=%d exited status=%d", (int)ctx->app_pid, code);
+                sup_log_note(ctx, exit_msg);
+            }
+            if (exit_code_out) {
+                *exit_code_out = code;
+            }
+        } else if (WIFSIGNALED(status)) {
+            int sig = WTERMSIG(status);
+            snprintf(exit_msg, sizeof(exit_msg),
+                     "app pid=%d terminated by signal=%d", (int)ctx->app_pid, sig);
+            sup_log_note(ctx, exit_msg);
+            if (exit_code_out) {
+                *exit_code_out = 128 + sig;
+            }
+        } else {
+            snprintf(exit_msg, sizeof(exit_msg),
+                     "app pid=%d ended with raw wait status=0x%x",
+                     (int)ctx->app_pid, (unsigned)status);
+            sup_log_note(ctx, exit_msg);
+            if (exit_code_out) {
                 *exit_code_out = 1;
             }
         }
@@ -1651,7 +1697,14 @@ int kindle_supervisor_run(const struct kindle_supervisor_config *cfg) {
     }
     pid_t prefetch_pid = -1;
     if (cfg->prefetch_plan) {
-        prefetch_pid = kindle_sup_prefetch_spawn(cfg->prefetch_plan);
+        /* Always warm the actual executed inode (the ext3 cache mirror when
+         * mirroring succeeded) instead of warming the FUSE source path. */
+        struct kindle_sup_prefetch_plan resolved_plan = *cfg->prefetch_plan;
+        if (!resolved_plan.exe_path ||
+            (cfg->exe_path && strcmp(resolved_plan.exe_path, cfg->exe_path) == 0)) {
+            resolved_plan.exe_path = ctx.exec_path;
+        }
+        prefetch_pid = kindle_sup_prefetch_spawn(&resolved_plan);
     }
 
     /* Start read-only async statusbar probe early when legacy PATH tools are selected. */

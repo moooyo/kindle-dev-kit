@@ -1211,7 +1211,7 @@ where
 {
     pub fn new(runtime: EinkRuntime<App, B>) -> io::Result<Self> {
         let wake_pipe = WakePipe::new()?;
-        let caps = LightCapabilities::from_profile(runtime.theme().profile.name());
+        let caps = LightCapabilities::from_profile(runtime.theme().profile.id());
         Ok(Self {
             runtime,
             wake_pipe,
@@ -3726,5 +3726,21 @@ mod tests {
             .unwrap();
         assert_eq!(plans.len(), 1);
         assert_eq!(core.runtime().app().label, "Timer-7");
+    }
+
+    #[test]
+    fn event_loop_core_disables_frontlight_for_scribe3_no_frontlight() {
+        let profile = DeviceProfile::Scribe3NoFrontlight;
+        let theme = ThemeMetrics::for_profile(profile, false);
+        let backend = HeadlessBackend::new_for_profile(profile, Rotation::Deg0, false);
+        let app = LoopTestApp {
+            label: "Init".to_owned(),
+            turns: 0,
+            touch_count: 0,
+        };
+        let runtime = EinkRuntime::new(app, backend, theme);
+        let core = EventLoopCore::new(runtime).unwrap();
+        assert!(!core.frontlight().capabilities().brightness);
+        assert!(!core.frontlight().capabilities().warmth);
     }
 }

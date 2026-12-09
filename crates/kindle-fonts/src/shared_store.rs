@@ -31,6 +31,15 @@ pub const DEFAULT_MIN_FREE_BYTES: u64 = 64 * 1024 * 1024;
 /// Default subdirectory for shared font files (`<root>/fonts`).
 pub const FONTS_SUBDIR: &str = "fonts";
 
+/// Dedicated stem for embedded startup-subset fallback fonts so they never
+/// collide with full Noto CJK fonts in `/var/local/kindle-shared/fonts`.
+pub const STARTUP_SUBSET_SANS_STEM: &str = "StartupSansSC-Regular";
+
+/// Minimum byte length expected for a full CJK OpenType family (`256 KiB`).
+/// Files smaller than this are treated as startup subsets rather than full CJK
+/// fonts when resolving shared font stems.
+pub const MIN_FULL_CJK_FONT_BYTES: u64 = 256 * 1024;
+
 /// Default subdirectory for shared non-font assets (`<root>/assets`).
 pub const ASSETS_SUBDIR: &str = "assets";
 
@@ -124,13 +133,30 @@ impl SharedAssetStore {
     /// `<root>/<subdir>/<sanitized_stem>.<16hex>.<ext>` without hashing,
     /// repacking, or writing to disk.
     ///
-    /// Returns the newest matching non-empty regular non-symlink file path, or
+    /// For font files (`subdir == FONTS_SUBDIR`), full-size font files
+    /// (`>= MIN_FULL_CJK_FONT_BYTES`) always take precedence over small subset
+    /// impostors regardless of `mtime` or hash ordering.
+    ///
+    /// Returns the best matching non-empty regular non-symlink file path, or
     /// `Ok(None)` when the directory or matching asset does not exist.
     pub fn find_existing(
         &self,
         subdir: &str,
         stem: &str,
         ext: &str,
+    ) -> io::Result<Option<PathBuf>> {
+        self.find_existing_with_min_bytes(subdir, stem, ext, 1)
+    }
+
+    /// Look up an already-installed versioned asset matching
+    /// `<root>/<subdir>/<sanitized_stem>.<16hex>.<ext>` whose byte length is at
+    /// least `min_bytes`.
+    pub fn find_existing_with_min_bytes(
+        &self,
+        subdir: &str,
+        stem: &str,
+        ext: &str,
+        min_bytes: u64,
     ) -> io::Result<Option<PathBuf>> {
         validate_root_path(&self.root)?;
         validate_segment(subdir, "subdir")?;
@@ -155,7 +181,9 @@ impl SharedAssetStore {
             Err(err) => return Err(err),
         }
 
-        let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+        let floor = min_bytes.max(1);
+        let prefer_full_font = subdir == FONTS_SUBDIR;
+        let mut best: Option<(bool, std::time::SystemTime, PathBuf)> = None;
         for entry_res in fs::read_dir(&subdir_path)? {
             let entry = entry_res?;
             let os_name = entry.file_name();
@@ -169,19 +197,22 @@ impl SharedAssetStore {
             let Ok(meta) = fs::symlink_metadata(&entry_path) else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() == 0 {
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() < floor {
                 continue;
             }
+            let is_full = !prefer_full_font || meta.len() >= MIN_FULL_CJK_FONT_BYTES;
             let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-            let is_newer = match &best {
+            let is_better = match &best {
                 None => true,
-                Some((best_t, best_p)) => (mtime, &entry_path) > (*best_t, best_p),
+                Some((best_full, best_t, best_p)) => {
+                    (is_full, mtime, &entry_path) > (*best_full, *best_t, best_p)
+                }
             };
-            if is_newer {
-                best = Some((mtime, entry_path));
+            if is_better {
+                best = Some((is_full, mtime, entry_path));
             }
         }
-        Ok(best.map(|(_, path)| path))
+        Ok(best.map(|(_, _, path)| path))
     }
 
     /// Ensure a font is installed under `<root>/fonts/<sanitized_stem>.<hash16>.otf`.

@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
-description = "Zero-dependency bounded rolling diagnostics and opt-in JSONL stage tracer for Kindle apps"
+description = "Bounded rolling diagnostics, panic crash reports, optional log bridge, and opt-in JSONL stage tracer for Kindle apps"
+
+[features]
+default = []
+log-bridge = ["dep:log"]
 
 [dependencies]
+log = { version = "0.4", optional = true }

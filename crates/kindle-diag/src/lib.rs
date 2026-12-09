@@ -198,9 +198,14 @@ fn open_append_regular(path: &Path) -> io::Result<(File, u64)> {
     Ok((file, meta.len()))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
 const fn libc_nofollow_cloexec() -> i32 {
-    0o400000 | 0o2000000 // O_NOFOLLOW | O_CLOEXEC on Linux
+    0o100000 | 0o2000000 // O_NOFOLLOW | O_CLOEXEC on ARM/AArch64 Linux
+}
+
+#[cfg(all(target_os = "linux", not(any(target_arch = "arm", target_arch = "aarch64"))))]
+const fn libc_nofollow_cloexec() -> i32 {
+    0o400000 | 0o2000000 // O_NOFOLLOW | O_CLOEXEC on x86_64/other Linux
 }
 
 #[cfg(target_os = "macos")]
@@ -540,6 +545,202 @@ fn escape_json_string(value: &str) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Crash breadcrumb (`last-crash.json`) & optional `log` crate bridge
+// ---------------------------------------------------------------------------
+
+/// Default filename written atomically inside `data_dir` when a panic occurs.
+pub const LAST_CRASH_FILE: &str = "last-crash.json";
+
+static ACTIVE_SCREEN: OnceLock<Mutex<String>> = OnceLock::new();
+static PANIC_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+fn active_screen_slot() -> &'static Mutex<String> {
+    ACTIVE_SCREEN.get_or_init(|| Mutex::new(String::from("startup")))
+}
+
+/// Update the active UI screen breadcrumb included in crash reports.
+pub fn set_active_screen(label: &str) {
+    let mut guard = active_screen_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.clear();
+    guard.push_str(label);
+}
+
+/// Read the currently recorded UI screen breadcrumb.
+pub fn active_screen() -> String {
+    active_screen_slot()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// Read current process `VmRSS` in KiB from `/proc/self/status` on Linux.
+pub fn current_vm_rss_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                let num = rest.split_whitespace().next()?;
+                return num.parse::<u64>().ok();
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Atomically persist a structured crash report JSON file into `data_dir/last-crash.json`.
+pub fn write_crash_report(
+    data_dir: &Path,
+    app_name: &str,
+    app_version: &str,
+    git_sha: &str,
+    location: &str,
+    message: &str,
+) -> io::Result<PathBuf> {
+    validate_no_traversal(data_dir)?;
+    fs::create_dir_all(data_dir)?;
+    let target = data_dir.join(LAST_CRASH_FILE);
+    reject_symlink_or_non_regular(&target)?;
+
+    let screen = active_screen();
+    let pid = std::process::id();
+    let rss_field = match current_vm_rss_kb() {
+        Some(kb) => kb.to_string(),
+        None => "null".to_owned(),
+    };
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let payload = format!(
+        "{{\"app\":{},\"version\":{},\"git_sha\":{},\"screen\":{},\"pid\":{},\"unix_secs\":{},\"vm_rss_kb\":{},\"location\":{},\"message\":{}}}\n",
+        escape_json_string(app_name),
+        escape_json_string(app_version),
+        escape_json_string(git_sha),
+        escape_json_string(&screen),
+        pid,
+        unix_secs,
+        rss_field,
+        escape_json_string(location),
+        escape_json_string(message),
+    );
+
+    let tmp_path = data_dir.join(format!(".{LAST_CRASH_FILE}.tmp.{pid}"));
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc_nofollow_cloexec());
+    }
+    let mut file = opts.open(&tmp_path)?;
+    file.write_all(payload.as_bytes())?;
+    let _ = file.sync_data();
+    drop(file);
+    fs::rename(&tmp_path, &target)?;
+    Ok(target)
+}
+
+/// Install a process-global panic hook (idempotent) that logs the panic to
+/// [`emit`] and atomically persists `data_dir/last-crash.json` before
+/// delegating to the prior hook (so `panic = "abort"` still leaves forensics).
+pub fn install_panic_hook(
+    data_dir: impl AsRef<Path>,
+    app_name: impl Into<String>,
+    app_version: impl Into<String>,
+    git_sha: impl Into<String>,
+) {
+    if PANIC_HOOK_INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let data_dir = data_dir.as_ref().to_path_buf();
+    let app_name = app_name.into();
+    let app_version = app_version.into();
+    let git_sha = git_sha.into();
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| String::from("unknown"));
+        let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            String::from("non-string panic payload")
+        };
+        emit(format_args!(
+            "[PANIC] app={app_name} version={app_version} sha={git_sha} screen={} loc={location} msg={message}",
+            active_screen()
+        ));
+        let _ = write_crash_report(&data_dir, &app_name, &app_version, &git_sha, &location, &message);
+        prev(info);
+    }));
+}
+
+#[cfg(feature = "log-bridge")]
+struct RollingLogBridge {
+    max_level: log::LevelFilter,
+}
+
+#[cfg(feature = "log-bridge")]
+impl log::Log for RollingLogBridge {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= self.max_level
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            emit(format_args!(
+                "[{}] {}: {}",
+                record.level(),
+                record.target(),
+                record.args()
+            ));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+/// Register a `log::Log` bridge forwarding `log` crate records (`kindle-os`,
+/// `reqwest`, `rustls`, app code) into the rolling diagnostic log. Safe to call
+/// multiple times; subsequent calls are ignored once a logger is set.
+#[cfg(feature = "log-bridge")]
+pub fn install_log_bridge(max_level: log::LevelFilter) {
+    let bridge = Box::leak(Box::new(RollingLogBridge { max_level }));
+    if log::set_logger(bridge).is_ok() {
+        log::set_max_level(max_level);
+    }
+}
+
+/// One-call app diagnostics bootstrap: configures `<data_dir>/<app_name>.diag.log`,
+/// installs the atomic `last-crash.json` panic hook, and (when `log-bridge` is
+/// enabled) bridges `log::` records at `Info` level into the rolling log.
+pub fn init_app_diagnostics(
+    data_dir: impl AsRef<Path>,
+    app_name: &str,
+    app_version: &str,
+    git_sha: &str,
+) -> Option<DiagnosticGuard> {
+    let data_dir = data_dir.as_ref();
+    let log_path = data_dir.join(format!("{app_name}.diag.log"));
+    let guard = configure(&log_path).ok();
+    install_panic_hook(data_dir, app_name, app_version, git_sha);
+    #[cfg(feature = "log-bridge")]
+    install_log_bridge(log::LevelFilter::Info);
+    guard
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -613,6 +814,29 @@ mod tests {
         let content = fs::read_to_string(&trace_path)?;
         assert!(content.contains("\"event\":\"trace_stopped\""));
         assert!(content.contains("\"reason\":\"budget_exhausted\""));
+        Ok(())
+    }
+
+    #[test]
+    fn crash_report_writes_atomic_json_with_screen_breadcrumb() -> io::Result<()> {
+        let tmp = TempDir::new("crash")?;
+        set_active_screen("reader:chapter-3");
+        let path = write_crash_report(
+            &tmp.0,
+            "test-app",
+            "0.2.0",
+            "deadbeef",
+            "src/main.rs:42:5",
+            "boom \"quoted\"\nline2",
+        )?;
+        assert_eq!(path, tmp.0.join(LAST_CRASH_FILE));
+        let text = fs::read_to_string(&path)?;
+        assert!(text.contains("\"app\":\"test-app\""));
+        assert!(text.contains("\"version\":\"0.2.0\""));
+        assert!(text.contains("\"git_sha\":\"deadbeef\""));
+        assert!(text.contains("\"screen\":\"reader:chapter-3\""));
+        assert!(text.contains("\"location\":\"src/main.rs:42:5\""));
+        assert!(text.contains("\"message\":\"boom \\\"quoted\\\"\\nline2\""));
         Ok(())
     }
 }

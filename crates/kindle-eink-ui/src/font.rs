@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "skrifa-font")]
 use kindle_fonts::MmapSharedAsset;
-use kindle_fonts::{DEFAULT_SHARED_ROOT, FONTS_SUBDIR, SharedAssetStore};
+use kindle_fonts::{FONTS_SUBDIR, SharedAssetStore};
 use kindle_hw::storage_io::write_file_atomic;
 use kindle_hw::{OversizePolicy, WeightedLru};
 use kindle_text_layout::GlyphMeasurer;
@@ -1832,8 +1832,11 @@ impl SharedFontBundle {
     /// back to `<data_dir>/shared-fonts`), reusing already-installed versioned
     /// files on disk with ZERO OTF repacking or disk writes on normal boots.
     ///
-    /// Only if a stem is missing on disk AND corresponding `embedded` bytes are
-    /// supplied does this install/repack once into the shared store.
+    /// Small embedded startup subsets (`< MIN_FULL_CJK_FONT_BYTES`) passed for
+    /// full CJK stems (`Noto*`) are NEVER written under the full stem in
+    /// `/var/local/kindle-shared`; they are stored privately under
+    /// `<data_dir>/shared-fonts/fonts/StartupSansSC-Regular.<hash>.otf` so they
+    /// cannot poison other apps' full-font lookups.
     pub fn load_from_shared_store(
         data_dir: &Path,
         sans_stem: &str,
@@ -1841,26 +1844,101 @@ impl SharedFontBundle {
         sans_embedded: Option<&[u8]>,
         serif_embedded: Option<&[u8]>,
     ) -> Self {
-        let primary = SharedAssetStore::default();
+        Self::load_from_stores(
+            &SharedAssetStore::default(),
+            data_dir,
+            sans_stem,
+            serif_stem,
+            sans_embedded,
+            serif_embedded,
+        )
+    }
+
+    /// Resolve full Sans and Serif fonts from `/var/local/kindle-shared` (or
+    /// `<data_dir>/shared-fonts`), falling back to an embedded startup-subset
+    /// Sans font stored strictly under `StartupSansSC-Regular` in the per-app
+    /// fallback store when the full shared font pack is not installed yet.
+    pub fn load_from_shared_store_with_startup_fallback(
+        data_dir: &Path,
+        sans_stem: &str,
+        serif_stem: &str,
+        startup_subset_sans: Option<&[u8]>,
+    ) -> Self {
+        Self::load_from_stores(
+            &SharedAssetStore::default(),
+            data_dir,
+            sans_stem,
+            serif_stem,
+            startup_subset_sans,
+            None,
+        )
+    }
+
+    fn load_from_stores(
+        primary: &SharedAssetStore,
+        data_dir: &Path,
+        sans_stem: &str,
+        serif_stem: &str,
+        sans_embedded: Option<&[u8]>,
+        serif_embedded: Option<&[u8]>,
+    ) -> Self {
+        use kindle_fonts::{MIN_FULL_CJK_FONT_BYTES, STARTUP_SUBSET_SANS_STEM};
+
         let fallback_root = data_dir.join("shared-fonts");
         let fallback = SharedAssetStore::with_min_free_bytes(&fallback_root, 0);
 
         let resolve_one = |stem: &str, embedded: Option<&[u8]>| -> (PathBuf, Option<PathBuf>) {
-            // 1. Fast read-only lookup in `/var/local/kindle-shared` (zero write/repack).
-            if let Ok(Some(existing)) = primary.find_existing(FONTS_SUBDIR, stem, "otf") {
-                return (PathBuf::from(DEFAULT_SHARED_ROOT), Some(existing));
+            let expects_full_cjk = stem.starts_with("Noto");
+            let min_full = if expects_full_cjk {
+                MIN_FULL_CJK_FONT_BYTES
+            } else {
+                1
+            };
+
+            // 1. Prefer full-size installed font in `/var/local/kindle-shared`.
+            if let Ok(Some(existing)) =
+                primary.find_existing_with_min_bytes(FONTS_SUBDIR, stem, "otf", min_full)
+            {
+                return (primary.root().to_path_buf(), Some(existing));
             }
-            // 2. Fast read-only lookup in per-app fallback store.
-            if let Ok(Some(existing)) = fallback.find_existing(FONTS_SUBDIR, stem, "otf") {
+            // 2. Prefer full-size installed font in per-app fallback store.
+            if let Ok(Some(existing)) =
+                fallback.find_existing_with_min_bytes(FONTS_SUBDIR, stem, "otf", min_full)
+            {
                 return (fallback_root.clone(), Some(existing));
             }
-            // 3. First-time install only when missing and embedded bytes provided.
+            // 3. First-time install when missing and embedded bytes provided.
             if let Some(raw) = embedded {
-                if let Ok(entry) = primary.ensure_repacked_otf(stem, raw) {
-                    return (PathBuf::from(DEFAULT_SHARED_ROOT), Some(entry.path));
+                let is_startup_subset =
+                    expects_full_cjk && (raw.len() as u64) < MIN_FULL_CJK_FONT_BYTES;
+                if is_startup_subset {
+                    // Never pollute `/var/local/kindle-shared` or the full Noto stem with a small subset.
+                    if let Ok(entry) =
+                        fallback.ensure_repacked_otf(STARTUP_SUBSET_SANS_STEM, raw)
+                    {
+                        return (fallback_root.clone(), Some(entry.path));
+                    }
+                } else {
+                    if let Ok(entry) = primary.ensure_repacked_otf(stem, raw) {
+                        return (primary.root().to_path_buf(), Some(entry.path));
+                    }
+                    if let Ok(entry) = fallback.ensure_repacked_otf(stem, raw) {
+                        return (fallback_root.clone(), Some(entry.path));
+                    }
                 }
-                if let Ok(entry) = fallback.ensure_repacked_otf(stem, raw) {
-                    return (fallback_root.clone(), Some(entry.path));
+            }
+            // 4. Last-resort read-only lookup for any existing subset in fallback/primary.
+            if expects_full_cjk {
+                if let Ok(Some(existing)) =
+                    fallback.find_existing(FONTS_SUBDIR, STARTUP_SUBSET_SANS_STEM, "otf")
+                {
+                    return (fallback_root.clone(), Some(existing));
+                }
+                if let Ok(Some(existing)) = primary.find_existing(FONTS_SUBDIR, stem, "otf") {
+                    return (primary.root().to_path_buf(), Some(existing));
+                }
+                if let Ok(Some(existing)) = fallback.find_existing(FONTS_SUBDIR, stem, "otf") {
+                    return (fallback_root.clone(), Some(existing));
                 }
             }
             (fallback_root.clone(), None)
@@ -2081,5 +2159,72 @@ mod tests {
         let hits_before = reg.atlas().hits();
         let _ = reg.glyph(FontFamily::Sans, 20.0, 'A').expect("still cached");
         assert_eq!(reg.atlas().hits(), hits_before + 1);
+    }
+
+    #[test]
+    fn startup_subset_never_poisons_shared_noto_stem_and_full_font_wins() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "kdk-font-poison-{}-{nonce}",
+            std::process::id()
+        ));
+        let primary_dir = root.join("shared");
+        let data_dir = root.join("app-data");
+        std::fs::create_dir_all(&primary_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let primary = SharedAssetStore::with_min_free_bytes(&primary_dir, 0);
+        let tiny_subset = vec![0x00u8; 22 * 1024]; // 22 KiB subset (non-OTTO dummy bytes)
+        let bundle = SharedFontBundle::load_from_stores(
+            &primary,
+            &data_dir,
+            "NotoSansSC-Regular",
+            "NotoSerifSC-Regular",
+            Some(&tiny_subset),
+            None,
+        );
+        // Primary shared store must remain completely untouched under NotoSansSC-Regular.
+        assert!(
+            primary
+                .find_existing(FONTS_SUBDIR, "NotoSansSC-Regular", "otf")
+                .unwrap()
+                .is_none()
+        );
+        let sans_path = bundle.sans_path.expect("subset stored privately");
+        assert!(sans_path.starts_with(data_dir.join("shared-fonts")));
+        assert!(
+            sans_path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("StartupSansSC-Regular.")
+        );
+
+        // Now install both a tiny subset impostor AND a full 300 KiB font in primary.
+        let full_font = vec![0x42u8; 300 * 1024];
+        let full_entry = primary
+            .ensure_repacked_otf("NotoSansSC-Regular", &full_font)
+            .unwrap();
+        let _impostor = primary
+            .ensure_repacked_otf("NotoSansSC-Regular", &tiny_subset)
+            .unwrap();
+
+        // Lookup must pick the full 300 KiB font over the newer 22 KiB impostor.
+        let bundle2 = SharedFontBundle::load_from_stores(
+            &primary,
+            &data_dir,
+            "NotoSansSC-Regular",
+            "NotoSerifSC-Regular",
+            Some(&tiny_subset),
+            None,
+        );
+        assert_eq!(bundle2.sans_path.as_deref(), Some(full_entry.path.as_path()));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

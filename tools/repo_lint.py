@@ -30,7 +30,7 @@ FORBIDDEN_SLINT_DEPS: tuple[str, ...] = (
 
 # Allowed `[dependencies]` keys per crate (crate dir name -> (required_allowed, optional_allowed)).
 CRATE_DEP_BUDGETS: dict[str, tuple[set[str], set[str]]] = {
-    "kindle-diag": (set(), set()),
+    "kindle-diag": (set(), {"log"}),
     "kindle-ime": (set(), set()),
     "kindle-local-import": ({"kindle-hw"}, set()),
     "kindle-text-layout": (set(), set()),

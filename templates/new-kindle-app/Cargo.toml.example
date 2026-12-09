@@ -9,6 +9,7 @@ default = ["skrifa-font"]
 skrifa-font = ["kindle-eink-ui/skrifa-font"]
 
 [dependencies]
+kindle-diag = { path = "third_party/kindle-dev-kit/crates/kindle-diag" }
 kindle-eink-ui = { path = "third_party/kindle-dev-kit/crates/kindle-eink-ui", default-features = false }
 kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 kindle-hot-pages = { path = "third_party/kindle-dev-kit/crates/kindle-hot-pages" }
@@ -24,6 +25,7 @@ kindle-fonts = { path = "third_party/kindle-dev-kit/crates/kindle-fonts" }
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
+panic = "abort"
 strip = true
 
 [profile.release.package.kindle-eink-ui]
