@@ -31,7 +31,7 @@ pub use controller::{
 pub use scene::{
     CompositePageScene, ImageLightboxState, NormalizedInkPoint, PageScene, ReflowableInkStroke,
 };
-pub use view::render_reader_view;
+pub use view::{render_reader_view, render_reader_view_mapped};
 
 #[cfg(test)]
 mod tests {
@@ -392,5 +392,92 @@ mod tests {
         ctrl.apply_action(ReaderAction::ToggleBookmark, None, t0 + Duration::from_secs(71));
         assert!(ctrl.is_current_bookmarked());
         assert_eq!(ctrl.bookmarks().len(), 1);
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    enum HostAction {
+        Reader(ReaderAction),
+    }
+
+    struct HostMappedApp {
+        controller: ReaderController,
+        scene: PageScene,
+        toc: Vec<TocItem>,
+        last_ext: Option<String>,
+        now: Instant,
+    }
+
+    impl EinkApp for HostMappedApp {
+        type Action = HostAction;
+
+        fn update(&mut self, action: HostAction, ctx: &mut AppContext<HostAction>) {
+            let HostAction::Reader(ra) = action;
+            let res = self.controller.apply_action(ra, None, self.now);
+            if let Some(id) = res.extension_triggered {
+                self.last_ext = Some(id);
+            }
+            ctx.request_refresh(res.refresh_intent);
+        }
+
+        fn view(&self, ui: &mut Ui<'_, HostAction>) {
+            render_reader_view_mapped(
+                ui,
+                &self.controller,
+                &self.scene,
+                &self.toc,
+                HostAction::Reader,
+            );
+        }
+    }
+
+    #[test]
+    fn render_reader_view_mapped_and_kpw6_chrome_dirty_ratio_under_25_percent() {
+        let kpw6_text = TextControlState::for_profile(DeviceProfile::Paperwhite6);
+        assert!(!kpw6_text.emr_ink_enabled);
+        assert_eq!(kpw6_text.margins, kindle_book_kit::ReaderMargins::STANDARD);
+
+        let now = Instant::now();
+        let mut ctrl = ReaderController::new(
+            "b1",
+            "Demo Comic",
+            ControlProfile::Comic(ComicControlState::default()),
+            now,
+        );
+        ctrl.set_chapter_info(0, 3, "Ch 1", 0, 10);
+        ctrl.panel.display.supports_warmth = true;
+        ctrl.panel.extensions = vec![
+            ReaderExtensionSlot::new("source_settings", "Source")
+                .with_placement(SlotPlacement::TopBar),
+        ];
+        let img = GrayImageRef::new(Arc::from(vec![0xE8u8; 64 * 96]), 64, 96, 1, SurfaceClass::PhotoRaw);
+        let app = HostMappedApp {
+            controller: ctrl,
+            scene: PageScene::FullBleedRaster(img),
+            toc: vec![TocItem::new(0, "Ch 1")],
+            last_ext: None,
+            now,
+        };
+        let backend = HeadlessBackend::new_kpw6();
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
+        assert_eq!((theme.logical_width, theme.logical_height), (636, 848));
+        assert_eq!((theme.physical_width, theme.physical_height), (1272, 1696));
+
+        let mut rt = EinkRuntime::new(app, backend, theme);
+        let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+        let _ = rt.dispatch(HostAction::Reader(ReaderAction::ToggleChrome)).unwrap();
+        let toggle_dirty = rt.backend().last_frame().unwrap().dirty_ratio;
+        assert!(
+            toggle_dirty < 0.25,
+            "KPW6 unified reader chrome toggle dirty ratio must be < 0.25, got {toggle_dirty:.4}"
+        );
+        rt.backend().assert_min_touch_targets(rt.arena());
+        rt.backend().assert_du_updates_strictly_binary();
+
+        let _ = rt
+            .dispatch(HostAction::Reader(ReaderAction::Extension(
+                "source_settings".into(),
+            )))
+            .unwrap();
+        assert_eq!(rt.app().last_ext.as_deref(), Some("source_settings"));
     }
 }

@@ -89,6 +89,18 @@ impl TextControlState {
         }
     }
 
+    /// Profile-calibrated defaults (orientation-invariant so KPW6 landscape
+    /// never enables Scribe EMR ink or wide margins).
+    pub fn for_profile(profile: kindle_hw::profile::DeviceProfile) -> Self {
+        let scribe = profile.is_scribe();
+        Self {
+            font_size_px: if scribe { 24.0 } else { 22.0 },
+            margins: ReaderMargins::for_profile(profile),
+            emr_ink_enabled: scribe,
+            ..Self::default()
+        }
+    }
+
     pub fn set_font_size(&mut self, px: f32) {
         if px.is_finite() {
             self.font_size_px = px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);

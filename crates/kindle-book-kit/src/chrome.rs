@@ -99,6 +99,16 @@ impl ReaderMargins {
             Self::STANDARD
         }
     }
+
+    /// Profile-aware default margins (orientation-invariant so KPW6 landscape
+    /// keeps compact margins rather than adopting Scribe wide margins).
+    pub const fn for_profile(profile: kindle_hw::profile::DeviceProfile) -> Self {
+        if profile.is_scribe() {
+            Self::WIDE
+        } else {
+            Self::STANDARD
+        }
+    }
 }
 
 /// Shared reader typography and interaction settings state model.
@@ -148,6 +158,16 @@ impl ReaderTypographyPrefs {
         let mut prefs = Self::default();
         prefs.margins = ReaderMargins::for_logical_width(logical_width);
         if logical_width >= 760 {
+            prefs.font_size_px = 24.0;
+        }
+        prefs
+    }
+
+    /// Profile-calibrated defaults (orientation-invariant across portrait and landscape).
+    pub fn for_profile(profile: kindle_hw::profile::DeviceProfile) -> Self {
+        let mut prefs = Self::default();
+        prefs.margins = ReaderMargins::for_profile(profile);
+        if profile.is_scribe() {
             prefs.font_size_px = 24.0;
         }
         prefs

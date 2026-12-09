@@ -788,7 +788,7 @@ const VIEWER_HTML: &str = r#"<!doctype html>
 <body>
   <div class="bar">
     <button id="btn-ksc" onclick="setProfile('ksc')">KSC (930x1240)</button>
-    <button id="btn-kpw6" onclick="setProfile('kpw6')">KPW6 (632x840)</button>
+    <button id="btn-kpw6" onclick="setProfile('kpw6')">KPW6 (636x848)</button>
     <button id="btn-rot" onclick="postAction('/api/rotate')">Rotate</button>
     <button id="btn-dark" onclick="postAction('/api/dark')">Dark Mode</button>
     <button id="btn-heat" onclick="postAction('/api/heatmap')">EPDC Heatmap</button>
@@ -955,7 +955,7 @@ mod tests {
         let kpw = session.handle_request("POST", "/api/profile?device=kpw6");
         assert_eq!(kpw.status, "200 OK");
         assert!(String::from_utf8_lossy(&kpw.body).contains("\"profile\":\"kpw6\""));
-        assert_eq!(session.runtime().theme().logical_width, 632);
+        assert_eq!(session.runtime().theme().logical_width, 636);
 
         let dark = session.handle_request("POST", "/api/dark");
         assert_eq!(dark.status, "200 OK");
@@ -964,7 +964,7 @@ mod tests {
 
         let rot = session.handle_request("POST", "/api/rotate");
         assert_eq!(rot.status, "200 OK");
-        assert_eq!(session.runtime().theme().logical_width, 840);
+        assert_eq!(session.runtime().theme().logical_width, 848);
 
         let missing = session.handle_request("GET", "/unknown");
         assert_eq!(missing.status, "404 Not Found");

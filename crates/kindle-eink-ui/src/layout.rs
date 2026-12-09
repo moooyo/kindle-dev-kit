@@ -926,7 +926,7 @@ mod tests {
         let fonts = FontRegistry::new_fallback();
         for (profile, expected_w, expected_h, min_touch) in [
             (DeviceProfile::Scribe, 930, 1240, 56),
-            (DeviceProfile::Paperwhite6, 632, 840, 48),
+            (DeviceProfile::Paperwhite6, 636, 848, 48),
         ] {
             let theme = ThemeMetrics::for_profile(profile, false);
             let mut arena: FrameArena<u32> = FrameArena::new();

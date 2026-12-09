@@ -1,4 +1,4 @@
-//! Headless KSC (`930x1240` / `1860x2480`) and KPW6 (`632x840` / `1272x1696`)
+//! Headless KSC (`930x1240` / `1860x2480`) and KPW6 (`636x848` / `1272x1696`)
 //! simulator backend with E-ink hardware protocol audit assertions and
 //! zero-dependency 8-bit grayscale PNG export.
 
@@ -51,7 +51,7 @@ impl HeadlessBackend {
         Self::new_for_profile(DeviceProfile::Scribe, Rotation::Deg0, false)
     }
 
-    /// Create a Kindle Paperwhite 6 (`632x840` logical / `1272x1696` physical) backend.
+    /// Create a Kindle Paperwhite 6 (`636x848` logical / `1272x1696` physical) backend.
     pub fn new_kpw6() -> Self {
         Self::new_for_profile(DeviceProfile::Paperwhite6, Rotation::Deg0, false)
     }

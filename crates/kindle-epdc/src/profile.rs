@@ -78,7 +78,7 @@ impl DeviceProfile {
     pub const fn portrait_logical_size(self) -> (u32, u32) {
         match self {
             Self::Paperwhite5 => (618, 824),
-            Self::Paperwhite6 => (632, 840),
+            Self::Paperwhite6 => (636, 848),
             Self::Scribe | Self::Scribe2 => (930, 1240),
             Self::Scribe3 | Self::Scribe3NoFrontlight => (990, 1320),
         }
@@ -140,7 +140,7 @@ mod tests {
     fn profile_geometry_capabilities_and_native_fb_mapping() {
         assert_eq!(DeviceProfile::Paperwhite5.logical_size(false), (618, 824));
         assert_eq!(DeviceProfile::Paperwhite5.native_framebuffer_size(), (1236, 1648));
-        assert_eq!(DeviceProfile::Paperwhite6.logical_size(false), (632, 840));
+        assert_eq!(DeviceProfile::Paperwhite6.logical_size(false), (636, 848));
         assert_eq!(DeviceProfile::Paperwhite6.native_framebuffer_size(), (1272, 1696));
         assert_eq!(DeviceProfile::Scribe.logical_size(false), (930, 1240));
         assert_eq!(DeviceProfile::Scribe.logical_size(true), (1240, 930));

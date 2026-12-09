@@ -163,9 +163,9 @@ impl ThemeMetrics {
             header_height: if scribe { 72 } else { 60 },
             toolbar_height: if scribe { 74 } else { 64 },
             bottom_nav_height: if scribe { 76 } else { 64 },
-            tab_strip_height: if scribe { 52 } else { 46 },
+            tab_strip_height: if scribe { 52 } else { 48 },
             page_bar_height: if scribe { 68 } else { 58 },
-            keyboard_height: if scribe { 370 } else { 300 },
+            keyboard_height: if scribe { 406 } else { 344 },
             row_height: if scribe { 60 } else { 52 },
 
             gap_sm: if scribe { 10 } else { 8 },
@@ -265,19 +265,20 @@ mod tests {
         assert_eq!(ksc.margin, 36);
         assert_eq!(ksc.header_height, 72);
         assert_eq!(ksc.toolbar_height, 74);
-        assert_eq!(ksc.keyboard_height, 370);
+        assert_eq!(ksc.keyboard_height, 406);
         assert_eq!(ksc.palette.ink, Gray(0x11));
         assert_eq!(ksc.palette.paper, Gray(0xFF));
 
         let kpw6 = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, true);
         assert!(!kpw6.scribe);
-        assert_eq!((kpw6.logical_width, kpw6.logical_height), (632, 840));
+        assert_eq!((kpw6.logical_width, kpw6.logical_height), (636, 848));
         assert_eq!((kpw6.physical_width, kpw6.physical_height), (1272, 1696));
         assert_eq!(kpw6.touch, 48);
         assert_eq!(kpw6.margin, 20);
         assert_eq!(kpw6.header_height, 60);
         assert_eq!(kpw6.toolbar_height, 64);
-        assert_eq!(kpw6.keyboard_height, 300);
+        assert_eq!(kpw6.tab_strip_height, 48);
+        assert_eq!(kpw6.keyboard_height, 344);
         assert_eq!(kpw6.palette.ink, Gray(0xEE));
         assert_eq!(kpw6.palette.paper, Gray(0x11));
     }

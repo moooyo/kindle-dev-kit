@@ -122,11 +122,12 @@ pub fn cover_card<A>(
     on_tap: A,
 ) -> NodeId {
     let t = *ui.theme();
-    let cover_h = if t.scribe { 240 } else { 176 };
+    let cover_h = if t.scribe { 240 } else { 148 };
+    let card_gap = if t.scribe { t.gap_sm } else { 6 };
     let card = ui.panel(
         LayoutStyle::fill_width()
-            .with_padding(Edges::all(t.gap_sm))
-            .with_gap(t.gap_sm)
+            .with_padding(Edges::all(card_gap))
+            .with_gap(card_gap)
             .with_align(Align::Stretch),
         BoxStyle::bordered(Some(t.palette.paper), t.palette.weak_line, t.rule_width),
         |ui| {
@@ -199,6 +200,7 @@ pub fn action_button<A>(
 
     let btn = ui.panel(
         LayoutStyle::default()
+            .with_width(Size::Min(t.touch))
             .with_height(Size::Fixed(t.touch))
             .with_padding(Edges::vh(0, t.gap_md))
             .with_align(Align::Center)
@@ -555,7 +557,7 @@ pub fn sleep_screen<A>(
             .with_align(Align::Center)
             .with_justify(Justify::Center)
             .with_gap(t.gap_md),
-        BoxStyle::solid(Gray::WHITE),
+        BoxStyle::solid(t.palette.paper),
         |ui| {
             if let Some(img) = cover {
                 ui.image(img, ImageFit::Contain, LayoutStyle::fill());
@@ -1004,7 +1006,7 @@ pub fn slider<A>(
     // segment stays crisp and easy to tap on both KSC and KPW6.
     let span = (hi - lo).max(0);
     let total_steps = if span == 0 { 1 } else { (span / step).max(1) };
-    let max_buckets = if t.scribe { 9 } else { 7 };
+    let max_buckets = if t.scribe { 9 } else { 5 };
     let bucket_count = (total_steps as usize + 1).clamp(2, max_buckets);
 
     ui.vstack(
