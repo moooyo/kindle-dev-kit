@@ -34,6 +34,10 @@ REQUIRED_HOT_OPT3_CRATES: tuple[str, ...] = (
     "kindle-eink-ui",
     "kindle-hw",
     "kindle-imaging",
+    "kindle-reader-kit",
+    "kindle-text-layout",
+    "bili-crypto",
+    "wasmi",
 )
 
 # Allowed `[dependencies]` keys per crate (crate dir name -> (required_allowed, optional_allowed)).
@@ -102,6 +106,8 @@ _LOCAL_FONT_FP_RE = re.compile(r"\bfn\s+compute_font_fingerprint\b")
 _LOCAL_KTHM_RE = re.compile(
     r'b"KTHM"|\bconst\s+KTHM_MAGIC\b|\bfn\s+(?:encode_kthm|decode_kthm)\b|\bstruct\s+CoverThumbStore\b'
 )
+_FRONTLIGHT_NAME_BUG_RE = re.compile(r"LightCapabilities::from_profile\([^)]*\.name\(\)")
+_LOCAL_INK_RASTER_RE = re.compile(r"\bfn\s+(?:rasterize_saved_strokes|rasterize_persisted_stroke)\b")
 _SHARED_FONT_STAGE_RE = re.compile(r"\b(?:NotoSansSC|NotoSerifSC)\b")
 _FONT_STAGE_VERB_RE = re.compile(r"\b(?:gunzip|gzip\s+-d|zcat|cp|install|unzip)\b")
 
@@ -224,7 +230,7 @@ def check_no_slint_dependencies(root: Path) -> list[str]:
 
 
 def _is_stdlib_module(name: str) -> bool:
-    if name in sys.builtin_module_names:
+    if name in sys.builtin_module_names or name == "tomllib":
         return True
     if hasattr(sys, "stdlib_module_names") and name in sys.stdlib_module_names:
         return True
@@ -581,6 +587,16 @@ def check_app(app_root: Path) -> list[str]:
             errors.append(
                 f"{rel}: local `KTHM` thumbnail codec / CoverThumbStore detected "
                 "(use `kindle_comic_kit::CoverThumbStore`)"
+            )
+        if _FRONTLIGHT_NAME_BUG_RE.search(stripped):
+            errors.append(
+                f"{rel}: `LightCapabilities::from_profile(...name())` passes display name instead of profile id "
+                "(use `kindle_eink_ui::app_runner::resolve_frontlight_capabilities`)"
+            )
+        if _LOCAL_INK_RASTER_RE.search(stripped):
+            errors.append(
+                f"{rel}: duplicated app-local EMR ink rasterizer detected "
+                "(use `kindle_eink_ui::stylus::replay_saved_strokes`)"
             )
 
     # 6. No raw >2 MiB fonts staged into per-app release ZIPs in scripts/build-kindle.sh.

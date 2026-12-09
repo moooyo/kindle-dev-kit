@@ -2,20 +2,24 @@
 //! light/dark x portrait/landscape) and 500-turn / 100-sleep-wake RSS & FD
 //! soak test suite.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 static PROCESS_RSS_LOCK: Mutex<()> = Mutex::new(());
 
+use kindle_eink_ui::icons::IconId;
 use kindle_eink_ui::types::{
-    BoxStyle, Edges, FontFamily, LayoutStyle, PressStyle, RefreshIntent, Size, TextStyle,
+    BoxStyle, Edges, FontFamily, GrayImageRef, ImageFit, InkStrokeOverlay, InlineImageSlot,
+    LayoutStyle, PressStyle, RectI32, RefreshIntent, Size, SurfaceClass, TextStyle,
 };
+use kindle_eink_ui::widgets::{bottom_nav, modal_dialog, page_header};
 use kindle_eink_ui::{
     AppContext, EinkApp, EinkRuntime, EventLoopCore, FontRegistry, HeadlessBackend, PreviewConfig,
     PreviewSession, Rotation, ThemeMetrics, Ui,
 };
 use kindle_hw::profile::DeviceProfile;
 use kindle_hw::supervisor_sock::{IpcMessage, IpcMsgType};
+use kindle_text_layout::{BlockBoxSpec, EstimateMeasurer, LayoutConfig, paginate_with_blocks};
 
 #[derive(Clone, Debug)]
 enum SoakAction {
@@ -281,5 +285,188 @@ fn soak_500_page_turns_and_100_sleep_wake_cycles_leak_zero_fds_and_bound_rss() {
             rss_delta_kb < 16 * 1024,
             "RSS growth too high across 500 turns + 100 sleep/wake cycles: +{rss_delta_kb} KiB"
         );
+    }
+}
+
+#[test]
+fn golden_production_scenes_ksc_and_kpw6_light_dark_0_180_invariants() {
+    let _guard = PROCESS_RSS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    #[derive(Clone, Copy)]
+    enum SceneKind {
+        IllustratedReader,
+        ShelfWithNav,
+        ModalOverlay,
+    }
+
+    struct ProdSceneApp {
+        kind: SceneKind,
+        profile: DeviceProfile,
+    }
+
+    impl EinkApp for ProdSceneApp {
+        type Action = u8;
+
+        fn update(&mut self, _: u8, _: &mut AppContext<u8>) {}
+
+        fn view(&self, ui: &mut Ui<'_, u8>) {
+            let t = *ui.theme();
+            let (lw, lh) = self.profile.logical_size(false);
+            match self.kind {
+                SceneKind::IllustratedReader => {
+                    let p1 = "Chapter 1: Silent Spring on E-ink displays.";
+                    let p2 = "Paragraph strictly below the reserved illustration box.";
+                    let source: Arc<str> = Arc::from(format!("{p1}\n{p2}"));
+                    let cfg = LayoutConfig {
+                        width: (lw as f32 - 80.0).max(200.0),
+                        height: (lh as f32 - 120.0).max(200.0),
+                        font_size: 20.0,
+                        ..LayoutConfig::default()
+                    };
+                    let doc = paginate_with_blocks(
+                        &source,
+                        &cfg,
+                        &EstimateMeasurer,
+                        &[BlockBoxSpec {
+                            byte_offset: p1.len() + 1,
+                            width: 240.0,
+                            height: 140.0,
+                            tag: 1,
+                        }],
+                    );
+                    let page = Arc::new(doc.pages.into_iter().next().unwrap());
+                    assert_eq!(page.block_boxes.len(), 1);
+                    let bx = page.block_boxes[0];
+                    // Assert zero vertical overlap between illustration box and text lines.
+                    for line in &page.lines {
+                        let line_end = line.y + cfg.line_height();
+                        let box_end = bx.y + bx.height;
+                        assert!(
+                            line_end <= bx.y + 0.5 || line.y >= box_end - 0.5,
+                            "text line y={}..{} overlapped illustration y={}..{}",
+                            line.y,
+                            line_end,
+                            bx.y,
+                            box_end
+                        );
+                    }
+                    let img_px: Vec<u8> = (0..(120 * 70))
+                        .map(|i| if (i / 120 + i % 120) % 4 == 0 { 40 } else { 190 })
+                        .collect();
+                    let slot = InlineImageSlot {
+                        rect: RectI32::new(
+                            bx.x.round() as i32,
+                            bx.y.round() as i32,
+                            bx.width.round() as i32,
+                            bx.height.round() as i32,
+                        ),
+                        image: GrayImageRef::from_vec(img_px, 120, 70, 1, SurfaceClass::PhotoRaw),
+                        fit: ImageFit::Contain,
+                    };
+                    let ink = Arc::from([InkStrokeOverlay {
+                        is_eraser: false,
+                        width_px: 4.0,
+                        points: Arc::from([(6_000, 45_000, 2800), (35_000, 47_000, 2800)]),
+                    }]);
+                    ui.panel(
+                        LayoutStyle::fill().with_padding(Edges::all(40)),
+                        BoxStyle::solid(t.palette.paper),
+                        |ui| {
+                            ui.rich_text_page_with_ink(
+                                source,
+                                page,
+                                cfg,
+                                FontFamily::Serif,
+                                t.palette.ink,
+                                Some(t.palette.paper),
+                                Arc::from([]),
+                                Arc::from([slot]),
+                                ink,
+                                LayoutStyle::fill(),
+                            );
+                        },
+                    );
+                }
+                SceneKind::ShelfWithNav => {
+                    ui.vstack(LayoutStyle::fill(), |ui| {
+                        page_header(ui, "Library", None, Some((IconId::Settings, 4u8)));
+                        ui.panel(
+                            LayoutStyle::fill_width().with_height(Size::Flex(1)),
+                            BoxStyle::solid(t.palette.paper),
+                            |ui| {
+                                ui.text("Featured Shelf Item", TextStyle::new(22, t.palette.ink));
+                            },
+                        );
+                        bottom_nav(
+                            ui,
+                            &[
+                                (IconId::Book, "Shelf", 1u8),
+                                (IconId::Search, "Search", 2u8),
+                                (IconId::Settings, "Settings", 3u8),
+                            ],
+                            0,
+                        );
+                    });
+                }
+                SceneKind::ModalOverlay => {
+                    ui.zstack(LayoutStyle::fill(), |ui| {
+                        ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
+                            ui.text("Underlying Page", TextStyle::new(20, t.palette.ink));
+                        });
+                        modal_dialog(
+                            ui,
+                            "Confirm Action",
+                            "Delete cached chapter data? User highlights are preserved.",
+                            ("Delete", 2u8),
+                            Some(("Cancel", 1u8)),
+                        );
+                    });
+                }
+            }
+        }
+    }
+
+    for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+        for dark in [false, true] {
+            for kind in [
+                SceneKind::IllustratedReader,
+                SceneKind::ShelfWithNav,
+                SceneKind::ModalOverlay,
+            ] {
+                let render_rot = |rot: Rotation| {
+                    let backend = HeadlessBackend::new_for_profile(profile, rot, false);
+                    let theme = ThemeMetrics::for_profile(profile, dark);
+                    let mut rt = EinkRuntime::new(ProdSceneApp { kind, profile }, backend, theme);
+                    let _ = rt
+                        .render_frame(RefreshIntent::FastFirstScreen { fast_text: true })
+                        .unwrap();
+                    rt.backend().assert_du_updates_strictly_binary();
+                    rt.backend().assert_min_touch_targets(rt.arena());
+                    let (upright, _, _) = rt.backend().snapshot_upright_luma();
+                    let png = rt.backend().encode_png().unwrap();
+                    (upright, png)
+                };
+
+                let (up0, png0) = render_rot(Rotation::Deg0);
+                let (up180, _png180) = render_rot(Rotation::Deg180);
+                let (_up0_b, png0_b) = render_rot(Rotation::Deg0);
+
+                // Determinism & 0° / 180° upright visual equivalence.
+                assert_eq!(fnv1a64(&png0), fnv1a64(&png0_b));
+                assert_eq!(
+                    fnv1a64(&up0),
+                    fnv1a64(&up180),
+                    "0° and 180° upright snapshots must match pixel-for-pixel ({profile:?} dark={dark})"
+                );
+
+                // Contrast & visible ink assertions.
+                let min_l = *up0.iter().min().unwrap();
+                let max_l = *up0.iter().max().unwrap();
+                assert!(
+                    max_l.saturating_sub(min_l) >= 180,
+                    "insufficient contrast ({min_l}..{max_l}) for {profile:?} dark={dark}"
+                );
+            }
+        }
     }
 }

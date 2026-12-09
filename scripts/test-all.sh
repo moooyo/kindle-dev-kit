@@ -232,6 +232,7 @@ echo "==> C kindled resident daemon host tests"
     "$ROOT/c/kindled/tests/test_kindled.c" \
     -o "$TMP_BIN/test_kindled"
 "$TMP_BIN/test_kindled" "$TMP_BIN/kindled"
+python3 "$ROOT/c/kindled/tests/test_kindled_dbus.py" "$TMP_BIN/kindled"
 
 echo "==> Rust kindle-eink-ui zero-skrifa feature check"
 CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-eink-ui --no-default-features --manifest-path "$ROOT/Cargo.toml"
@@ -365,6 +366,9 @@ if command -v zig >/dev/null 2>&1; then
     if [ -n "$QEMU_ARM" ]; then
         echo "==> QEMU ARMv7 NEON parity tests ($QEMU_ARM)"
         "$QEMU_ARM" "$TMP_BIN/test_imaging_neon.arm"
+    elif [ "${KINDLE_REQUIRE_QEMU:-0}" = "1" ]; then
+        echo "ERROR: KINDLE_REQUIRE_QEMU=1 but qemu-arm not found" >&2
+        exit 1
     fi
     zig cc -target arm-linux-gnueabihf.2.4 -mcpu=cortex_a8 -mfpu=vfpv3-d16 -mfloat-abi=hard \
         "${CFLAGS[@]}" -fPIE -pie \

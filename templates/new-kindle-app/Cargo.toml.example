@@ -37,6 +37,9 @@ opt-level = 3
 [profile.release.package.kindle-imaging]
 opt-level = 3
 
+[profile.release.package.kindle-text-layout]
+opt-level = 3
+
 [profile.release.package.skrifa]
 opt-level = "z"
 
