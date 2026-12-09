@@ -245,7 +245,10 @@ int main(int argc, char **argv) {
     bool cover_sleep = true;
     bool wait_display_ready = true;
     bool detached = false;
-    char *app_argv_buf[48];
+    bool explicit_dashdash = false;
+    char *extra_argv_buf[44];
+    size_t extra_argc = 0;
+    char *app_argv_buf[52];
     size_t app_argc = 0;
 
 #ifdef APP_HOME_ENV_VAR
@@ -318,16 +321,17 @@ int main(int argc, char **argv) {
                    strcmp(argv[i], "--library-catalog-worker") == 0) {
             /* Accepted launcher mode flags (foreground supervision). */
         } else if (strcmp(argv[i], "--") == 0) {
+            explicit_dashdash = true;
             int j = i + 1;
             if (j < argc && path_ends_with_leaf(argv[j], bin_leaf)) {
                 exe_override = argv[j++];
             }
-            for (; j < argc && app_argc + 1 < 48; ++j) {
-                app_argv_buf[app_argc++] = argv[j];
+            for (; j < argc && extra_argc < 44; ++j) {
+                extra_argv_buf[extra_argc++] = argv[j];
             }
             break;
-        } else if (app_argc + 1 < 48) {
-            app_argv_buf[app_argc++] = argv[i];
+        } else if (extra_argc < 44) {
+            extra_argv_buf[extra_argc++] = argv[i];
         }
     }
 
@@ -403,11 +407,29 @@ int main(int argc, char **argv) {
     }
 #endif
 
-    /* Default child arguments if none were supplied via CLI. */
-    if (app_argc == 0) {
-        app_argv_buf[app_argc++] = (char *)"--kindle";
-        app_argv_buf[app_argc++] = (char *)"--data-dir";
-        app_argv_buf[app_argc++] = data_dir;
+    /* Build POSIX execv() argv: argv[0] MUST be the executable path so the child
+     * binary's argv.skip(1) sees every real flag (starting with `--kindle`). */
+    app_argv_buf[app_argc++] = exe_path;
+    if (!explicit_dashdash) {
+        bool has_kindle = false;
+        bool has_data_dir = false;
+        for (size_t i = 0; i < extra_argc; ++i) {
+            if (strcmp(extra_argv_buf[i], "--kindle") == 0) {
+                has_kindle = true;
+            } else if (strcmp(extra_argv_buf[i], "--data-dir") == 0) {
+                has_data_dir = true;
+            }
+        }
+        if (!has_kindle) {
+            app_argv_buf[app_argc++] = (char *)"--kindle";
+        }
+        if (!has_data_dir) {
+            app_argv_buf[app_argc++] = (char *)"--data-dir";
+            app_argv_buf[app_argc++] = data_dir;
+        }
+    }
+    for (size_t i = 0; i < extra_argc && app_argc + 1 < 52; ++i) {
+        app_argv_buf[app_argc++] = extra_argv_buf[i];
     }
     app_argv_buf[app_argc] = NULL;
 

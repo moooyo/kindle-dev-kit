@@ -116,6 +116,46 @@ echo "==> Starter app template C launcher host compile + POSIX launch.sh check"
     -o "$TMP_BIN/starter_app_launcher"
 sh -n "$ROOT/templates/new-kindle-app/packaging/kindle/launch.sh"
 
+echo "==> Generic C launcher host compile + execv argv[0] verification"
+"$CC_BIN" "${CFLAGS[@]}" \
+    -I "$ROOT/c/launcher" \
+    -I "$ROOT/c/kindled" \
+    -DAPP_ID=\"testapp\" \
+    -DAPP_BIN_LEAF=\"testapp\" \
+    -DAPP_LAUNCHER_LEAF=\"testapp-launcher\" \
+    "$ROOT/c/hot_pages/kindle_hot_pages.c" \
+    "$ROOT/c/dbus_lipc/kindle_dbus.c" \
+    "$ROOT/c/dbus_lipc/kindle_upstart_dbus.c" \
+    "$ROOT/c/dbus_lipc/kindle_power_observer.c" \
+    "$ROOT/c/native_query/kindle_evdev_probe.c" \
+    "$ROOT/c/native_query/kindle_native_query.c" \
+    "$ROOT/c/native_query/kindle_startup_snapshot.c" \
+    "$ROOT/c/launcher/kindle_launcher.c" \
+    "$ROOT/c/launcher/kindle_ipc_sock.c" \
+    "$ROOT/c/launcher/kindle_display_ctl.c" \
+    "$ROOT/c/launcher/kindle_cover_sleep.c" \
+    "$ROOT/c/launcher/kindle_supervisor.c" \
+    "$ROOT/c/launcher/kindle_supervisor_runner.c" \
+    "$ROOT/c/launcher/kindle_generic_launcher.c" \
+    -o "$TMP_BIN/generic_app_launcher"
+mkdir -p "$TMP_BIN/fakeapp/app" "$TMP_BIN/fakeapp/data" "$TMP_BIN/fakecache"
+cat > "$TMP_BIN/fakeapp/app/testapp" <<'EOF'
+#!/bin/sh
+printf '%s|%s|%s|%s\n' "$0" "${1:-}" "${2:-}" "${3:-}" > "$TESTAPP_ARGV_OUT"
+exit 0
+EOF
+chmod +x "$TMP_BIN/fakeapp/app/testapp"
+TESTAPP_ARGV_OUT="$TMP_BIN/argv_out.txt" \
+    KINDLED_SOCKET="$TMP_BIN/nonexistent-kindled.sock" \
+    "$TMP_BIN/generic_app_launcher" \
+    --app-dir "$TMP_BIN/fakeapp" \
+    --cache-dir "$TMP_BIN/fakecache" \
+    --lock-dir "$TMP_BIN/fake.lock" \
+    --no-cover-sleep \
+    --no-wait-display-ready \
+    --supervise
+grep -Fq "|--kindle|--data-dir|$TMP_BIN/fakeapp/data" "$TMP_BIN/argv_out.txt"
+
 echo "==> POSIX shell launcher library tests"
 sh "$ROOT/sh/tests/test_launcher_lib.sh"
 

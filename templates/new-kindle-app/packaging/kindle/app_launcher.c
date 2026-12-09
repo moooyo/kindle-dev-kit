@@ -51,7 +51,9 @@ int main(int argc, char **argv) {
     size_t log_max_bytes = APP_LOG_MAX_BYTES_DEFAULT;
     bool cover_sleep = true;
     bool wait_display_ready = true;
-    char *app_argv_buf[32];
+    char *extra_argv_buf[28];
+    size_t extra_argc = 0;
+    char *app_argv_buf[36];
     size_t app_argc = 0;
 
     for (int i = 1; i < argc; ++i) {
@@ -78,12 +80,12 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--no-wait-display-ready") == 0) {
             wait_display_ready = false;
         } else if (strcmp(argv[i], "--") == 0) {
-            for (int j = i + 1; j < argc && app_argc + 1 < 32; ++j) {
-                app_argv_buf[app_argc++] = argv[j];
+            for (int j = i + 1; j < argc && extra_argc < 28; ++j) {
+                extra_argv_buf[extra_argc++] = argv[j];
             }
             break;
-        } else if (app_argc + 1 < 32) {
-            app_argv_buf[app_argc++] = argv[i];
+        } else if (extra_argc < 28) {
+            extra_argv_buf[extra_argc++] = argv[i];
         }
     }
 
@@ -130,9 +132,17 @@ int main(int argc, char **argv) {
     cfg.log_fifo_path = log_fifo_path;
     cfg.log_file_path = log_file_path;
     cfg.log_max_bytes = log_max_bytes;
-    if (app_argc > 0) {
-        app_argv_buf[app_argc] = NULL;
-        cfg.app_argv = app_argv_buf;
+    app_argv_buf[app_argc++] = exe_path;
+    if (extra_argc == 0) {
+        app_argv_buf[app_argc++] = (char *)"--kindle";
+        app_argv_buf[app_argc++] = (char *)"--data-dir";
+        app_argv_buf[app_argc++] = data_dir;
+    } else {
+        for (size_t i = 0; i < extra_argc && app_argc + 1 < 36; ++i) {
+            app_argv_buf[app_argc++] = extra_argv_buf[i];
+        }
     }
+    app_argv_buf[app_argc] = NULL;
+    cfg.app_argv = app_argv_buf;
     return kindle_supervisor_run(&cfg);
 }
