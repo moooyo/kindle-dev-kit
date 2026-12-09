@@ -86,9 +86,12 @@ impl SharedAssetStatus {
             .ok()
             .flatten()
             .is_some();
-        let has_pinyin_dict = fs::symlink_metadata(root.join("pinyin/dictionary.tsv"))
+        let has_pinyin_dict = fs::symlink_metadata(root.join("pinyin/dict.kime"))
             .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
-            .unwrap_or(false);
+            .unwrap_or(false)
+            || fs::symlink_metadata(root.join("pinyin/dictionary.tsv"))
+                .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
+                .unwrap_or(false);
         let has_ca_bundle = fs::symlink_metadata(root.join("certs/ca-bundle.pem"))
             .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
             .unwrap_or(false);

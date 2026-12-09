@@ -140,6 +140,13 @@ pub trait FontFaceEngine: Send + Sync {
         true
     }
 
+    /// Single-lock lookup returning `Some(advance)` iff this face defines a
+    /// glyph for `ch`, avoiding separate `has_glyph` + `advance` lock acquisitions.
+    #[inline]
+    fn advance_if_present(&self, ch: char, px: f32) -> Option<f32> {
+        self.has_glyph(ch).then(|| self.advance(ch, px))
+    }
+
     /// Rasterize a glyph using an explicit [`StemDarkeningProfile`] (e.g.
     /// stronger stem darkening for Serif/Songti faces at small sizes).
     #[inline]
@@ -1201,6 +1208,16 @@ mod skrifa_impl {
             Self::lookup_advance(&font, &mut cache, ch, px)
         }
 
+        fn advance_if_present(&self, ch: char, px: f32) -> Option<f32> {
+            if ch == '\r' || ch == '\n' {
+                return Some(0.0);
+            }
+            let font = self.font_ref()?;
+            let mut cache = self.cache.lock().ok()?;
+            Self::lookup_glyph_id(&font, &mut cache, ch)?;
+            Some(Self::lookup_advance(&font, &mut cache, ch, px))
+        }
+
         fn kerning(&self, left: char, right: char, px: f32) -> f32 {
             // Fast short-circuit for CJK ideograph pairs which do not carry kerning.
             let lcp = left as u32;
@@ -1519,7 +1536,20 @@ impl FontRegistry {
     /// `right` at pixel size `px`.
     #[inline]
     pub fn kerning(&self, family: FontFamily, px: f32, left: char, right: char) -> f32 {
-        let (_, chain) = self.resolve_chain(family, false);
+        self.kerning_styled(family, false, left, right, px)
+    }
+
+    /// Horizontal pair kerning adjustment for a styled `(family, bold)` run.
+    #[inline]
+    pub fn kerning_styled(
+        &self,
+        family: FontFamily,
+        bold: bool,
+        left: char,
+        right: char,
+        px: f32,
+    ) -> f32 {
+        let (_, chain) = self.resolve_chain(family, bold);
         for face in chain.iter().chain(self.fallbacks.iter()) {
             if face.has_glyph(left) && face.has_glyph(right) {
                 return face.kerning(left, right, px);
@@ -1538,7 +1568,8 @@ impl FontRegistry {
         self.measure_text_styled(family, false, px, text)
     }
 
-    /// Measure the total horizontal advance width of a styled single-line string.
+    /// Measure the total horizontal advance width of a styled single-line string,
+    /// including kerning adjustments so measured width matches rendered output.
     pub fn measure_text_styled(
         &self,
         family: FontFamily,
@@ -1548,13 +1579,20 @@ impl FontRegistry {
     ) -> f32 {
         let (font_id, chain) = self.resolve_chain(family, bold);
         let mut width = 0.0_f32;
+        let mut prev: Option<char> = None;
         for ch in text.chars() {
+            if let Some(p) = prev {
+                width += self.kerning_styled(family, bold, p, ch, px);
+            }
             width += self.atlas.peek_advance(font_id, ch, px).unwrap_or_else(|| {
-                match Self::pick_face_for_char(chain, &self.fallbacks, ch) {
-                    Some(face) => face.advance(ch, px),
-                    None => FontFaceEngine::advance(&FallbackFont, ch, px),
+                for face in chain.iter().chain(self.fallbacks.iter()) {
+                    if let Some(adv) = face.advance_if_present(ch, px) {
+                        return adv;
+                    }
                 }
+                FontFaceEngine::advance(&FallbackFont, ch, px)
             });
+            prev = Some(ch);
         }
         width
     }

@@ -17,7 +17,17 @@ pub use kindle_os::{
     input_discovery, log_sinks, power, powerd, powerd_props, sleep_presentation, sleep_runtime,
     startup_style, system, wake_guard,
 };
-pub use kindle_storage::{archive_guard, disk_cache, sqlite_pragma, storage_io, weighted_lru};
+pub use kindle_storage::{
+    archive_guard, disk_cache, hot_sqlite, memory_governor, sqlite_pragma, storage_io, weighted_lru,
+};
+pub use kindle_storage::hot_sqlite::{
+    DEFAULT_HOT_SQLITE_MIN_FREE_BYTES, FlushReport, HotExt3SqliteMirror, HotSqliteConfig,
+    HotSqliteFlushError,
+};
+pub use kindle_storage::memory_governor::{
+    KPW6_MEMORY_BUDGET_BYTES, MemoryDomain, MemoryGovernor, MemoryLease, MemoryPressure,
+    MemorySnapshot, SCRIBE_MEMORY_BUDGET_BYTES,
+};
 
 pub use kindle_os::activity_worker::{ActivityState, ActivityWorker, DEFAULT_IDLE_TOUCH_INTERVAL};
 pub use kindle_storage::archive_guard::{

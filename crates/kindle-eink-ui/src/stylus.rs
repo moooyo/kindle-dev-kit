@@ -836,6 +836,53 @@ impl InkFlushRequest {
     }
 }
 
+/// Replay persisted [`StylusStroke`]s onto `surface` using the same anti-aliased
+/// Catmull-Rom rasterizer used by [`InkFastPath::poll_refine`], returning the
+/// 4px-aligned union [`crate::diff::DamageRegion`] (`GL16` / `UiGray`) ready for
+/// [`crate::runtime::DisplayBackend::present_direct_region`].
+///
+/// Replaces duplicated app-level stroke rasterizers across `weread` and `legado-kindle`.
+pub fn replay_saved_strokes(
+    surface: &mut PhysicalSurface<'_>,
+    strokes: &[StylusStroke],
+    paper_luma: u8,
+) -> Option<crate::diff::DamageRegion> {
+    let canvas_w = surface.width();
+    let canvas_h = surface.height();
+    if strokes.is_empty() || canvas_w == 0 || canvas_h == 0 {
+        return None;
+    }
+    let full_clip = PhysicalRect {
+        x: 0,
+        y: 0,
+        width: canvas_w,
+        height: canvas_h,
+    };
+    let mut union_rect: Option<PhysicalRect> = None;
+    for stroke in strokes {
+        if stroke.points.is_empty() {
+            continue;
+        }
+        rasterize_stroke_refined(surface, None, stroke, full_clip, paper_luma);
+        if let Some(bounds) = stroke.bounds() {
+            let aligned = align_rect_4px(bounds, canvas_w, canvas_h);
+            if aligned.width > 0 && aligned.height > 0 {
+                union_rect = Some(match union_rect {
+                    Some(prev) => prev.union(aligned),
+                    None => aligned,
+                });
+            }
+        }
+    }
+    union_rect.map(|rect| crate::diff::DamageRegion {
+        rect,
+        class: crate::types::SurfaceClass::UiGray,
+        waveform: RefreshWaveform::Gl16,
+        flashing: false,
+        animation: None,
+    })
+}
+
 /// Direct-to-[`PhysicalSurface`] low-latency ink rasterizer bypassing
 /// `FrameArena`, `DisplayList`, and `TileDiffer`.
 #[derive(Clone, Debug)]

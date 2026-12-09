@@ -4,6 +4,7 @@
 pub mod archive_guard;
 pub mod disk_cache;
 pub mod hot_sqlite;
+pub mod memory_governor;
 pub mod sqlite_pragma;
 pub mod storage_io;
 pub mod weighted_lru;
@@ -19,6 +20,10 @@ pub use disk_cache::{
 pub use hot_sqlite::{
     DEFAULT_HOT_SQLITE_MIN_FREE_BYTES, FlushReport, HotExt3SqliteMirror, HotSqliteConfig,
     HotSqliteFlushError,
+};
+pub use memory_governor::{
+    KPW6_MEMORY_BUDGET_BYTES, MemoryDomain, MemoryGovernor, MemoryLease, MemoryPressure,
+    MemorySnapshot, SCRIBE_MEMORY_BUDGET_BYTES,
 };
 pub use sqlite_pragma::{
     DEFAULT_BUSY_TIMEOUT_MS, DEFAULT_CACHE_SIZE_KIB, JournalMode, MigrationError,

@@ -80,7 +80,8 @@ int main(int argc, char **argv) {
     if (!strstr(status_buf, "version=2") ||
         !strstr(status_buf, "uptime_ms=") ||
         !strstr(status_buf, "clients=") ||
-        !strstr(status_buf, "fb_saved=0")) {
+        !strstr(status_buf, "fb_saved=0") ||
+        !strstr(status_buf, "dbus_connected=0")) {
         fprintf(stderr, "unexpected STATUS: %s\n", status_buf);
         return fail("STATUS missing expected fields", pid, sock_path);
     }

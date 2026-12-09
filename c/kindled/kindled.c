@@ -392,9 +392,40 @@ static bool kindled_resolve_dbus_socket(const char *override_path, char *out, si
     return n > 0 && (size_t)n < cap;
 }
 
-static bool kindled_dbus_touch_idle(const char *dbus_override, unsigned timeout_ms) {
+struct kindled_state {
+    const char *socket_path;
+    const char *fb_path;
+    const char *dbus_socket;
+    const char *dev_input_root;
+    const char *sysfs_input_root;
+    bool is_abstract;
+    int dbus_fd;
+    uint32_t dbus_next_serial;
+    uint64_t start_ms;
+    uint64_t total_clients;
+    uint64_t touch_idle_count;
+    bool fb_saved;
+    uint32_t fb_grayscale;
+    uint32_t fb_rotate;
+    uint32_t fb_xres;
+    uint32_t fb_yres;
+    char touch_path[64];
+    char stylus_path[64];
+};
+
+static void kindled_dbus_close(struct kindled_state *st) {
+    if (st->dbus_fd >= 0) {
+        close(st->dbus_fd);
+        st->dbus_fd = -1;
+    }
+}
+
+static bool kindled_dbus_ensure_connected(struct kindled_state *st, uint64_t deadline) {
+    if (st->dbus_fd >= 0) {
+        return true;
+    }
     char sock_path[256];
-    if (!kindled_resolve_dbus_socket(dbus_override, sock_path, sizeof(sock_path))) {
+    if (!kindled_resolve_dbus_socket(st->dbus_socket, sock_path, sizeof(sock_path))) {
         return false;
     }
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -421,7 +452,6 @@ static bool kindled_dbus_touch_idle(const char *dbus_override, unsigned timeout_
         return false;
     }
 
-    uint64_t deadline = kindled_monotonic_ms() + timeout_ms;
     char uid_dec[32];
     int uid_len = snprintf(uid_dec, sizeof(uid_dec), "%u", (unsigned)geteuid());
     if (uid_len <= 0 || (size_t)uid_len >= sizeof(uid_dec)) {
@@ -471,42 +501,51 @@ static bool kindled_dbus_touch_idle(const char *dbus_override, unsigned timeout_
     }
 
     struct kindled_dbus_buf hello;
-    struct kindled_dbus_buf touch;
     if (!kdb_encode_call(&hello, 1U, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                         "org.freedesktop.DBus", "Hello", false, 0) ||
-        !kdb_encode_call(&touch, 2U, "com.lab126.powerd", "/default",
-                         "com.lab126.powerd", "settouchScreenSaverTimeoutInt", true, 1)) {
+                         "org.freedesktop.DBus", "Hello", false, 0)) {
         close(fd);
         return false;
     }
-
-    bool ok = kindled_write_all_nb(fd, "BEGIN\r\n", 7, deadline) &&
-              kindled_write_all_nb(fd, hello.data, hello.len, deadline) &&
-              kdb_wait_reply(fd, 1U, false, deadline) &&
-              kindled_write_all_nb(fd, touch.data, touch.len, deadline) &&
-              kdb_wait_reply(fd, 2U, true, deadline);
-    close(fd);
-    return ok;
+    if (!kindled_write_all_nb(fd, "BEGIN\r\n", 7, deadline) ||
+        !kindled_write_all_nb(fd, hello.data, hello.len, deadline) ||
+        !kdb_wait_reply(fd, 1U, false, deadline)) {
+        close(fd);
+        return false;
+    }
+    st->dbus_fd = fd;
+    st->dbus_next_serial = 2U;
+    return true;
 }
 
-struct kindled_state {
-    const char *socket_path;
-    const char *fb_path;
-    const char *dbus_socket;
-    const char *dev_input_root;
-    const char *sysfs_input_root;
-    bool is_abstract;
-    uint64_t start_ms;
-    uint64_t total_clients;
-    uint64_t touch_idle_count;
-    bool fb_saved;
-    uint32_t fb_grayscale;
-    uint32_t fb_rotate;
-    uint32_t fb_xres;
-    uint32_t fb_yres;
-    char touch_path[64];
-    char stylus_path[64];
-};
+static bool kindled_dbus_touch_idle(struct kindled_state *st, unsigned timeout_ms) {
+    uint64_t deadline = kindled_monotonic_ms() + timeout_ms;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool reused = (st->dbus_fd >= 0);
+        if (!kindled_dbus_ensure_connected(st, deadline)) {
+            return false;
+        }
+        uint32_t serial = st->dbus_next_serial++;
+        if (serial == 0U) {
+            serial = 2U;
+            st->dbus_next_serial = 3U;
+        }
+        struct kindled_dbus_buf touch;
+        if (!kdb_encode_call(&touch, serial, "com.lab126.powerd", "/default",
+                             "com.lab126.powerd", "settouchScreenSaverTimeoutInt", true, 1)) {
+            return false;
+        }
+        if (kindled_write_all_nb(st->dbus_fd, touch.data, touch.len, deadline) &&
+            kdb_wait_reply(st->dbus_fd, serial, true, deadline)) {
+            return true;
+        }
+        kindled_dbus_close(st);
+        if (!reused) {
+            /* Fresh connection just failed; do not double-burn timeout. */
+            return false;
+        }
+    }
+    return false;
+}
 
 struct kindled_client_slot {
     int fd;
@@ -733,7 +772,7 @@ static void kindled_handle_command(struct kindled_state *st,
         size_t active = kindled_count_active_clients(slots);
         n = snprintf(resp, sizeof(resp),
                      "OK version=%u uptime_ms=%llu clients=%llu active_clients=%zu "
-                     "fb_saved=%u grayscale=%u rotate=%u touch_idle_count=%llu\n",
+                     "fb_saved=%u grayscale=%u rotate=%u touch_idle_count=%llu dbus_connected=%u\n",
                      KINDLED_VERSION,
                      (unsigned long long)uptime_ms,
                      (unsigned long long)st->total_clients,
@@ -741,7 +780,8 @@ static void kindled_handle_command(struct kindled_state *st,
                      st->fb_saved ? 1U : 0U,
                      (unsigned)st->fb_grayscale,
                      (unsigned)st->fb_rotate,
-                     (unsigned long long)st->touch_idle_count);
+                     (unsigned long long)st->touch_idle_count,
+                     st->dbus_fd >= 0 ? 1U : 0U);
     } else if (strcmp(cmd, "HW_SNAPSHOT") == 0) {
         n = snprintf(resp, sizeof(resp),
                      "OK touch=%s stylus=%s fb_saved=%u grayscale=%u rotate=%u xres=%u yres=%u\n",
@@ -776,7 +816,7 @@ static void kindled_handle_command(struct kindled_state *st,
             n = snprintf(resp, sizeof(resp), "ERR fb_unavailable\n");
         }
     } else if (strcmp(cmd, "TOUCH_IDLE") == 0) {
-        if (kindled_dbus_touch_idle(st->dbus_socket, KINDLED_DBUS_TIMEOUT_MS)) {
+        if (kindled_dbus_touch_idle(st, KINDLED_DBUS_TIMEOUT_MS)) {
             st->touch_idle_count += 1ULL;
             n = snprintf(resp, sizeof(resp), "OK\n");
         } else {
@@ -992,6 +1032,8 @@ int main(int argc, char **argv) {
     st.socket_path = KINDLED_DEFAULT_SOCKET;
     st.fb_path = KINDLED_DEFAULT_FB;
     st.dbus_socket = NULL;
+    st.dbus_fd = -1;
+    st.dbus_next_serial = 2U;
     st.dev_input_root = "/dev/input";
     st.sysfs_input_root = "/sys/class/input";
     st.start_ms = kindled_monotonic_ms();
@@ -1124,6 +1166,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < KINDLED_MAX_CLIENTS; ++i) {
         kindled_close_slot(&slots[i]);
     }
+    kindled_dbus_close(&st);
     close(listen_fd);
     if (!st.is_abstract && st.socket_path) {
         (void)unlink(st.socket_path);

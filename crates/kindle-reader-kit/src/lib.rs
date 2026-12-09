@@ -28,6 +28,13 @@ pub use control::{
 pub use controller::{
     InkAnchor, NavigationRequest, ReaderController, ReaderEventResult, ReflowableInkStore,
 };
+pub use kindle_comic_kit::render::{
+    ComicRenderOptions, pack_prepared_page_with_adjustments, pack_upright_buffer_to_fb,
+    render_double_spread_to_fb, render_panel_box_to_fb, render_vertical_strip_to_fb,
+    render_zoomed_page_to_fb, shared_decode_buffer_pool, split_wide_spread_to_fb,
+    upright_canvas_size,
+};
+pub use kindle_eink_ui::stylus::replay_saved_strokes;
 pub use scene::{
     CompositePageScene, ImageLightboxState, NormalizedInkPoint, PageScene, ReflowableInkStroke,
 };

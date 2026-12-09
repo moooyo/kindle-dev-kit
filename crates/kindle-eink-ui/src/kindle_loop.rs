@@ -1893,7 +1893,10 @@ where
         // 0. Due silent post-DU GL16 refinement (`FastFirstScreen` / `FastUi`).
         // Always drain active waveform completion BEFORE submitting the full-region
         // GL16 refine so MTK hwtcon_v2 never collides with an in-flight DU waveform.
+        // Interruptible: if a finger touch gesture is actively down, defer the
+        // blocking refine pass so interactive taps/swipes are never stalled.
         if self.phase == LifecyclePhase::Active
+            && self.pending_long_press.is_none()
             && let Some(refine) = self.first_screen_refine
             && now >= refine.deadline
         {

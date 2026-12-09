@@ -12,6 +12,7 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const DEFAULT_PAGE_SIZE: usize = 8;
 pub const MAX_COMPOSITION: usize = 64;
@@ -125,17 +126,56 @@ struct KeyGroup {
     entry_len: u32,
 }
 
-/// Offline TSV Pinyin dictionary (`pinyin\ttext\trank` per line).
+#[derive(Clone)]
+enum DictStorage {
+    Parsed {
+        backing: Cow<'static, str>,
+        groups: Vec<KeyGroup>,
+        entries: Vec<Entry>,
+    },
+    /// Zero-copy view directly over a validated `KIME0001` binary buffer
+    /// (including `MAP_SHARED` read-only `mmap` backing passed by the caller).
+    ZeroCopyKime {
+        bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        group_count: usize,
+        entry_count: usize,
+        entries_start: usize,
+        str_start: usize,
+        str_len: usize,
+    },
+}
+
+impl fmt::Debug for DictStorage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Parsed { groups, entries, .. } => f
+                .debug_struct("DictStorage::Parsed")
+                .field("groups", &groups.len())
+                .field("entries", &entries.len())
+                .finish(),
+            Self::ZeroCopyKime {
+                group_count,
+                entry_count,
+                str_len,
+                ..
+            } => f
+                .debug_struct("DictStorage::ZeroCopyKime")
+                .field("group_count", group_count)
+                .field("entry_count", entry_count)
+                .field("str_len", str_len)
+                .finish(),
+        }
+    }
+}
+
+/// Offline TSV or zero-copy `KIME0001` Pinyin dictionary (`pinyin\ttext\trank`).
 ///
-/// Backed by a single [`Cow<'static, str>`] buffer and flat offset tables so
-/// dictionaries can be borrowed statically with zero copies or loaded
-/// dynamically from shared disk paths without `Box::leak` or per-entry heap
-/// allocations.
+/// Backed either by a single [`Cow<'static, str>`] buffer + flat offset tables
+/// (for TSV input) or directly by a validated `KIME0001` byte backing (such as
+/// a `MAP_SHARED` `mmap` mapping) with zero heap deserialization.
 #[derive(Clone, Debug)]
 pub struct Dictionary {
-    backing: Cow<'static, str>,
-    groups: Vec<KeyGroup>,
-    entries: Vec<Entry>,
+    storage: DictStorage,
     max_key_length: usize,
 }
 
@@ -149,9 +189,11 @@ impl Dictionary {
     /// Construct an empty dictionary containing zero entries.
     pub const fn empty() -> Self {
         Self {
-            backing: Cow::Borrowed(""),
-            groups: Vec::new(),
-            entries: Vec::new(),
+            storage: DictStorage::Parsed {
+                backing: Cow::Borrowed(""),
+                groups: Vec::new(),
+                entries: Vec::new(),
+            },
             max_key_length: 1,
         }
     }
@@ -272,9 +314,11 @@ impl Dictionary {
         };
 
         Self {
-            backing: tsv,
-            groups,
-            entries,
+            storage: DictStorage::Parsed {
+                backing: tsv,
+                groups,
+                entries,
+            },
             max_key_length,
         }
     }
@@ -298,11 +342,16 @@ impl Dictionary {
     /// - `entry_count` records of `(word_off: u32, word_len: u32, rank: u32)`.
     /// - Raw UTF-8 string table (`string_table_bytes` bytes).
     pub fn to_kime_bytes(&self) -> Vec<u8> {
+        if let DictStorage::ZeroCopyKime { bytes, .. } = &self.storage {
+            return (**bytes).as_ref().to_vec();
+        }
+        let g_count = self.key_count();
         let mut string_table: Vec<u8> = Vec::new();
-        let mut groups_out: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(self.groups.len());
-        let mut entries_out: Vec<(u32, u32, u32)> = Vec::with_capacity(self.entries.len());
+        let mut groups_out: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(g_count);
+        let mut entries_out: Vec<(u32, u32, u32)> = Vec::with_capacity(self.entry_count());
 
-        for group in &self.groups {
+        for g_idx in 0..g_count {
+            let group = self.group_at(g_idx);
             let key = self.slice(group.key_start, group.key_len);
             let key_off = string_table.len() as u32;
             let key_len = key.len() as u32;
@@ -311,7 +360,8 @@ impl Dictionary {
             let entry_start = entries_out.len() as u32;
             let start = group.entry_start as usize;
             let end = start + (group.entry_len as usize);
-            for entry in &self.entries[start..end] {
+            for e_idx in start..end {
+                let entry = self.entry_at(e_idx);
                 let word = self.slice(entry.text_start, entry.text_len);
                 let word_off = string_table.len() as u32;
                 let word_len = word.len() as u32;
@@ -347,11 +397,15 @@ impl Dictionary {
         out
     }
 
-    /// Decode a pre-sorted `KIME0001` binary dictionary without sorting or
-    /// per-line TSV parsing, validating all offsets, UTF-8 boundaries, and
-    /// lexicographic group ordering.
-    pub fn from_kime_bytes(bytes: &[u8]) -> io::Result<Self> {
+    /// Validate and wrap a pre-sorted `KIME0001` binary buffer in-place with
+    /// **zero heap table/string deserialization**.
+    ///
+    /// Callers with an `mmap`-backed buffer (such as `kindle_fonts::MmapSharedAsset`)
+    /// can pass it as `Arc<dyn AsRef<[u8]> + Send + Sync>` for shared read-only
+    /// zero-copy lookups across Kindle apps.
+    pub fn from_kime_backing(backing: Arc<dyn AsRef<[u8]> + Send + Sync>) -> io::Result<Self> {
         let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg);
+        let bytes = (*backing).as_ref();
         if bytes.len() < KIME_HEADER_LEN || &bytes[0..8] != KIME_MAGIC {
             return Err(invalid("invalid KIME0001 header magic"));
         }
@@ -385,12 +439,10 @@ impl Dictionary {
             .map_err(|_| invalid("KIME0001 string table is not valid UTF-8"))?;
         let str_len = str_slice.len();
 
-        let mut entries = Vec::with_capacity(entry_count);
         for idx in 0..entry_count {
             let off = entries_start + idx * KIME_ENTRY_RECORD_LEN;
             let word_off = read_u32(off);
             let word_len = read_u32(off + 4);
-            let rank = read_u32(off + 8);
             let start = word_off as usize;
             let end = start
                 .checked_add(word_len as usize)
@@ -402,14 +454,8 @@ impl Dictionary {
             {
                 return Err(invalid("KIME0001 entry word offset out of bounds"));
             }
-            entries.push(Entry {
-                text_start: word_off,
-                text_len: word_len,
-                rank,
-            });
         }
 
-        let mut groups = Vec::with_capacity(group_count);
         let mut max_key_length = 1usize;
         let mut prev_key: Option<&str> = None;
         for idx in 0..group_count {
@@ -444,20 +490,34 @@ impl Dictionary {
             }
             prev_key = Some(key);
             max_key_length = max_key_length.max(key_len as usize);
-            groups.push(KeyGroup {
-                key_start: key_off,
-                key_len,
-                entry_start,
-                entry_len,
-            });
         }
 
         Ok(Self {
-            backing: Cow::Owned(str_slice.to_owned()),
-            groups,
-            entries,
+            storage: DictStorage::ZeroCopyKime {
+                bytes: backing,
+                group_count,
+                entry_count,
+                entries_start,
+                str_start,
+                str_len,
+            },
             max_key_length,
         })
+    }
+
+    /// Decode a pre-sorted `KIME0001` binary dictionary without sorting or
+    /// per-entry heap allocation, validating all offsets, UTF-8 boundaries, and
+    /// lexicographic group ordering.
+    pub fn from_kime_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let owned: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(bytes.to_vec());
+        Self::from_kime_backing(owned)
+    }
+
+    /// Returns `true` iff this dictionary is served directly from a zero-copy
+    /// `KIME0001` byte backing (no deserialized `Vec<KeyGroup>`/`Vec<Entry>`).
+    #[inline]
+    pub fn is_zero_copy_kime(&self) -> bool {
+        matches!(self.storage, DictStorage::ZeroCopyKime { .. })
     }
 
     /// Load a compact binary `KIME0001` dictionary from disk (capped at
@@ -554,31 +614,119 @@ impl Dictionary {
 
     /// Number of distinct Pinyin keys loaded in this dictionary.
     pub fn key_count(&self) -> usize {
-        self.groups.len()
+        match &self.storage {
+            DictStorage::Parsed { groups, .. } => groups.len(),
+            DictStorage::ZeroCopyKime { group_count, .. } => *group_count,
+        }
+    }
+
+    fn entry_count(&self) -> usize {
+        match &self.storage {
+            DictStorage::Parsed { entries, .. } => entries.len(),
+            DictStorage::ZeroCopyKime { entry_count, .. } => *entry_count,
+        }
     }
 
     /// Returns `true` when this dictionary contains no Pinyin keys.
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.key_count() == 0
+    }
+
+    #[inline]
+    fn group_at(&self, idx: usize) -> KeyGroup {
+        match &self.storage {
+            DictStorage::Parsed { groups, .. } => groups[idx],
+            DictStorage::ZeroCopyKime { bytes, .. } => {
+                let raw = (**bytes).as_ref();
+                let off = KIME_HEADER_LEN + idx * KIME_GROUP_RECORD_LEN;
+                KeyGroup {
+                    key_start: u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]),
+                    key_len: u32::from_le_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]),
+                    entry_start: u32::from_le_bytes([raw[off + 8], raw[off + 9], raw[off + 10], raw[off + 11]]),
+                    entry_len: u32::from_le_bytes([raw[off + 12], raw[off + 13], raw[off + 14], raw[off + 15]]),
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn entry_at(&self, idx: usize) -> Entry {
+        match &self.storage {
+            DictStorage::Parsed { entries, .. } => entries[idx],
+            DictStorage::ZeroCopyKime {
+                bytes,
+                entries_start,
+                ..
+            } => {
+                let raw = (**bytes).as_ref();
+                let off = entries_start + idx * KIME_ENTRY_RECORD_LEN;
+                Entry {
+                    text_start: u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]),
+                    text_len: u32::from_le_bytes([raw[off + 4], raw[off + 5], raw[off + 6], raw[off + 7]]),
+                    rank: u32::from_le_bytes([raw[off + 8], raw[off + 9], raw[off + 10], raw[off + 11]]),
+                }
+            }
+        }
     }
 
     #[inline]
     fn slice(&self, start: u32, len: u32) -> &str {
         let s = start as usize;
         let e = s + (len as usize);
-        &self.backing[s..e]
+        match &self.storage {
+            DictStorage::Parsed { backing, .. } => &backing[s..e],
+            DictStorage::ZeroCopyKime {
+                bytes,
+                str_start,
+                str_len,
+                ..
+            } => {
+                let raw = (**bytes).as_ref();
+                debug_assert!(e <= *str_len);
+                let slice = &raw[*str_start + s..*str_start + e];
+                // Validated as UTF-8 on construction in `from_kime_backing`.
+                std::str::from_utf8(slice).unwrap_or("")
+            }
+        }
     }
 
+    /// Binary search `0..self.key_count()` for exact `key`, returning the
+    /// `(entry_start..entry_end)` range inside the entry table.
     #[inline]
-    fn exact_entries(&self, key: &str) -> Option<&[Entry]> {
-        let idx = self
-            .groups
-            .binary_search_by(|group| self.slice(group.key_start, group.key_len).cmp(key))
-            .ok()?;
-        let group = self.groups[idx];
-        let start = group.entry_start as usize;
-        let end = start + (group.entry_len as usize);
-        Some(&self.entries[start..end])
+    fn exact_entry_range(&self, key: &str) -> Option<std::ops::Range<usize>> {
+        let mut lo = 0usize;
+        let mut hi = self.key_count();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let group = self.group_at(mid);
+            match self.slice(group.key_start, group.key_len).cmp(key) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let start = group.entry_start as usize;
+                    let end = start + (group.entry_len as usize);
+                    return Some(start..end);
+                }
+            }
+        }
+        None
+    }
+
+    /// Lower-bound index in `0..=self.key_count()` of the first group with `group.key >= key`.
+    #[inline]
+    fn partition_point_key(&self, key: &str) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.key_count();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let group = self.group_at(mid);
+            if self.slice(group.key_start, group.key_len) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     /// Compute ranked offline candidates using exact lookup, 12-wide beam-search
@@ -594,8 +742,9 @@ impl Dictionary {
             return Vec::new();
         }
         let mut results: Vec<RankedCandidate> = Vec::new();
-        if let Some(entries) = self.exact_entries(normalized.as_str()) {
-            for entry in entries.iter().take(MAX_CANDIDATES) {
+        if let Some(range) = self.exact_entry_range(normalized.as_str()) {
+            for e_idx in range.take(MAX_CANDIDATES) {
+                let entry = self.entry_at(e_idx);
                 results.push(RankedCandidate::new(
                     self.slice(entry.text_start, entry.text_len).to_owned(),
                     normalized.len(),
@@ -618,11 +767,12 @@ impl Dictionary {
             }
             let previous = beams[start].clone();
             for end in start + 1..=(start + self.max_key_length).min(normalized.len()) {
-                let Some(entries) = self.exact_entries(&normalized[start..end]) else {
+                let Some(range) = self.exact_entry_range(&normalized[start..end]) else {
                     continue;
                 };
                 for prefix in &previous {
-                    for entry in entries.iter().take(4) {
+                    for e_idx in range.clone().take(4) {
+                        let entry = self.entry_at(e_idx);
                         if prefix.words == 0 && end == normalized.len() {
                             continue;
                         }
@@ -650,25 +800,21 @@ impl Dictionary {
         }
 
         // Prefix completion handles an unfinished final syllable offline.
-        let first = self
-            .groups
-            .partition_point(|group| self.slice(group.key_start, group.key_len) < normalized.as_str());
-        let mut completions: Vec<(&str, Entry)> = self.groups[first..]
-            .iter()
-            .take_while(|group| {
-                self.slice(group.key_start, group.key_len)
-                    .starts_with(normalized.as_str())
-            })
-            .flat_map(|group| {
-                let key = self.slice(group.key_start, group.key_len);
-                let start = group.entry_start as usize;
-                let end = start + (group.entry_len as usize);
-                self.entries[start..end]
-                    .iter()
-                    .take(3)
-                    .map(move |entry| (key, *entry))
-            })
-            .collect();
+        let first = self.partition_point_key(normalized.as_str());
+        let g_count = self.key_count();
+        let mut completions: Vec<(&str, Entry)> = Vec::new();
+        for g_idx in first..g_count {
+            let group = self.group_at(g_idx);
+            let key = self.slice(group.key_start, group.key_len);
+            if !key.starts_with(normalized.as_str()) {
+                break;
+            }
+            let start = group.entry_start as usize;
+            let end = start + (group.entry_len as usize);
+            for e_idx in (start..end).take(3) {
+                completions.push((key, self.entry_at(e_idx)));
+            }
+        }
         completions.sort_by_key(|(_, entry)| entry.rank);
         for (key, entry) in completions.into_iter().take(24) {
             if key != normalized {
@@ -683,8 +829,9 @@ impl Dictionary {
 
         // Leading words can be committed while the unconverted suffix stays editable.
         for end in (1..normalized.len()).rev() {
-            if let Some(entries) = self.exact_entries(&normalized[..end]) {
-                for entry in entries.iter().take(8) {
+            if let Some(range) = self.exact_entry_range(&normalized[..end]) {
+                for e_idx in range.take(8) {
+                    let entry = self.entry_at(e_idx);
                     results.push(RankedCandidate::new(
                         self.slice(entry.text_start, entry.text_len).to_owned(),
                         end,
