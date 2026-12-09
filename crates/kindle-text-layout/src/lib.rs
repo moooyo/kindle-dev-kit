@@ -29,8 +29,9 @@ pub use kinsoku::{
 };
 pub use metrics::{CachedGlyphMeasurer, EstimateMeasurer, FnMeasurer, GlyphMeasurer, GlyphStyle};
 pub use paginate::{
-    DocumentPages, LaidOutLine, LaidOutPage, LayoutConfig, Paginator, extra_gap_per_break,
-    extra_gap_per_break_capped, paginate, paginate_paragraphs,
+    BlockBoxSpec, DocumentPages, LaidOutLine, LaidOutPage, LayoutConfig, Paginator, PlacedBlockBox,
+    extra_gap_per_break, extra_gap_per_break_capped, paginate, paginate_paragraphs,
+    paginate_with_blocks,
 };
 pub use rich::{
     LineSpan, RichBlock, RichDocumentPages, RichLaidOutPage, RichPageItem, SpanStyle, StyledSpan,

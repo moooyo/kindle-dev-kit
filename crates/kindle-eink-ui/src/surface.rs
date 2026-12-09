@@ -1121,6 +1121,21 @@ impl<'a> PhysicalSurface<'a> {
                             scale,
                         );
                     }
+                    PaintCmd::DrawInkStrokes {
+                        rect,
+                        strokes,
+                        ink_luma,
+                        paper_luma,
+                    } => {
+                        crate::stylus::rasterize_overlay_strokes(
+                            self,
+                            *rect,
+                            cmd_clip,
+                            strokes,
+                            *ink_luma,
+                            *paper_luma,
+                        );
+                    }
                 }
             }
         }

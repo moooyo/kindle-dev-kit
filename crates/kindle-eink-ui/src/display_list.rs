@@ -58,6 +58,12 @@ pub enum PaintCmd {
         color: Gray,
         spans: Arc<[RichTextSpan]>,
     },
+    DrawInkStrokes {
+        rect: RectI32,
+        strokes: Arc<[crate::types::InkStrokeOverlay]>,
+        ink_luma: u8,
+        paper_luma: u8,
+    },
 }
 
 /// Paint command bundled with its physical bounding rect, clip rect, and E-ink
@@ -453,6 +459,19 @@ fn emit_node<A>(
                         class: slot.image.class,
                     });
                 }
+            }
+            if !payload.ink_strokes.is_empty() {
+                out.push(TaggedCmd {
+                    cmd: PaintCmd::DrawInkStrokes {
+                        rect: phys_rect,
+                        strokes: Arc::clone(&payload.ink_strokes),
+                        ink_luma: payload.color.luma(),
+                        paper_luma: payload.bg.map_or(255, |g| g.luma()),
+                    },
+                    bounds: phys_rect,
+                    clip: node_clip,
+                    class: SurfaceClass::UiGray,
+                });
             }
         }
         NodeKind::ProgressBar {

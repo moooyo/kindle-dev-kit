@@ -331,6 +331,83 @@ mod tests {
     }
 
     #[test]
+    fn composite_page_scene_renders_reflowable_ink_strokes_and_survives_chrome_toggle() {
+        let now = Instant::now();
+        let profile = DeviceProfile::Scribe;
+        let (lw, lh) = profile.logical_size(false);
+        let theme = ThemeMetrics::for_profile(profile, false);
+
+        let make_scene = |with_ink: bool| -> PageScene {
+            let source: Arc<str> = Arc::from("Minimal text at top.");
+            let cfg = LayoutConfig {
+                width: (lw as f32 - 80.0).max(200.0),
+                height: (lh as f32 - 120.0).max(200.0),
+                font_size: 20.0,
+                ..LayoutConfig::default()
+            };
+            let doc = paginate(&source, &cfg, &EstimateMeasurer);
+            let page = Arc::new(doc.pages.into_iter().next().unwrap());
+            let mut scene = CompositePageScene::new(page, source, cfg, FontFamily::Serif);
+            if with_ink {
+                let stroke = ReflowableInkStroke::from_page_points(
+                    StylusTool::Pen,
+                    5.0,
+                    &[
+                        (100.0, 500.0, 3200),
+                        (250.0, 520.0, 3200),
+                        (400.0, 540.0, 3200),
+                    ],
+                    RectI32::new(0, 0, lw as i32, lh as i32),
+                );
+                scene = scene.with_ink_strokes(vec![stroke]);
+            }
+            PageScene::Composite(scene)
+        };
+
+        let render_dark_count = |with_ink: bool, toggle_chrome: bool| -> usize {
+            let ctrl = ReaderController::new(
+                "ink-book",
+                "Ink Test",
+                ControlProfile::Text(TextControlState::for_viewport(lw)),
+                now,
+            );
+            let app = TestReaderApp {
+                controller: ctrl,
+                scene: make_scene(with_ink),
+                toc: Vec::new(),
+                triggered_extensions: Vec::new(),
+                now,
+            };
+            let backend = HeadlessBackend::new_for_profile(
+                profile,
+                kindle_eink_ui::surface::Rotation::Deg0,
+                false,
+            );
+            let mut rt = EinkRuntime::new(app, backend, theme);
+            rt.render_frame(RefreshIntent::PageTurn { swipe: None }).unwrap();
+            if toggle_chrome {
+                rt.app_mut().controller.apply_action(ReaderAction::ToggleChrome, None, now);
+                rt.render_frame(RefreshIntent::UiNormal).unwrap();
+                rt.app_mut().controller.apply_action(ReaderAction::ToggleChrome, None, now);
+                rt.render_frame(RefreshIntent::UiNormal).unwrap();
+            }
+            count_non_white_pixels(rt.backend())
+        };
+
+        let base_pixels = render_dark_count(false, false);
+        let inked_pixels = render_dark_count(true, false);
+        let after_chrome_pixels = render_dark_count(true, true);
+        assert!(
+            inked_pixels > base_pixels + 200,
+            "reflowable ink strokes must visibly rasterize onto CompositePageScene (base={base_pixels}, inked={inked_pixels})"
+        );
+        assert_eq!(
+            after_chrome_pixels, inked_pixels,
+            "ink strokes must survive chrome open/close without erasure"
+        );
+    }
+
+    #[test]
     fn controller_tracks_progress_debounce_session_timer_and_reflowable_ink() {
         let t0 = Instant::now();
         let mut ctrl = ReaderController::new(

@@ -1068,6 +1068,38 @@ fn hash_command(dl: &DisplayList, cmd: &PaintCmd, clip: RectI32, class: SurfaceC
             }
             h
         }
+        PaintCmd::DrawInkStrokes {
+            rect,
+            strokes,
+            ink_luma,
+            paper_luma,
+        } => {
+            h = fnv_mix_u64(h, 7);
+            h = fnv_mix_rect(h, *rect);
+            h = fnv_mix_u64(h, u64::from(*ink_luma) | (u64::from(*paper_luma) << 8));
+            h = fnv_mix_u64(h, strokes.len() as u64);
+            for s in strokes.iter() {
+                h = fnv_mix_u64(
+                    h,
+                    u64::from(s.is_eraser)
+                        | (u64::from(s.width_px.to_bits()) << 1)
+                        | ((s.points.len() as u64) << 33),
+                );
+                if let Some(&first) = s.points.first() {
+                    h = fnv_mix_u64(
+                        h,
+                        u64::from(first.0) | (u64::from(first.1) << 16) | (u64::from(first.2) << 32),
+                    );
+                }
+                if let Some(&last) = s.points.last() {
+                    h = fnv_mix_u64(
+                        h,
+                        u64::from(last.0) | (u64::from(last.1) << 16) | (u64::from(last.2) << 32),
+                    );
+                }
+            }
+            h
+        }
     }
 }
 

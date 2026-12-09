@@ -355,6 +355,15 @@ pub enum FontFamily {
     Serif,
 }
 
+/// Normalized reflowable EMR ink stroke overlay anchored to a [`TextPagePayload`]
+/// rectangle (`x_norm`, `y_norm` in `[0..=65535]` projected onto the page bounds).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InkStrokeOverlay {
+    pub is_eraser: bool,
+    pub width_px: f32,
+    pub points: Arc<[(u16, u16, u16)]>,
+}
+
 /// Immediate visual feedback style applied while a touch target is pressed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PressStyle {

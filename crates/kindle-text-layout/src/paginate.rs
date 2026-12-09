@@ -142,12 +142,39 @@ impl LaidOutLine {
     }
 }
 
+/// Specification for a non-text block box (such as an inline illustration)
+/// anchored at a UTF-8 `byte_offset` in the source document.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlockBoxSpec {
+    /// UTF-8 byte offset in the source document where this block belongs.
+    pub byte_offset: usize,
+    /// Intrinsic or preferred logical width (clamped to `config.width`).
+    pub width: f32,
+    /// Intrinsic or preferred logical height (clamped to page height).
+    pub height: f32,
+    /// Caller-defined tag (e.g. inline image index) preserved on [`PlacedBlockBox`].
+    pub tag: u32,
+}
+
+/// Final non-overlapping placement of a [`BlockBoxSpec`] within a [`LaidOutPage`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlacedBlockBox {
+    pub tag: u32,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LaidOutPage {
     pub page_index: usize,
     pub byte_start: usize,
     pub byte_end: usize,
     pub lines: Vec<LaidOutLine>,
+    /// Non-overlapping block boxes (e.g. inline illustrations) placed during
+    /// [`paginate_with_blocks`], empty for pure-text [`paginate`] calls.
+    pub block_boxes: Vec<PlacedBlockBox>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -335,6 +362,7 @@ impl<M: GlyphMeasurer> Iterator for Paginator<'_, M> {
                     byte_start: 0,
                     byte_end: self.text.len(),
                     lines: Vec::new(),
+                    block_boxes: Vec::new(),
                 });
             }
             return None;
@@ -353,6 +381,7 @@ impl<M: GlyphMeasurer> Iterator for Paginator<'_, M> {
             byte_start,
             byte_end,
             lines: page_lines,
+            block_boxes: Vec::new(),
         })
     }
 }
@@ -365,6 +394,207 @@ pub fn paginate(
     measurer: &impl GlyphMeasurer,
 ) -> DocumentPages {
     let pages: Vec<LaidOutPage> = Paginator::new(text, *config, measurer).collect();
+    DocumentPages {
+        pages,
+        total_bytes: text.len(),
+    }
+}
+
+/// Paginate a plain-text chapter interleaved with vertical block boxes (e.g.
+/// inline EPUB/HTML illustrations), reserving exact vertical space for each box
+/// so illustrations never overlap body text and automatically overflow to the
+/// next page when remaining space is insufficient.
+pub fn paginate_with_blocks(
+    text: &str,
+    config: &LayoutConfig,
+    measurer: &impl GlyphMeasurer,
+    blocks: &[BlockBoxSpec],
+) -> DocumentPages {
+    if blocks.is_empty() {
+        return paginate(text, config, measurer);
+    }
+
+    let mut sorted_blocks = blocks.to_vec();
+    sorted_blocks.sort_by_key(|b| (b.byte_offset, b.tag));
+
+    let line_h = config.line_height();
+    let para_gap = config.paragraph_spacing.max(0.0);
+    let cap = config.estimated_lines_per_page();
+    let content_w = config.width.max(1.0);
+
+    // Pre-wrap all paragraphs into a stream of lines with exact document byte offsets.
+    let mut all_lines: Vec<LaidOutLine> = Vec::new();
+    let mut scratch = ParagraphScratch::new();
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    let mut para_index = 0usize;
+    while cursor < bytes.len() {
+        let line_start = cursor;
+        while cursor < bytes.len() && bytes[cursor] != b'\n' {
+            cursor += 1;
+        }
+        let mut line_end = cursor;
+        if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            line_end -= 1;
+        }
+        if cursor < bytes.len() && bytes[cursor] == b'\n' {
+            cursor += 1;
+        }
+        let raw_para = &text[line_start..line_end];
+        let trimmed_lead = raw_para.trim_start_matches([' ', '\t', '\u{3000}']);
+        let lead_bytes = raw_para.len() - trimmed_lead.len();
+        let trimmed = trimmed_lead.trim_end_matches([' ', '\t', '\u{3000}']);
+        if !trimmed.is_empty() {
+            wrap_paragraph_lines(
+                trimmed,
+                line_start + lead_bytes,
+                lead_bytes,
+                para_index,
+                config,
+                measurer,
+                &mut scratch,
+                |line| all_lines.push(line),
+            );
+            para_index += 1;
+        }
+    }
+
+    let mut pages: Vec<LaidOutPage> = Vec::new();
+    let mut cur_lines: Vec<LaidOutLine> = Vec::with_capacity(cap);
+    let mut cur_boxes: Vec<PlacedBlockBox> = Vec::new();
+    let mut cur_byte_start: Option<usize> = None;
+    let mut cur_byte_end: usize = 0;
+    let mut y = 0.0_f32;
+
+    let flush_page = |pages: &mut Vec<LaidOutPage>,
+                      cur_lines: &mut Vec<LaidOutLine>,
+                      cur_boxes: &mut Vec<PlacedBlockBox>,
+                      cur_byte_start: &mut Option<usize>,
+                      cur_byte_end: &mut usize,
+                      y: &mut f32| {
+        if cur_lines.is_empty() && cur_boxes.is_empty() {
+            return;
+        }
+        let page_index = pages.len();
+        let bs = cur_byte_start.take().unwrap_or(0);
+        let be = (*cur_byte_end).max(bs);
+        pages.push(LaidOutPage {
+            page_index,
+            byte_start: bs,
+            byte_end: be,
+            lines: std::mem::replace(cur_lines, Vec::with_capacity(cap)),
+            block_boxes: std::mem::take(cur_boxes),
+        });
+        *y = 0.0;
+    };
+
+    let place_block = |blk: BlockBoxSpec,
+                       pages: &mut Vec<LaidOutPage>,
+                       cur_lines: &mut Vec<LaidOutLine>,
+                       cur_boxes: &mut Vec<PlacedBlockBox>,
+                       cur_byte_start: &mut Option<usize>,
+                       cur_byte_end: &mut usize,
+                       y: &mut f32| {
+        let mut max_h = config.page_height(pages.len());
+        let raw_w = blk.width.max(1.0);
+        let raw_h = blk.height.max(1.0);
+        let fit_h_limit = max_h.max(1.0);
+        let scale = (content_w / raw_w).min(fit_h_limit / raw_h).min(1.0);
+        let mut bw = (raw_w * scale).max(1.0);
+        let mut bh = (raw_h * scale).max(1.0);
+
+        if (!cur_lines.is_empty() || !cur_boxes.is_empty()) && (*y + bh > max_h + 0.01) {
+            flush_page(pages, cur_lines, cur_boxes, cur_byte_start, cur_byte_end, y);
+            max_h = config.page_height(pages.len());
+            let next_scale = (content_w / raw_w).min(max_h.max(1.0) / raw_h).min(1.0);
+            bw = (raw_w * next_scale).max(1.0);
+            bh = (raw_h * next_scale).max(1.0);
+        }
+
+        let bx = ((content_w - bw) * 0.5).max(0.0);
+        if cur_byte_start.is_none() {
+            *cur_byte_start = Some(blk.byte_offset.min(text.len()));
+        }
+        *cur_byte_end = (*cur_byte_end).max(blk.byte_offset.min(text.len()));
+        cur_boxes.push(PlacedBlockBox {
+            tag: blk.tag,
+            x: bx,
+            y: *y,
+            width: bw,
+            height: bh,
+        });
+        *y += bh + para_gap;
+    };
+
+    let mut blk_idx = 0usize;
+    for mut line in all_lines {
+        while blk_idx < sorted_blocks.len() && sorted_blocks[blk_idx].byte_offset <= line.byte_start {
+            place_block(
+                sorted_blocks[blk_idx],
+                &mut pages,
+                &mut cur_lines,
+                &mut cur_boxes,
+                &mut cur_byte_start,
+                &mut cur_byte_end,
+                &mut y,
+            );
+            blk_idx += 1;
+        }
+
+        let max_h = config.page_height(pages.len());
+        if (!cur_lines.is_empty() || !cur_boxes.is_empty()) && (y + line_h > max_h + 0.01) {
+            flush_page(
+                &mut pages,
+                &mut cur_lines,
+                &mut cur_boxes,
+                &mut cur_byte_start,
+                &mut cur_byte_end,
+                &mut y,
+            );
+        }
+        line.y = y;
+        if cur_byte_start.is_none() {
+            cur_byte_start = Some(line.byte_start);
+        }
+        cur_byte_end = cur_byte_end.max(line.byte_end);
+        let is_para_end = line.is_paragraph_end;
+        cur_lines.push(line);
+        y += line_h + if is_para_end { para_gap } else { 0.0 };
+    }
+
+    while blk_idx < sorted_blocks.len() {
+        place_block(
+            sorted_blocks[blk_idx],
+            &mut pages,
+            &mut cur_lines,
+            &mut cur_boxes,
+            &mut cur_byte_start,
+            &mut cur_byte_end,
+            &mut y,
+        );
+        blk_idx += 1;
+    }
+
+    if !cur_lines.is_empty() || !cur_boxes.is_empty() {
+        cur_byte_end = cur_byte_end.max(text.len());
+        flush_page(
+            &mut pages,
+            &mut cur_lines,
+            &mut cur_boxes,
+            &mut cur_byte_start,
+            &mut cur_byte_end,
+            &mut y,
+        );
+    } else if pages.is_empty() {
+        pages.push(LaidOutPage {
+            page_index: 0,
+            byte_start: 0,
+            byte_end: text.len(),
+            lines: Vec::new(),
+            block_boxes: Vec::new(),
+        });
+    }
+
     DocumentPages {
         pages,
         total_bytes: text.len(),
@@ -428,6 +658,7 @@ pub fn paginate_paragraphs(
                         byte_start,
                         byte_end,
                         lines: std::mem::replace(&mut current_lines, Vec::with_capacity(cap)),
+                        block_boxes: Vec::new(),
                     });
                     y = 0.0;
                 }
@@ -452,6 +683,7 @@ pub fn paginate_paragraphs(
             byte_start,
             byte_end,
             lines: current_lines,
+            block_boxes: Vec::new(),
         });
     } else if pages.is_empty() {
         pages.push(LaidOutPage {
@@ -459,6 +691,7 @@ pub fn paginate_paragraphs(
             byte_start: 0,
             byte_end: total_bytes,
             lines: Vec::new(),
+            block_boxes: Vec::new(),
         });
     }
 
@@ -470,6 +703,54 @@ mod tests {
     use super::*;
     use crate::EstimateMeasurer;
     use crate::kinsoku::{is_no_line_end, is_no_line_start};
+
+    #[test]
+    fn paginate_with_blocks_reserves_non_overlapping_vertical_boxes() {
+        let p1 = "第一段正文内容在这里。";
+        let p2 = "第二段正文紧跟在插图之后。";
+        let text = format!("{p1}\n{p2}");
+        let cfg = LayoutConfig {
+            width: 400.0,
+            height: 300.0,
+            font_size: 20.0,
+            line_height_multiplier: 1.5,
+            paragraph_spacing: 12.0,
+            ..LayoutConfig::default()
+        };
+        let blocks = [BlockBoxSpec {
+            byte_offset: p1.len() + 1,
+            width: 240.0,
+            height: 120.0,
+            tag: 7,
+        }];
+        let doc = paginate_with_blocks(&text, &cfg, &EstimateMeasurer, &blocks);
+        assert_eq!(doc.pages.len(), 1);
+        let page = &doc.pages[0];
+        assert_eq!(page.block_boxes.len(), 1);
+        let bx = page.block_boxes[0];
+        assert_eq!(bx.tag, 7);
+        assert!((bx.x - 80.0).abs() < 0.5, "box should be horizontally centered");
+        assert!(bx.y >= page.lines[0].y + cfg.line_height() - 0.1);
+        assert!(
+            page.lines[1].y >= bx.y + bx.height + cfg.paragraph_spacing - 0.1,
+            "second paragraph must sit strictly below the inline image box without overlap"
+        );
+
+        let tall_blocks = [BlockBoxSpec {
+            byte_offset: p1.len() + 1,
+            width: 300.0,
+            height: 280.0,
+            tag: 9,
+        }];
+        let doc2 = paginate_with_blocks(&text, &cfg, &EstimateMeasurer, &tall_blocks);
+        assert_eq!(doc2.pages.len(), 3);
+        assert!(doc2.pages[0].block_boxes.is_empty());
+        assert_eq!(doc2.pages[1].block_boxes.len(), 1);
+        assert_eq!(doc2.pages[1].block_boxes[0].tag, 9);
+        assert!(doc2.pages[1].block_boxes[0].width <= cfg.width + 0.01);
+        assert!(doc2.pages[1].block_boxes[0].height <= cfg.height + 0.01);
+        assert_eq!(doc2.pages[2].lines.len(), 1);
+    }
 
     #[test]
     fn cjk_kinsoku_forbids_closing_at_line_start_and_opening_at_line_end() {

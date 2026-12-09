@@ -947,6 +947,18 @@ fn hash_tagged_cmd(dl: &DisplayList, tagged: &TaggedCmd) -> u64 {
             h = fnv_mix_u64(h, (*font as u64) | (u64::from(color.luma()) << 8));
             h = fnv_mix_u64(h, spans.len() as u64);
         }
+        PaintCmd::DrawInkStrokes {
+            rect,
+            strokes,
+            ink_luma,
+            paper_luma,
+        } => {
+            h = fnv_mix_u64(h, 7);
+            h = fnv_mix_u64(h, (rect.x as u32 as u64) | ((rect.y as u32 as u64) << 32));
+            h = fnv_mix_u64(h, (rect.w as u32 as u64) | ((rect.h as u32 as u64) << 32));
+            h = fnv_mix_u64(h, u64::from(*ink_luma) | (u64::from(*paper_luma) << 8));
+            h = fnv_mix_u64(h, strokes.len() as u64);
+        }
     }
     h
 }

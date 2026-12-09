@@ -114,7 +114,28 @@ fn render_page_scene<A>(
                 )),
                 BoxStyle::solid(t.palette.paper),
                 |ui| {
-                    ui.rich_text_page(
+                    let ink_overlays: Arc<[kindle_eink_ui::types::InkStrokeOverlay]> =
+                        if comp.ink_strokes.is_empty() {
+                            Arc::from([])
+                        } else {
+                            let scale_f = (t.scale_factor.max(1)) as f32;
+                            comp.ink_strokes
+                                .iter()
+                                .map(|st| kindle_eink_ui::types::InkStrokeOverlay {
+                                    is_eraser: st.tool
+                                        == kindle_eink_ui::stylus::StylusTool::Rubber,
+                                    width_px: (f32::from(st.width_tenths_px) * 0.1) * scale_f,
+                                    points: st
+                                        .points
+                                        .iter()
+                                        .map(|p| (p.x_norm, p.y_norm, p.pressure))
+                                        .collect::<Vec<_>>()
+                                        .into(),
+                                })
+                                .collect::<Vec<_>>()
+                                .into()
+                        };
+                    ui.rich_text_page_with_ink(
                         comp.source.clone(),
                         Arc::clone(&comp.page),
                         comp.layout_config,
@@ -123,6 +144,7 @@ fn render_page_scene<A>(
                         Some(t.palette.paper),
                         comp.spans.clone(),
                         Arc::clone(&comp.inline_images),
+                        ink_overlays,
                         LayoutStyle::fill(),
                     );
                 },

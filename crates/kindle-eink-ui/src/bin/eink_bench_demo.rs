@@ -181,6 +181,7 @@ impl DemoApp {
             byte_start: 0,
             byte_end: 0,
             lines: Vec::new(),
+            block_boxes: Vec::new(),
         });
 
         let search_input = TextInputState::new("Search books or authors")

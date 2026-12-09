@@ -883,6 +883,63 @@ pub fn replay_saved_strokes(
     })
 }
 
+/// Rasterize normalized [`crate::types::InkStrokeOverlay`] strokes projected
+/// into physical `rect`, clipped strictly to `clip` (used by `PhysicalSurface`
+/// when painting `PaintCmd::DrawInkStrokes` per dirty tile).
+pub(crate) fn rasterize_overlay_strokes(
+    surface: &mut PhysicalSurface<'_>,
+    rect: crate::types::RectI32,
+    clip: crate::types::RectI32,
+    strokes: &[crate::types::InkStrokeOverlay],
+    ink_luma: u8,
+    paper_luma: u8,
+) {
+    let vis = rect.intersect(clip).intersect(surface.bounds());
+    if vis.is_empty() || strokes.is_empty() {
+        return;
+    }
+    let phys_clip = PhysicalRect {
+        x: vis.x,
+        y: vis.y,
+        width: vis.w.max(0) as u32,
+        height: vis.h.max(0) as u32,
+    };
+    let w_f = (rect.w.max(1)) as f32;
+    let h_f = (rect.h.max(1)) as f32;
+    for ov in strokes {
+        if ov.points.is_empty() {
+            continue;
+        }
+        let tool = if ov.is_eraser {
+            StylusTool::Rubber
+        } else {
+            StylusTool::Pen
+        };
+        let width_px = ov.width_px.clamp(0.5, 40.0);
+        let mut stroke = StylusStroke::new(
+            tool,
+            4095,
+            width_px * 0.6,
+            width_px * 1.4,
+            (width_px * 2.5).max(8.0),
+            ink_luma,
+        );
+        for &(xn, yn, pressure) in ov.points.iter() {
+            let px = rect.x + ((f32::from(xn) / 65_535.0) * w_f).round() as i32;
+            let py = rect.y + ((f32::from(yn) / 65_535.0) * h_f).round() as i32;
+            stroke.push(StylusPoint {
+                x: px,
+                y: py,
+                pressure,
+                tilt_x: 0,
+                tilt_y: 0,
+                time_ms: 0,
+            });
+        }
+        rasterize_stroke_refined(surface, None, &stroke, phys_clip, paper_luma);
+    }
+}
+
 /// Direct-to-[`PhysicalSurface`] low-latency ink rasterizer bypassing
 /// `FrameArena`, `DisplayList`, and `TileDiffer`.
 #[derive(Clone, Debug)]

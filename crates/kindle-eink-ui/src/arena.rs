@@ -29,6 +29,7 @@ pub struct TextPagePayload {
     pub bg: Option<Gray>,
     pub spans: Arc<[RichTextSpan]>,
     pub inline_images: Arc<[InlineImageSlot]>,
+    pub ink_strokes: Arc<[crate::types::InkStrokeOverlay]>,
 }
 
 /// Interactive touch target computed after the layout arrange pass.
@@ -478,6 +479,36 @@ impl<'a, A> Ui<'a, A> {
         inline_images: Arc<[InlineImageSlot]>,
         layout: LayoutStyle,
     ) -> NodeId {
+        self.rich_text_page_with_ink(
+            source,
+            page,
+            config,
+            font,
+            color,
+            bg,
+            spans,
+            inline_images,
+            Arc::from([]),
+            layout,
+        )
+    }
+
+    /// Pre-paginated text page with rich-text spans, inline image slots, and
+    /// reflowable EMR ink strokes composited per dirty tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rich_text_page_with_ink(
+        &mut self,
+        source: Arc<str>,
+        page: impl Into<Arc<LaidOutPage>>,
+        config: LayoutConfig,
+        font: FontFamily,
+        color: Gray,
+        bg: Option<Gray>,
+        spans: Arc<[RichTextSpan]>,
+        inline_images: Arc<[InlineImageSlot]>,
+        ink_strokes: Arc<[crate::types::InkStrokeOverlay]>,
+        layout: LayoutStyle,
+    ) -> NodeId {
         let payload_idx = self.arena.text_pages.len() as u32;
         self.arena.text_pages.push(TextPagePayload {
             source,
@@ -488,6 +519,7 @@ impl<'a, A> Ui<'a, A> {
             bg,
             spans,
             inline_images,
+            ink_strokes,
         });
         self.arena.push_node(
             self.current_parent(),
