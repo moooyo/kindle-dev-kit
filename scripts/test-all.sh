@@ -141,6 +141,7 @@ echo "==> Generic C launcher host compile + execv argv[0] verification"
 mkdir -p "$TMP_BIN/fakeapp/app" "$TMP_BIN/fakeapp/data" "$TMP_BIN/fakecache"
 cat > "$TMP_BIN/fakeapp/app/testapp" <<'EOF'
 #!/bin/sh
+sleep 0.2
 printf '%s|%s|%s|%s\n' "$0" "${1:-}" "${2:-}" "${3:-}" > "$TESTAPP_ARGV_OUT"
 exit 0
 EOF
@@ -153,7 +154,7 @@ TESTAPP_ARGV_OUT="$TMP_BIN/argv_out.txt" \
     --lock-dir "$TMP_BIN/fake.lock" \
     --no-cover-sleep \
     --no-wait-display-ready \
-    --supervise
+    --library
 grep -Fq "|--kindle|--data-dir|$TMP_BIN/fakeapp/data" "$TMP_BIN/argv_out.txt"
 
 echo "==> POSIX shell launcher library tests"

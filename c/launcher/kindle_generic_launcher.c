@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -140,32 +141,80 @@ static bool read_profile_file(const char *path, char *buf, size_t cap) {
     return len > 0;
 }
 
-static bool daemonize_detached(void) {
-    pid_t pid = fork();
-    if (pid < 0) {
-        return false;
+static volatile sig_atomic_t g_library_signal = 0;
+
+static void library_sig_handler(int signo) {
+    if (g_library_signal == 0) {
+        g_library_signal = signo;
     }
-    if (pid > 0) {
-        _exit(0);
+}
+
+/* `--library` admission contract (Kindle Scriptlet handler):
+ * Spawn the independently supervised `setsid()` worker child and BLOCK in
+ * `waitpid()` until that worker exits and restores native Kindle control.
+ * Exiting early before the app finishes causes Kindle's Scriptlet handler
+ * (`appmgrd` + `KPPMainApp` + `Xorg`) to wipe `/dev/fb0` white over the live
+ * application. Catchable HUP/INT/TERM is forwarded cleanly to the worker.
+ *
+ * Returns `-1` in the worker child (meaning "continue into supervisor") and a
+ * non-negative exit status `>= 0` in the waiting parent (meaning "exit now"). */
+static int enter_library_session_or_wait(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = library_sig_handler;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGHUP, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+
+    pid_t worker = fork();
+    if (worker < 0) {
+        return 1;
     }
-    (void)setsid();
-    pid_t pid2 = fork();
-    if (pid2 < 0) {
-        return false;
-    }
-    if (pid2 > 0) {
-        _exit(0);
-    }
-    int null_fd = open("/dev/null", O_RDWR);
-    if (null_fd >= 0) {
-        (void)dup2(null_fd, STDIN_FILENO);
-        (void)dup2(null_fd, STDOUT_FILENO);
-        (void)dup2(null_fd, STDERR_FILENO);
-        if (null_fd > STDERR_FILENO) {
-            close(null_fd);
+    if (worker == 0) {
+        signal(SIGHUP, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        signal(SIGTERM, SIG_DFL);
+        (void)setsid();
+        int null_fd = open("/dev/null", O_RDWR);
+        if (null_fd >= 0) {
+            (void)dup2(null_fd, STDIN_FILENO);
+            (void)dup2(null_fd, STDOUT_FILENO);
+            (void)dup2(null_fd, STDERR_FILENO);
+            if (null_fd > STDERR_FILENO) {
+                close(null_fd);
+            }
         }
+        return -1;
     }
-    return true;
+
+    bool term_forwarded = false;
+    int status = 0;
+    for (;;) {
+        if (g_library_signal != 0 && !term_forwarded) {
+            term_forwarded = true;
+            (void)kill(worker, SIGTERM);
+        }
+        pid_t w = waitpid(worker, &status, 0);
+        if (w == worker) {
+            break;
+        }
+        if (w < 0 && errno == EINTR) {
+            continue;
+        }
+        return 1;
+    }
+
+    if (g_library_signal != 0) {
+        return 128 + (int)g_library_signal;
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 1;
 }
 
 struct generic_catalog_hook {
@@ -244,7 +293,7 @@ int main(int argc, char **argv) {
     size_t log_max_bytes = APP_LOG_MAX_BYTES_DEFAULT;
     bool cover_sleep = true;
     bool wait_display_ready = true;
-    bool detached = false;
+    bool library_mode = false;
     bool explicit_dashdash = false;
     char *extra_argv_buf[44];
     size_t extra_argc = 0;
@@ -314,12 +363,13 @@ int main(int argc, char **argv) {
             cover_sleep = false;
         } else if (strcmp(argv[i], "--no-wait-display-ready") == 0) {
             wait_display_ready = false;
-        } else if (strcmp(argv[i], "--detached") == 0 || strcmp(argv[i], "--library") == 0) {
-            detached = true;
-        } else if (strcmp(argv[i], "--supervise") == 0 ||
+        } else if (strcmp(argv[i], "--library") == 0) {
+            library_mode = true;
+        } else if (strcmp(argv[i], "--detached") == 0 ||
+                   strcmp(argv[i], "--supervise") == 0 ||
                    strcmp(argv[i], "--managed-logs") == 0 ||
                    strcmp(argv[i], "--library-catalog-worker") == 0) {
-            /* Accepted launcher mode flags (foreground supervision). */
+            /* Accepted launcher mode flags (in-process supervisor). */
         } else if (strcmp(argv[i], "--") == 0) {
             explicit_dashdash = true;
             int j = i + 1;
@@ -354,8 +404,11 @@ int main(int argc, char **argv) {
 
     maybe_reexec_if_cached_launcher_stale(launcher_src, argv);
 
-    if (detached) {
-        (void)daemonize_detached();
+    if (library_mode) {
+        int parent_rc = enter_library_session_or_wait();
+        if (parent_rc >= 0) {
+            return parent_rc;
+        }
     }
 
     /* Best-effort ensure shared resident `kindled` daemon is running so
