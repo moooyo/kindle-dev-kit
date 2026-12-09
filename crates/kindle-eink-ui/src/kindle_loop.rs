@@ -23,8 +23,9 @@ use kindle_hw::frontlight::{
     FRONTLIGHT_MAX_LEVEL, LightBackend, LightCapabilities, LightKind, LightReply, LightRequest,
     LightResult, LightState, LightWorker, clamp_level,
 };
+use kindle_hw::orientation::{NativePortraitOrientation, decode_portrait_pressure};
 use kindle_hw::refresh::RefreshWaveform;
-use kindle_hw::supervisor_protocol::SnapshotEpdc;
+use kindle_hw::supervisor_protocol::{SnapshotEpdc, SnapshotPortrait};
 use kindle_hw::supervisor_sock::{IpcMessage, IpcMsgType};
 use kindle_hw::wake_pipe::{WakePipe, poke_pipe};
 
@@ -1194,6 +1195,72 @@ struct PendingFirstScreenRefine {
     plan: DamagePlan,
 }
 
+/// Platform-independent decoder for Kindle portrait accelerometer evdev frames
+/// (`bma4xy_feature` / `kx132`, emitting `EV_ABS / ABS_PRESSURE` with Scribe
+/// codes `15|17 -> Up` and `16|18 -> Down`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PortraitEventDecoder {
+    pending: Option<NativePortraitOrientation>,
+    dropped: bool,
+    needs_snapshot: bool,
+}
+
+impl PortraitEventDecoder {
+    pub const fn new() -> Self {
+        Self {
+            pending: None,
+            dropped: false,
+            needs_snapshot: false,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pending = None;
+        self.dropped = false;
+        self.needs_snapshot = false;
+    }
+
+    /// Whether a `SYN_DROPPED` queue loss occurred and the caller should query
+    /// `EVIOCGABS(ABS_PRESSURE)` after draining to obtain the authoritative pose.
+    #[inline]
+    pub const fn needs_snapshot(&self) -> bool {
+        self.needs_snapshot
+    }
+
+    pub fn clear_needs_snapshot(&mut self) {
+        self.needs_snapshot = false;
+    }
+
+    /// Feed one raw evdev event; returns `Some(dir)` when a complete `SYN_REPORT`
+    /// frame commits a valid portrait orientation.
+    pub fn feed(&mut self, ev: RawEvdevEvent) -> Option<NativePortraitOrientation> {
+        if ev.event_type == EV_SYN && ev.code == SYN_DROPPED {
+            self.pending = None;
+            self.dropped = true;
+            self.needs_snapshot = false;
+            return None;
+        }
+        if self.dropped {
+            if ev.event_type == EV_SYN && ev.code == SYN_REPORT {
+                self.dropped = false;
+                self.needs_snapshot = true;
+            }
+            return None;
+        }
+        if self.needs_snapshot {
+            return None;
+        }
+        if ev.event_type == EV_ABS && ev.code == crate::stylus::ABS_PRESSURE {
+            self.pending = decode_portrait_pressure(ev.value);
+            return None;
+        }
+        if ev.event_type == EV_SYN && ev.code == SYN_REPORT {
+            return self.pending.take();
+        }
+        None
+    }
+}
+
 /// Platform-independent event-loop state machine combining [`EinkRuntime`],
 /// cross-thread [`AppProxy`] wake pipe, [`TimerQueue`], [`FrontlightControl`],
 /// [`PalmRejectionGate`], [`InkFastPath`], and supervisor sleep/wake lifecycle
@@ -1217,6 +1284,8 @@ where
     long_press_fired: bool,
     phase: LifecyclePhase,
     initial_refresh_intent: RefreshIntent,
+    baseline_portrait: Option<NativePortraitOrientation>,
+    current_portrait: Option<NativePortraitOrientation>,
     supervisor_generation: u64,
     wait_display_ready: bool,
     display_ready_received: bool,
@@ -1248,6 +1317,8 @@ where
             long_press_fired: false,
             phase: LifecyclePhase::Active,
             initial_refresh_intent: RefreshIntent::Auto,
+            baseline_portrait: None,
+            current_portrait: None,
             supervisor_generation: 0,
             wait_display_ready: false,
             display_ready_received: false,
@@ -1982,12 +2053,72 @@ where
         IpcMessage::ordinary_exit(self.supervisor_generation, std::process::id())
     }
 
+    /// Baseline portrait direction at the moment `/dev/fb0` ownership began
+    /// (launch or post-wake), where `Rotation::Deg0` is upright for the user.
+    #[inline]
+    pub const fn baseline_portrait(&self) -> Option<NativePortraitOrientation> {
+        self.baseline_portrait
+    }
+
+    /// Seed the baseline portrait orientation if `HelloSnapshot` / `WakeReq`
+    /// did not supply one (e.g. standalone launch without supervisor IPC).
+    pub fn seed_baseline_portrait(&mut self, dir: NativePortraitOrientation) {
+        if self.baseline_portrait.is_none() {
+            self.baseline_portrait = Some(dir);
+            self.current_portrait = Some(dir);
+        }
+    }
+
+    /// Apply a live portrait orientation change reported by the device's
+    /// accelerometer while the app owns `/dev/fb0`.
+    ///
+    /// Strictly portrait-only: flips between `Rotation::Deg0` (matching the
+    /// hardware-rotated `/dev/fb0` baseline) and `Rotation::Deg180` (upside-down
+    /// relative to the baseline), triggering a clean full-panel repaint when
+    /// the rotation actually changes.
+    pub fn handle_portrait_orientation(
+        &mut self,
+        dir: NativePortraitOrientation,
+    ) -> io::Result<Option<DamagePlan>> {
+        if self.phase != LifecyclePhase::Active {
+            return Ok(None);
+        }
+        let base = match self.baseline_portrait {
+            Some(base) => base,
+            None => {
+                self.baseline_portrait = Some(dir);
+                self.current_portrait = Some(dir);
+                return Ok(None);
+            }
+        };
+        self.current_portrait = Some(dir);
+        let target = if dir == base {
+            Rotation::Deg0
+        } else {
+            Rotation::Deg180
+        };
+        if self.runtime.backend().geometry().rotation == target {
+            return Ok(None);
+        }
+        self.first_screen_refine = None;
+        self.ink_refine_at = None;
+        self.runtime.backend_mut().set_rotation(target);
+        let plan = self.runtime.force_full_repaint()?;
+        self.notify_ui_rendered_over_ink(&plan)?;
+        Ok(Some(plan))
+    }
+
     fn apply_snapshot_geometry(&mut self, msg: &IpcMessage) {
         // Portrait-only UI contract: Kindle's `winmgr` / EPDC driver already
         // applies hardware scanout rotation (`fb0/rotate`) for both upright
         // (`U`) and upside-down (`D`) portrait before handing `/dev/fb0` over.
-        // Software must render upright (`Deg0`) inside `/dev/fb0` and never
-        // double-rotate by `fb_rotate` or baseline portrait direction.
+        // Software renders upright (`Deg0`) at launch/wake and records the
+        // baseline direction so live 180-degree flips relative to it toggle
+        // between `Deg0` and `Deg180`.
+        if let Some(SnapshotPortrait::Direction(dir)) = msg.portrait() {
+            self.baseline_portrait = Some(dir);
+            self.current_portrait = Some(dir);
+        }
         let backend = self.runtime.backend_mut();
         backend.set_rotation(Rotation::Deg0);
         match msg.epdc() {
@@ -2497,6 +2628,134 @@ mod linux_runner {
         }
     }
 
+    /// Raw kernel `struct input_event` layout using native `c_ulong` timestamps
+    /// (16 bytes on ARM32, 24 bytes on x86_64, independent of musl 1.2 `time_t`).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct KernelInputEvent {
+        sec: libc::c_ulong,
+        usec: libc::c_ulong,
+        type_: u16,
+        code: u16,
+        value: i32,
+    }
+
+    /// Non-grabbing Linux `evdev` portrait accelerometer reader (`bma4xy_feature`
+    /// on Kindle Scribe / `kx132`). Discovers only pressure-only (`ABS_PRESSURE`
+    /// without `ABS_X` / `ABS_MT_POSITION_X`) nodes via sysfs, incurring zero
+    /// device opens on devices without an accelerometer (e.g. KPW6).
+    pub struct EvdevPortraitAccelReader {
+        file: File,
+        decoder: PortraitEventDecoder,
+    }
+
+    impl EvdevPortraitAccelReader {
+        /// Discover the Kindle portrait accelerometer via sysfs `capabilities/abs`.
+        pub fn discover() -> io::Result<Option<Self>> {
+            let Some(snapshot) = EventSnapshot::capture(MetadataKind::AbsoluteAxes, 31) else {
+                return Ok(None);
+            };
+            let pressure_only_mask: u64 = 1u64 << ABS_PRESSURE;
+            for candidate in snapshot.entries() {
+                let Some(axes) = candidate.axes() else {
+                    continue;
+                };
+                if axes != pressure_only_mask {
+                    continue;
+                }
+                if let Some(file) = candidate.open_checked()? {
+                    return Ok(Some(Self {
+                        file,
+                        decoder: PortraitEventDecoder::new(),
+                    }));
+                }
+            }
+            Ok(None)
+        }
+
+        /// Query the current kernel `ABS_PRESSURE` state via `EVIOCGABS` without
+        /// consuming queued events.
+        pub fn query_current_pose(&self) -> Option<NativePortraitOrientation> {
+            let info = ioctl_absinfo(self.file.as_raw_fd(), ABS_PRESSURE)?;
+            decode_portrait_pressure(info.value)
+        }
+
+        /// Drain any buffered events (e.g. accrued during sleep) and reset decoder state.
+        pub fn drain_stale(&mut self) {
+            let mut raw_buf = [MaybeUninit::<KernelInputEvent>::uninit(); EVDEV_READ_BATCH];
+            let byte_cap = EVDEV_READ_BATCH * size_of::<KernelInputEvent>();
+            let fd = self.file.as_raw_fd();
+            for _ in 0..16 {
+                // SAFETY: `raw_buf` provides `byte_cap` writable bytes aligned for `KernelInputEvent`.
+                let rc = unsafe { libc::read(fd, raw_buf.as_mut_ptr().cast(), byte_cap) };
+                if rc <= 0 {
+                    break;
+                }
+            }
+            self.decoder.reset();
+        }
+
+        /// Non-blockingly drain queued accelerometer events and return the newest
+        /// committed portrait orientation (recovering via `EVIOCGABS` after `SYN_DROPPED`).
+        pub fn read_latest_pose(&mut self) -> io::Result<Option<NativePortraitOrientation>> {
+            let mut raw_buf = [MaybeUninit::<KernelInputEvent>::uninit(); EVDEV_READ_BATCH];
+            let byte_cap = EVDEV_READ_BATCH * size_of::<KernelInputEvent>();
+            let fd = self.file.as_raw_fd();
+            let mut latest: Option<NativePortraitOrientation> = None;
+
+            for _ in 0..16 {
+                // SAFETY: `raw_buf` provides `byte_cap` writable bytes aligned for `KernelInputEvent`.
+                let rc = unsafe { libc::read(fd, raw_buf.as_mut_ptr().cast(), byte_cap) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    return Err(err);
+                }
+                if rc == 0 {
+                    break;
+                }
+                let count = (rc as usize) / size_of::<KernelInputEvent>();
+                for slot in &raw_buf[..count] {
+                    // SAFETY: Kernel initialized the first `count` `KernelInputEvent` structs.
+                    let ev = unsafe { slot.assume_init() };
+                    let raw = RawEvdevEvent {
+                        time_ms: (ev.sec as u64)
+                            .saturating_mul(1000)
+                            .saturating_add((ev.usec as u64) / 1000),
+                        event_type: ev.type_,
+                        code: ev.code,
+                        value: ev.value,
+                    };
+                    if let Some(pose) = self.decoder.feed(raw) {
+                        latest = Some(pose);
+                    }
+                }
+                if count < EVDEV_READ_BATCH {
+                    break;
+                }
+            }
+
+            if self.decoder.needs_snapshot() {
+                self.decoder.clear_needs_snapshot();
+                if let Some(pose) = self.query_current_pose() {
+                    latest = Some(pose);
+                }
+            }
+            Ok(latest)
+        }
+    }
+
+    impl AsRawFd for EvdevPortraitAccelReader {
+        fn as_raw_fd(&self) -> RawFd {
+            self.file.as_raw_fd()
+        }
+    }
+
     /// Configuration for launching a real-device Kindle application via [`run_kindle_app`].
     #[derive(Clone, Debug)]
     pub struct KindleRunConfig {
@@ -2844,6 +3103,27 @@ mod linux_runner {
             };
         }
 
+        // Discover the optional portrait accelerometer AFTER first-screen commit
+        // so cold launch latency is untouched (zero opens on KPW6).
+        let mut portrait_accel = if !core.should_quit() {
+            EvdevPortraitAccelReader::discover().ok().flatten()
+        } else {
+            None
+        };
+        if core.baseline_portrait().is_none() {
+            let fallback_base = portrait_accel
+                .as_ref()
+                .and_then(EvdevPortraitAccelReader::query_current_pose)
+                .or(match obs.rotation {
+                    3 => Some(NativePortraitOrientation::Up),
+                    1 => Some(NativePortraitOrientation::Down),
+                    _ => None,
+                });
+            if let Some(dir) = fallback_base {
+                core.seed_baseline_portrait(dir);
+            }
+        }
+
         let mut touch_events: Vec<TouchEvent> = Vec::with_capacity(EVDEV_READ_BATCH);
         let mut stylus_events: Vec<StylusEvent> = Vec::with_capacity(EVDEV_READ_BATCH);
 
@@ -2852,7 +3132,7 @@ mod linux_runner {
                 fd: -1,
                 events: 0,
                 revents: 0,
-            }; 4];
+            }; 5];
             let mut nfds: usize = 0;
 
             let wake_slot = nfds;
@@ -2880,6 +3160,21 @@ mod linux_runner {
 
             let touch_slot = if core.phase() == LifecyclePhase::Active
                 && let Some(reader) = touch.as_deref()
+            {
+                let slot = nfds;
+                pfds[nfds] = libc::pollfd {
+                    fd: reader.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                nfds += 1;
+                Some(slot)
+            } else {
+                None
+            };
+
+            let accel_slot = if core.phase() == LifecyclePhase::Active
+                && let Some(reader) = portrait_accel.as_ref()
             {
                 let slot = nfds;
                 pfds[nfds] = libc::pollfd {
@@ -2927,6 +3222,7 @@ mod linux_runner {
                 loop {
                     match sup.recv_fds_timeout(Some(Duration::ZERO))? {
                         RecvFdsOutcome::Message { msg, fds } => {
+                            let is_wake = msg.msg_type == IpcMsgType::WakeReq;
                             adopt_passed_input_fds(
                                 &msg,
                                 fds,
@@ -2938,6 +3234,14 @@ mod linux_runner {
                             );
                             if let Some(reply) = core.handle_supervisor_message(&msg)? {
                                 sup.send(&reply)?;
+                            }
+                            if is_wake && let Some(accel) = portrait_accel.as_mut() {
+                                accel.drain_stale();
+                                if core.baseline_portrait().is_none()
+                                    && let Some(dir) = accel.query_current_pose()
+                                {
+                                    core.seed_baseline_portrait(dir);
+                                }
                             }
                         }
                         RecvFdsOutcome::PeerClosed => {
@@ -2951,6 +3255,13 @@ mod linux_runner {
 
             if (pfds[wake_slot].revents & libc::POLLIN) != 0 {
                 let _ = core.drain_proxy_actions()?;
+            }
+
+            if let (Some(accel), Some(slot)) = (portrait_accel.as_mut(), accel_slot)
+                && (pfds[slot].revents & libc::POLLIN) != 0
+                && let Ok(Some(dir)) = accel.read_latest_pose()
+            {
+                let _ = core.handle_portrait_orientation(dir)?;
             }
 
             // Drain EMR stylus BEFORE capacitive touch so palm rejection updates
@@ -3372,6 +3683,65 @@ mod tests {
         assert_eq!(exit_msg.msg_type, IpcMsgType::OrdinaryExit);
         assert_eq!(exit_msg.generation, 9);
         assert_eq!(exit_msg.exit_pid(), Some(std::process::id()));
+    }
+
+    #[test]
+    fn portrait_event_decoder_and_live_180_degree_flip_follow_baseline() {
+        let mut dec = PortraitEventDecoder::new();
+        assert_eq!(dec.feed(RawEvdevEvent::new(1, EV_ABS, crate::stylus::ABS_PRESSURE, 16)), None);
+        assert_eq!(
+            dec.feed(RawEvdevEvent::new(1, EV_SYN, SYN_REPORT, 0)),
+            Some(NativePortraitOrientation::Down)
+        );
+        // Non-pose codes do not emit a direction.
+        assert_eq!(dec.feed(RawEvdevEvent::new(2, EV_ABS, crate::stylus::ABS_PRESSURE, 99)), None);
+        assert_eq!(dec.feed(RawEvdevEvent::new(2, EV_SYN, SYN_REPORT, 0)), None);
+        // SYN_DROPPED flags needs_snapshot after next SYN_REPORT.
+        assert_eq!(dec.feed(RawEvdevEvent::new(3, EV_SYN, SYN_DROPPED, 0)), None);
+        assert_eq!(dec.feed(RawEvdevEvent::new(3, EV_SYN, SYN_REPORT, 0)), None);
+        assert!(dec.needs_snapshot());
+        dec.clear_needs_snapshot();
+        assert_eq!(dec.feed(RawEvdevEvent::new(4, EV_ABS, crate::stylus::ABS_PRESSURE, 15)), None);
+        assert_eq!(
+            dec.feed(RawEvdevEvent::new(4, EV_SYN, SYN_REPORT, 0)),
+            Some(NativePortraitOrientation::Up)
+        );
+
+        // Live 0 <-> 180 degree flips relative to `Up` baseline.
+        let mut core = make_core(RefreshPolicyConfig::default());
+        core.seed_baseline_portrait(NativePortraitOrientation::Up);
+        assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg0);
+
+        // Same direction -> no-op.
+        assert!(core.handle_portrait_orientation(NativePortraitOrientation::Up).unwrap().is_none());
+        assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg0);
+
+        // Flip to Down -> Deg180 + CleanFlash full repaint, stays portrait (!landscape).
+        let plan = core
+            .handle_portrait_orientation(NativePortraitOrientation::Down)
+            .unwrap()
+            .expect("flip to Deg180 should repaint");
+        assert!(plan.flashing);
+        assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg180);
+        assert!(!core.runtime().theme().landscape);
+
+        // Flip back to Up -> Deg0 + CleanFlash full repaint.
+        let plan_back = core
+            .handle_portrait_orientation(NativePortraitOrientation::Up)
+            .unwrap()
+            .expect("flip back to Deg0 should repaint");
+        assert!(plan_back.flashing);
+        assert_eq!(core.runtime().backend().geometry().rotation, Rotation::Deg0);
+
+        // Starting from `Down` baseline: Down stays Deg0, Up flips to Deg180.
+        let mut core_down = make_core(RefreshPolicyConfig::default());
+        core_down.seed_baseline_portrait(NativePortraitOrientation::Down);
+        assert!(core_down.handle_portrait_orientation(NativePortraitOrientation::Down).unwrap().is_none());
+        assert_eq!(core_down.runtime().backend().geometry().rotation, Rotation::Deg0);
+        assert!(core_down.handle_portrait_orientation(NativePortraitOrientation::Up).unwrap().is_some());
+        assert_eq!(core_down.runtime().backend().geometry().rotation, Rotation::Deg180);
+        assert!(core_down.handle_portrait_orientation(NativePortraitOrientation::Down).unwrap().is_some());
+        assert_eq!(core_down.runtime().backend().geometry().rotation, Rotation::Deg0);
     }
 
     #[test]
