@@ -50,11 +50,35 @@ pub fn page_header<A>(
     )
 }
 
-/// Bottom pagination bar with Previous / Page Indicator / Next controls.
+/// High-contrast pure-binary accent pair (`(background, foreground)`) adapting to
+/// light and dark E-ink surfaces while staying strictly `0x00`/`0xFF` for fast DU updates.
+#[inline]
+const fn binary_accent(t: &crate::theme::ThemeMetrics) -> (Gray, Gray) {
+    if t.dark_surface {
+        (Gray::WHITE, Gray::BLACK)
+    } else {
+        (Gray::BLACK, Gray::WHITE)
+    }
+}
+
+/// Bottom pagination bar with localized Previous / Page Indicator / Next controls.
 pub fn page_bar<A>(
     ui: &mut Ui<'_, A>,
     current_page: usize,
     total_pages: usize,
+    on_prev: Option<A>,
+    on_next: Option<A>,
+) -> NodeId {
+    page_bar_with_labels(ui, current_page, total_pages, "上一页", "下一页", on_prev, on_next)
+}
+
+/// Bottom pagination bar with explicit Previous / Next button labels.
+pub fn page_bar_with_labels<A>(
+    ui: &mut Ui<'_, A>,
+    current_page: usize,
+    total_pages: usize,
+    prev_label: &str,
+    next_label: &str,
     on_prev: Option<A>,
     on_next: Option<A>,
 ) -> NodeId {
@@ -74,13 +98,13 @@ pub fn page_bar<A>(
                     .with_align(Align::Center)
                     .with_justify(Justify::SpaceBetween),
                 |ui| {
-                    action_button(ui, "Prev", Some(IconId::Prev), false, on_prev.is_some(), on_prev);
+                    action_button(ui, prev_label, Some(IconId::Prev), false, on_prev.is_some(), on_prev);
                     ui.text(
                         &label,
                         TextStyle::new(t.body_size, t.palette.secondary)
                             .with_align(TextAlign::Center),
                     );
-                    action_button(ui, "Next", Some(IconId::Next), false, on_next.is_some(), on_next);
+                    action_button(ui, next_label, Some(IconId::Next), false, on_next.is_some(), on_next);
                 },
             );
         },
@@ -164,10 +188,11 @@ pub fn action_button<A>(
     on_tap: Option<A>,
 ) -> NodeId {
     let t = *ui.theme();
+    let (accent_bg, accent_fg) = binary_accent(&t);
     let (bg, fg, border) = if !enabled {
         (t.palette.pale, t.palette.disabled, t.palette.weak_line)
     } else if primary {
-        (Gray::BLACK, Gray::WHITE, Gray::BLACK)
+        (accent_bg, accent_fg, accent_bg)
     } else {
         (t.palette.paper, t.palette.ink, t.palette.ink)
     };
@@ -238,8 +263,9 @@ pub fn segmented_control<A: Clone>(
             ui.hstack(LayoutStyle::fill(), |ui| {
                 for (idx, (label, action)) in items.iter().enumerate() {
                     let selected = idx == selected_idx;
+                    let (accent_bg, accent_fg) = binary_accent(&t);
                     let (bg, fg) = if selected {
-                        (Gray::BLACK, Gray::WHITE)
+                        (accent_bg, accent_fg)
                     } else {
                         (t.palette.paper, t.palette.ink)
                     };
@@ -301,8 +327,9 @@ pub fn toggle_row<A>(
                     );
                     let pill_w = if t.scribe { 68 } else { 58 };
                     let pill_h = if t.scribe { 34 } else { 30 };
+                    let (accent_bg, accent_fg) = binary_accent(&t);
                     let (bg, fg, tag) = if checked {
-                        (Gray::BLACK, Gray::WHITE, "ON")
+                        (accent_bg, accent_fg, "ON")
                     } else {
                         (t.palette.paper, t.palette.ink, "OFF")
                     };
@@ -498,16 +525,17 @@ pub fn modal_dialog<A>(
 /// High-contrast inverted E-ink toast banner.
 pub fn toast<A>(ui: &mut Ui<'_, A>, message: &str) -> NodeId {
     let t = *ui.theme();
+    let (accent_bg, accent_fg) = binary_accent(&t);
     ui.panel(
         LayoutStyle::default()
             .with_padding(Edges::vh(t.gap_sm, t.gap_md * 2))
             .with_align(Align::Center)
             .with_justify(Justify::Center),
-        BoxStyle::solid(Gray::BLACK).with_surface_class(SurfaceClass::UiGray),
+        BoxStyle::solid(accent_bg).with_surface_class(SurfaceClass::UiGray),
         |ui| {
             ui.text(
                 message,
-                TextStyle::new(t.caption_size, Gray::WHITE).with_align(TextAlign::Center),
+                TextStyle::new(t.caption_size, accent_fg).with_align(TextAlign::Center),
             );
         },
     )
@@ -922,8 +950,9 @@ fn special_key<A>(
     action: A,
 ) {
     let t = *ui.theme();
+    let (accent_bg, accent_fg) = binary_accent(&t);
     let (bg, fg) = if inverted {
-        (Gray::BLACK, Gray::WHITE)
+        (accent_bg, accent_fg)
     } else {
         (t.palette.pale, t.palette.ink)
     };
@@ -1043,8 +1072,9 @@ pub fn slider<A>(
                                         };
                                         let is_thumb = (target - cur).abs() < step
                                             || (idx == bucket_count - 1 && cur == hi);
+                                        let (accent_bg, _) = binary_accent(&t);
                                         let seg_bg = if filled || is_thumb {
-                                            Gray::BLACK
+                                            accent_bg
                                         } else {
                                             t.palette.pale
                                         };
@@ -1053,7 +1083,7 @@ pub fn slider<A>(
                                             BoxStyle::bordered(
                                                 Some(seg_bg),
                                                 if is_thumb {
-                                                    Gray::BLACK
+                                                    accent_bg
                                                 } else {
                                                     t.palette.line
                                                 },
@@ -1137,7 +1167,7 @@ pub fn bottom_nav<A: Clone>(
                                     1
                                 })),
                                 BoxStyle::solid(if active {
-                                    Gray::BLACK
+                                    binary_accent(&t).0
                                 } else {
                                     t.palette.weak_line
                                 }),
@@ -1231,7 +1261,7 @@ pub fn tab_strip<A: Clone>(
                                     1
                                 })),
                                 BoxStyle::solid(if active {
-                                    Gray::BLACK
+                                    binary_accent(&t).0
                                 } else {
                                     t.palette.weak_line
                                 }),
@@ -1389,13 +1419,14 @@ pub fn radio_row<A>(
                             ui.text(desc, TextStyle::new(t.meta_size, t.palette.muted));
                         }
                     });
+                    let (accent_bg, accent_fg) = binary_accent(&t);
                     ui.panel(
                         LayoutStyle::fixed(indicator_sz, indicator_sz)
                             .with_align(Align::Center)
                             .with_justify(Justify::Center),
                         BoxStyle::bordered(
                             Some(if selected {
-                                Gray::BLACK
+                                accent_bg
                             } else {
                                 t.palette.paper
                             }),
@@ -1404,7 +1435,7 @@ pub fn radio_row<A>(
                         ),
                         |ui| {
                             if selected {
-                                ui.icon(IconId::Check, indicator_sz.saturating_sub(8).max(10), Gray::WHITE, true);
+                                ui.icon(IconId::Check, indicator_sz.saturating_sub(8).max(10), accent_fg, true);
                             }
                         },
                     );
@@ -1419,8 +1450,9 @@ pub fn radio_row<A>(
 /// Toggleable monochrome filter chip enforcing `theme.touch` height.
 pub fn filter_chip<A>(ui: &mut Ui<'_, A>, label: &str, selected: bool, on_toggle: A) -> NodeId {
     let t = *ui.theme();
+    let (accent_bg, accent_fg) = binary_accent(&t);
     let (bg, fg, border) = if selected {
-        (Gray::BLACK, Gray::WHITE, Gray::BLACK)
+        (accent_bg, accent_fg, accent_bg)
     } else {
         (t.palette.paper, t.palette.ink, t.palette.line)
     };
@@ -1516,7 +1548,7 @@ pub fn catalog_shell<A: Clone>(
                                             if entry.current { 6 } else { 0 },
                                             row_h.saturating_sub(16).max(20),
                                         ),
-                                        BoxStyle::solid(Gray::BLACK),
+                                        BoxStyle::solid(binary_accent(&t).0),
                                         |_| {},
                                     );
                                     ui.text_with_layout(

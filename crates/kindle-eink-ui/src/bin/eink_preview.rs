@@ -170,11 +170,57 @@ impl EinkApp for PreviewShowcaseApp {
 }
 
 fn main() -> std::io::Result<()> {
-    let bind_addr = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "127.0.0.1:7878".to_owned());
+    let mut bind_addr = "127.0.0.1:7878".to_owned();
+    let mut initial_dark_mode = false;
+    let mut initial_profile = kindle_hw::profile::DeviceProfile::Scribe;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--addr" | "--preview-addr" => {
+                bind_addr = args.next().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "--addr requires <host:port>",
+                    )
+                })?;
+            }
+            "--dark" => initial_dark_mode = true,
+            "--profile" | "--device" => {
+                let raw = args.next().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "--profile requires ksc|kpw6",
+                    )
+                })?;
+                if raw.eq_ignore_ascii_case("kpw6") || raw.eq_ignore_ascii_case("pw6") {
+                    initial_profile = kindle_hw::profile::DeviceProfile::Paperwhite6;
+                } else {
+                    initial_profile = kindle_hw::profile::DeviceProfile::Scribe;
+                }
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: eink_preview [--addr <host:port>] [--profile ksc|kpw6] [--dark] [<host:port>]"
+                );
+                return Ok(());
+            }
+            other if !other.starts_with('-') => {
+                bind_addr = other.to_owned();
+            }
+            other => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("unknown argument: {other}"),
+                ));
+            }
+        }
+    }
+
     let config = PreviewConfig {
         bind_addr,
+        initial_profile,
+        initial_dark_mode,
         ..PreviewConfig::default()
     };
     let app = PreviewShowcaseApp {
@@ -182,7 +228,7 @@ fn main() -> std::io::Result<()> {
         selected_row: 0,
         scroll_y: 0,
         show_modal: false,
-        dark_mode: false,
+        dark_mode: initial_dark_mode,
     };
     serve_preview(app, FontRegistry::new_fallback(), config)
 }

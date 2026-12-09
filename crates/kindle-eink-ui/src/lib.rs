@@ -67,7 +67,9 @@ pub use layout::{
     LayoutScratch, compute_layout, compute_layout_with_scratch, hit_node_id, hit_test,
     is_blocked_by_modal,
 };
-pub use preview::{PreviewConfig, PreviewResponse, PreviewSession, serve_preview};
+pub use preview::{
+    PreviewConfig, PreviewResponse, PreviewSession, serve_preview, serve_preview_with_actions,
+};
 pub use raster::{
     BoundedRasterizer, FLATNESS_PX, MAX_EDGE, MAX_SEGMENTS, MAX_SUBDIV_DEPTH, RasterError,
     RasterizedMask, StemDarkeningProfile, eink_gamma_lut, eink_gamma_lut_for,
@@ -97,7 +99,8 @@ pub use widgets::{
     CatalogEntry, DEFAULT_FRONTLIGHT_PRESETS, FrontlightPreset, KeyboardAction, KeyboardOutcome,
     PopoverItem, VirtualListWindow, action_button, apply_keyboard_action, bottom_nav,
     catalog_shell, cover_card, empty_state, filter_chip, frontlight_panel, icon_button,
-    modal_backdrop, modal_dialog, page_bar, page_header, popover_menu, radio_row, reader_header,
+    modal_backdrop, modal_dialog, page_bar, page_bar_with_labels, page_header, popover_menu,
+    radio_row, reader_header,
     reader_toolbar, refresh_policy_panel, segmented_control, sleep_screen, slider, tab_strip,
     toast, toggle_row, touch_keyboard, virtual_list, virtual_list_range, waiting_indicator,
 };

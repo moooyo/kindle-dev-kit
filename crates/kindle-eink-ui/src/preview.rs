@@ -308,6 +308,12 @@ impl<App: EinkApp> PreviewSession<App> {
             regions_json
         )
     }
+
+    /// Dispatch an initial or scripted application action on the preview runtime.
+    pub fn dispatch_action(&mut self, action: App::Action) -> io::Result<()> {
+        let _ = self.runtime.dispatch(action)?;
+        Ok(())
+    }
 }
 
 /// Launch a blocking zero-dependency HTTP preview server serving `app` on
@@ -317,9 +323,24 @@ pub fn serve_preview<App: EinkApp>(
     fonts: FontRegistry,
     config: PreviewConfig,
 ) -> io::Result<()> {
+    serve_preview_with_actions(app, fonts, config, std::iter::empty())
+}
+
+/// Variant of [`serve_preview`] that dispatches `initial_actions` (such as
+/// deferred cover warming) immediately after the initial render so the first
+/// preview frame already contains warmed thumbnails and state.
+pub fn serve_preview_with_actions<App: EinkApp>(
+    app: App,
+    fonts: FontRegistry,
+    config: PreviewConfig,
+    initial_actions: impl IntoIterator<Item = App::Action>,
+) -> io::Result<()> {
     let listener = TcpListener::bind(&config.bind_addr)?;
     let addr = listener.local_addr()?;
     let mut session = PreviewSession::new(app, fonts, &config)?;
+    for action in initial_actions {
+        session.dispatch_action(action)?;
+    }
     eprintln!("kindle-eink-ui desktop preview listening at http://{addr}/");
 
     for stream in listener.incoming() {
