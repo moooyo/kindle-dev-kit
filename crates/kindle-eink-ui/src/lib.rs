@@ -14,8 +14,10 @@
 
 pub mod app_runner;
 pub mod arena;
+pub mod compositor;
 pub mod diff;
 pub mod display_list;
+pub mod focus;
 pub mod font;
 pub mod headless;
 pub mod icons;
@@ -34,11 +36,18 @@ pub mod widgets;
 
 pub use app_runner::{StandardCliArgs, parse_device_profile, parse_standard_args};
 pub use arena::{FrameArena, HitBox, NodeId, TextPagePayload, Ui};
+pub use compositor::{
+    CompositeReport, InkStrokeOverlay, LayerCompositor, LayerId, ModalBarrier, ModalMask,
+};
 pub use diff::{
     DamagePlan, DamageRegion, MAX_DAMAGE_RECTS, TILE_SIZE, TileDiffer, arbitrate_waveform,
     resolve_non_overlapping_regions,
 };
 pub use display_list::{DisplayList, PaintCmd, TaggedCmd};
+pub use focus::{
+    FocusDirection, FocusDispatchOutcome, FocusId, FocusNode, FocusTree, HardwareKey,
+    SemanticEntry, SemanticRole,
+};
 pub use font::{
     DEFAULT_ATLAS_BUDGET_BYTES, FallbackFont, FontError, FontFaceEngine, FontId, FontMetrics,
     FontRegistry, GlyphAtlas, GlyphBitmap, GlyphKey, SharedFontBundle, SharedGlyphMeasurer,
@@ -92,7 +101,7 @@ pub use stylus::{
 };
 pub use surface::{PhysicalSurface, Rotation, SurfaceGeometry};
 pub use text_input::{AdmissionPolicy, AdmissionRejectReason, TextInputState, text_input};
-pub use theme::{Palette, ThemeMetrics};
+pub use theme::{LayoutBreakpoint, Palette, ThemeMetrics};
 pub use types::{
     Align, BoxStyle, Edges, FontFamily, Gray, GrayImageRef, ImageFit, InlineImageSlot, Justify,
     LayoutStyle, PointI32, PressStyle, RectI32, RefreshIntent, RichTextSpan, Size, SurfaceClass,

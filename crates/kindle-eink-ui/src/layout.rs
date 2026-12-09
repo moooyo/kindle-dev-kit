@@ -14,6 +14,7 @@ use crate::types::{Align, Justify, RectI32, Size};
 pub struct LayoutScratch {
     child_stack: Vec<u32>,
     size_stack: Vec<(i32, i32)>,
+    measured_avail_w: Vec<i32>,
 }
 
 impl LayoutScratch {
@@ -21,12 +22,14 @@ impl LayoutScratch {
         Self {
             child_stack: Vec::with_capacity(128),
             size_stack: Vec::with_capacity(64),
+            measured_avail_w: Vec::with_capacity(128),
         }
     }
 
     pub fn clear(&mut self) {
         self.child_stack.clear();
         self.size_stack.clear();
+        self.measured_avail_w.clear();
     }
 
     #[inline]
@@ -69,6 +72,7 @@ pub fn compute_layout_with_scratch<A: Clone>(
     arena.resolved_modal_barriers.clear();
     arena.hit_boxes.clear();
     scratch.clear();
+    scratch.measured_avail_w.resize(n, -1);
 
     let Some(root) = arena.root else {
         return;
@@ -88,7 +92,7 @@ pub fn compute_layout_with_scratch<A: Clone>(
         _ => vh,
     };
     let root_bounds = RectI32::new(0, 0, root_w, root_h);
-    arrange_node(arena, root, root_bounds, viewport, scratch);
+    arrange_node(arena, root, root_bounds, viewport, fonts, scratch);
 
     let min_touch = theme.touch as i32;
     let has_barriers = !arena.modal_barrier_nodes.is_empty();
@@ -231,25 +235,60 @@ fn measure_node<A>(
     let inner_w = (box_avail_w - pad_h).max(0);
     let inner_h = (box_avail_h - pad_v).max(0);
 
+    if let Some(slot) = scratch.measured_avail_w.get_mut(node_idx as usize) {
+        *slot = box_avail_w;
+    }
+
     let (c_start, c_end) = push_children(arena, node_idx, scratch);
     let child_count = c_end - c_start;
 
     let (intrinsic_w, intrinsic_h) = match &arena.nodes[node_idx as usize].kind {
         NodeKind::VStack | NodeKind::Panel(_) => {
             let gap = layout.gap as i32;
+            let total_gaps = gap * (child_count.saturating_sub(1) as i32);
             let mut max_w = 0i32;
-            let mut sum_h = 0i32;
+            let mut fixed_h = 0i32;
+            let mut flex_total = 0u32;
+
+            // Pass 1: measure all non-Flex (Fixed/Fit/Min/Max) siblings first so
+            // preceding Flex siblings never starve Fit footers/headers to 0px.
             for idx in c_start..c_end {
-                if idx > c_start {
-                    sum_h += gap;
-                }
                 let c = scratch.child_stack[idx];
-                let rem_h = (inner_h - sum_h).max(0);
-                let (cw, ch) = measure_node(arena, c, inner_w, rem_h, fonts, scratch);
-                max_w = max_w.max(cw);
-                sum_h += ch;
+                let w = flex_weight(arena.nodes[c as usize].layout.height);
+                if w > 0 {
+                    flex_total += w;
+                } else {
+                    let rem_h = (inner_h - fixed_h - total_gaps).max(0);
+                    let (cw, ch) = measure_node(arena, c, inner_w, rem_h, fonts, scratch);
+                    max_w = max_w.max(cw);
+                    fixed_h = fixed_h.saturating_add(ch);
+                }
             }
-            (max_w + pad_h, sum_h + pad_v)
+
+            // Pass 2: distribute remaining height proportionally to Flex siblings.
+            let mut flex_left = (inner_h - fixed_h - total_gaps).max(0);
+            let mut weight_left = flex_total;
+            let mut flex_h = 0i32;
+            if flex_total > 0 {
+                for idx in c_start..c_end {
+                    let c = scratch.child_stack[idx];
+                    let w = flex_weight(arena.nodes[c as usize].layout.height);
+                    if w > 0 {
+                        let share = if weight_left <= w {
+                            flex_left
+                        } else {
+                            ((i64::from(flex_left) * i64::from(w)) / i64::from(weight_left)) as i32
+                        };
+                        flex_left = (flex_left - share).max(0);
+                        weight_left = weight_left.saturating_sub(w);
+                        let (cw, ch) = measure_node(arena, c, inner_w, share, fonts, scratch);
+                        max_w = max_w.max(cw);
+                        flex_h = flex_h.saturating_add(ch);
+                    }
+                }
+            }
+
+            (max_w + pad_h, fixed_h + flex_h + total_gaps + pad_v)
         }
         NodeKind::Scroll { content_height, .. } => {
             let content_height = *content_height;
@@ -270,19 +309,51 @@ fn measure_node<A>(
         }
         NodeKind::HStack => {
             let gap = layout.gap as i32;
-            let mut sum_w = 0i32;
+            let total_gaps = gap * (child_count.saturating_sub(1) as i32);
+            let mut fixed_w = 0i32;
             let mut max_h = 0i32;
+            let mut flex_total = 0u32;
+
+            // Pass 1: measure all non-Flex (Fixed/Fit/Min/Max) siblings first so
+            // preceding Flex siblings never collapse trailing Fit buttons/labels.
             for idx in c_start..c_end {
-                if idx > c_start {
-                    sum_w += gap;
-                }
                 let c = scratch.child_stack[idx];
-                let rem_w = (inner_w - sum_w).max(0);
-                let (cw, ch) = measure_node(arena, c, rem_w, inner_h, fonts, scratch);
-                sum_w += cw;
-                max_h = max_h.max(ch);
+                let w = flex_weight(arena.nodes[c as usize].layout.width);
+                if w > 0 {
+                    flex_total += w;
+                } else {
+                    let rem_w = (inner_w - fixed_w - total_gaps).max(0);
+                    let (cw, ch) = measure_node(arena, c, rem_w, inner_h, fonts, scratch);
+                    fixed_w = fixed_w.saturating_add(cw);
+                    max_h = max_h.max(ch);
+                }
             }
-            (sum_w + pad_h, max_h + pad_v)
+
+            // Pass 2: distribute remaining width proportionally to Flex siblings so
+            // wrapping text inside Flex children measures against its actual width.
+            let mut flex_left = (inner_w - fixed_w - total_gaps).max(0);
+            let mut weight_left = flex_total;
+            let mut flex_w = 0i32;
+            if flex_total > 0 {
+                for idx in c_start..c_end {
+                    let c = scratch.child_stack[idx];
+                    let w = flex_weight(arena.nodes[c as usize].layout.width);
+                    if w > 0 {
+                        let share = if weight_left <= w {
+                            flex_left
+                        } else {
+                            ((i64::from(flex_left) * i64::from(w)) / i64::from(weight_left)) as i32
+                        };
+                        flex_left = (flex_left - share).max(0);
+                        weight_left = weight_left.saturating_sub(w);
+                        let (cw, ch) = measure_node(arena, c, share, inner_h, fonts, scratch);
+                        flex_w = flex_w.saturating_add(cw);
+                        max_h = max_h.max(ch);
+                    }
+                }
+            }
+
+            (fixed_w + flex_w + total_gaps + pad_h, max_h + pad_v)
         }
         NodeKind::ZStack => {
             let mut max_w = 0i32;
@@ -337,7 +408,7 @@ fn measure_node<A>(
             let raw_w = fonts
                 .measure_text_styled(style.font, style.bold, px, text)
                 .ceil() as i32;
-            if style.max_lines == 1 || inner_w <= 0 || raw_w <= inner_w {
+            if style.max_lines == 1 || inner_w <= 0 || (raw_w <= inner_w && !text.contains('\n')) {
                 (raw_w + pad_h, line_h + pad_v)
             } else {
                 let lines = count_wrapped_lines(
@@ -423,6 +494,7 @@ fn arrange_node<A>(
     node_idx: u32,
     bounds: RectI32,
     clip: RectI32,
+    fonts: &FontRegistry,
     scratch: &mut LayoutScratch,
 ) {
     arena.rects[node_idx as usize] = bounds;
@@ -458,6 +530,7 @@ fn arrange_node<A>(
                 layout.align,
                 layout.justify,
                 true,
+                fonts,
                 scratch,
             );
         }
@@ -478,6 +551,7 @@ fn arrange_node<A>(
                 layout.align,
                 Justify::Start,
                 true,
+                fonts,
                 scratch,
             );
         }
@@ -492,6 +566,7 @@ fn arrange_node<A>(
                 layout.align,
                 layout.justify,
                 false,
+                fonts,
                 scratch,
             );
         }
@@ -499,10 +574,18 @@ fn arrange_node<A>(
             for idx in c_start..c_end {
                 let c = scratch.child_stack[idx];
                 let c_layout = arena.nodes[c as usize].layout;
-                let (mw, mh) = arena.measured[c as usize];
+                let (mw, mut mh) = arena.measured[c as usize];
                 let w = match c_layout.width {
                     Size::Flex(_) => content.w,
                     Size::Fixed(v) => v as i32,
+                    Size::Max(v) => {
+                        let cap = content.w.min(v as i32);
+                        if layout.align == Align::Stretch {
+                            cap
+                        } else {
+                            mw.min(cap)
+                        }
+                    }
                     _ => {
                         if layout.align == Align::Stretch {
                             content.w
@@ -511,6 +594,15 @@ fn arrange_node<A>(
                         }
                     }
                 };
+                if scratch
+                    .measured_avail_w
+                    .get(c as usize)
+                    .copied()
+                    .is_some_and(|prev| prev != w)
+                {
+                    let (_, new_mh) = measure_node(arena, c, w, content.h, fonts, scratch);
+                    mh = new_mh;
+                }
                 let h = match c_layout.height {
                     Size::Flex(_) => content.h,
                     Size::Fixed(v) => v as i32,
@@ -532,7 +624,7 @@ fn arrange_node<A>(
                     Justify::Center => content.y + (content.h - h) / 2,
                     Justify::End => content.bottom() - h,
                 };
-                arrange_node(arena, c, RectI32::new(cx, cy, w, h), child_clip, scratch);
+                arrange_node(arena, c, RectI32::new(cx, cy, w, h), child_clip, fonts, scratch);
             }
         }
         NodeKind::Grid {
@@ -553,6 +645,14 @@ fn arrange_node<A>(
                 let mut row_h = 0i32;
                 for idx in row_start..row_end {
                     let c = scratch.child_stack[idx];
+                    if scratch
+                        .measured_avail_w
+                        .get(c as usize)
+                        .copied()
+                        .is_some_and(|prev| prev != cell_w)
+                    {
+                        let _ = measure_node(arena, c, cell_w, content.h, fonts, scratch);
+                    }
                     row_h = row_h.max(arena.measured[c as usize].1);
                 }
                 if row_h == 0 && rows > 0 {
@@ -562,7 +662,14 @@ fn arrange_node<A>(
                 for (col_idx, idx) in (row_start..row_end).enumerate() {
                     let c = scratch.child_stack[idx];
                     let cx = content.x + (col_idx as i32) * (cell_w + col_gap);
-                    arrange_node(arena, c, RectI32::new(cx, y, cell_w, row_h), child_clip, scratch);
+                    arrange_node(
+                        arena,
+                        c,
+                        RectI32::new(cx, y, cell_w, row_h),
+                        child_clip,
+                        fonts,
+                        scratch,
+                    );
                 }
                 y += row_h + row_gap;
             }
@@ -584,6 +691,7 @@ fn arrange_linear<A>(
     align: Align,
     justify: Justify,
     vertical: bool,
+    fonts: &FontRegistry,
     scratch: &mut LayoutScratch,
 ) {
     let count = c_end - c_start;
@@ -601,6 +709,40 @@ fn arrange_linear<A>(
         if w > 0 {
             flex_total += w;
         } else {
+            if vertical {
+                // Re-measure non-Flex children whenever their settled cross width
+                // differs from the width used during the initial measure pass so
+                // multi-line wrapping Text never clips or leaves orphan whitespace.
+                let child_avail_w = match cl.width {
+                    Size::Fixed(v) => v as i32,
+                    Size::Max(v) => cross_avail.min(v as i32),
+                    _ => cross_avail,
+                };
+                if scratch
+                    .measured_avail_w
+                    .get(c as usize)
+                    .copied()
+                    .is_some_and(|prev| prev != child_avail_w)
+                {
+                    let rem_h = (main_avail - fixed_sum - total_gaps).max(0);
+                    let _ = measure_node(arena, c, child_avail_w, rem_h, fonts, scratch);
+                }
+            } else {
+                let rem_w = (main_avail - fixed_sum - total_gaps).max(0);
+                let expected_w = match cl.width {
+                    Size::Fixed(v) => v as i32,
+                    Size::Max(v) => rem_w.min(v as i32),
+                    _ => rem_w,
+                };
+                if scratch
+                    .measured_avail_w
+                    .get(c as usize)
+                    .copied()
+                    .is_some_and(|prev| prev != expected_w)
+                {
+                    let _ = measure_node(arena, c, expected_w, cross_avail, fonts, scratch);
+                }
+            }
             let (mw, mh) = arena.measured[c as usize];
             fixed_sum += if vertical { mh } else { mw };
         }
@@ -615,7 +757,7 @@ fn arrange_linear<A>(
     for idx in c_start..c_end {
         let c = scratch.child_stack[idx];
         let cl = arena.nodes[c as usize].layout;
-        let (mw, mh) = arena.measured[c as usize];
+        let (mut mw, mut mh) = arena.measured[c as usize];
         let main_spec = if vertical { cl.height } else { cl.width };
         let cross_spec = if vertical { cl.width } else { cl.height };
 
@@ -635,10 +777,46 @@ fn arrange_linear<A>(
             mw
         };
 
+        // Once horizontal main_len settles (especially for Flex children), re-measure
+        // wrapping Text / subtrees against their actual allocated width so their
+        // cross height neither clips nor leaves orphan whitespace.
+        if !vertical
+            && scratch
+                .measured_avail_w
+                .get(c as usize)
+                .copied()
+                .is_some_and(|prev| prev != main_len)
+            && (flex_weight(cl.width) > 0 || main_len < mw)
+        {
+            let (new_mw, new_mh) = measure_node(arena, c, main_len, cross_avail, fonts, scratch);
+            mw = new_mw;
+            mh = new_mh;
+        }
+
         let cross_len = match cross_spec {
             Size::Flex(_) => cross_avail,
             Size::Fixed(v) => v as i32,
-            _ => {
+            Size::Max(v) => {
+                let cap = cross_avail.min(v as i32);
+                if align == Align::Stretch {
+                    cap
+                } else if vertical {
+                    mw.min(cap)
+                } else {
+                    mh.min(cap)
+                }
+            }
+            Size::Min(v) => {
+                let floor = v as i32;
+                if align == Align::Stretch {
+                    cross_avail.max(floor)
+                } else if vertical {
+                    mw.max(floor).min(cross_avail).max(floor)
+                } else {
+                    mh.max(floor).min(cross_avail).max(floor)
+                }
+            }
+            Size::Fit => {
                 if align == Align::Stretch {
                     cross_avail
                 } else if vertical {
@@ -690,7 +868,7 @@ fn arrange_linear<A>(
                 cross_len,
             )
         };
-        arrange_node(arena, c, rect, clip, scratch);
+        arrange_node(arena, c, rect, clip, fonts, scratch);
         cursor += main_len + gap + step_extra;
         if justify == Justify::SpaceBetween && i == 0 && count > 1 {
             let rem = extra_space - step_extra * ((count - 1) as i32);
@@ -866,5 +1044,147 @@ mod tests {
         // Modal button centered at (465, 620) receives hits cleanly.
         let (_, hb) = hit_test(&arena, 465, 620).expect("modal button hit");
         assert_eq!(hb.action, "modal_ok");
+    }
+
+    #[test]
+    fn vstack_flex_and_fit_footer_preserves_full_footer_height() {
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Scribe, false);
+        let fonts = FontRegistry::new_fallback();
+        let text_style = TextStyle::new(20, theme.palette.ink);
+        let expected_line_h = text_style.line_height_px();
+        let footer_pad = 14u16;
+        let expected_footer_h = expected_line_h + (footer_pad as i32) * 2;
+
+        let mut arena: FrameArena<()> = FrameArena::new();
+        let mut body = NodeId(0);
+        let mut footer = NodeId(0);
+        {
+            let mut ui = arena.begin(&theme);
+            ui.vstack(LayoutStyle::fill().with_gap(10), |ui| {
+                body = ui.spacer(Size::Flex(1), Size::Flex(1));
+                footer = ui.panel(
+                    LayoutStyle::fill_width().with_padding(Edges::all(footer_pad)),
+                    crate::types::BoxStyle::default(),
+                    |ui| {
+                        ui.text("Page 12 / 120", text_style);
+                    },
+                );
+            });
+        }
+        compute_layout(&mut arena, 930, 1240, &theme, &fonts);
+
+        let body_rect = arena.rect(body);
+        let footer_rect = arena.rect(footer);
+        assert_eq!(
+            footer_rect.h, expected_footer_h,
+            "Fit footer following Flex(1) sibling must preserve its full height"
+        );
+        assert_eq!(body_rect.h, 1240 - 10 - expected_footer_h);
+        assert_eq!(footer_rect.y, body_rect.bottom() + 10);
+        assert_eq!(footer_rect.bottom(), 1240);
+    }
+
+    #[test]
+    fn hstack_flex_and_fit_button_preserves_full_button_width() {
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
+        let fonts = FontRegistry::new_fallback();
+        let label = "Confirm";
+        let text_style = TextStyle::new(18, theme.palette.ink);
+        let label_w = fonts
+            .measure_text_styled(text_style.font, text_style.bold, 18.0, label)
+            .ceil() as i32;
+        let pad_x = 16u16;
+        let expected_btn_w = label_w + (pad_x as i32) * 2;
+
+        let mut arena: FrameArena<()> = FrameArena::new();
+        let mut flex_field = NodeId(0);
+        let mut fit_button = NodeId(0);
+        {
+            let mut ui = arena.begin(&theme);
+            ui.hstack(
+                LayoutStyle::fixed(600, 64)
+                    .with_gap(12)
+                    .with_align(Align::Center),
+                |ui| {
+                    flex_field = ui.spacer(Size::Flex(1), Size::Fixed(48));
+                    fit_button = ui.panel(
+                        LayoutStyle::default().with_padding(Edges::vh(10, pad_x)),
+                        crate::types::BoxStyle::default(),
+                        |ui| {
+                            ui.text(label, text_style);
+                        },
+                    );
+                },
+            );
+        }
+        compute_layout(&mut arena, 632, 840, &theme, &fonts);
+
+        let field_rect = arena.rect(flex_field);
+        let btn_rect = arena.rect(fit_button);
+        assert_eq!(
+            btn_rect.w, expected_btn_w,
+            "Fit button following Flex(1) sibling in HStack must preserve its full width"
+        );
+        assert_eq!(field_rect.w, 600 - 12 - expected_btn_w);
+        assert_eq!(btn_rect.x, field_rect.right() + 12);
+        assert_eq!(btn_rect.right(), 600);
+    }
+
+    #[test]
+    fn wrapping_text_remeasures_against_post_flex_allocated_width() {
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Scribe, false);
+        let fonts = FontRegistry::new_fallback();
+        let paragraph = "Kindle E-ink layout engine wraps multi-line text cleanly after flex allocation";
+        let style = TextStyle::new(20, theme.palette.ink).with_max_lines(0);
+        let line_h = style.line_height_px();
+
+        // HStack(600) -> [VStack(Flex(1)) { wrapping Text, sibling }, Fixed(360)]
+        // Flex column receives exactly 600 - 360 = 240px width.
+        let expected_lines_240 = count_wrapped_lines(
+            paragraph,
+            style.font,
+            style.bold,
+            20.0,
+            240.0,
+            0,
+            &fonts,
+        );
+        assert!(
+            expected_lines_240 >= 3,
+            "test paragraph should wrap to >=3 lines at 240px, got {expected_lines_240}"
+        );
+
+        let mut arena: FrameArena<()> = FrameArena::new();
+        let mut text_node = NodeId(0);
+        let mut after_node = NodeId(0);
+        {
+            let mut ui = arena.begin(&theme);
+            ui.hstack(LayoutStyle::fixed(600, 500), |ui| {
+                ui.vstack(LayoutStyle::fill(), |ui| {
+                    text_node = ui.text_with_layout(
+                        paragraph,
+                        style,
+                        LayoutStyle::fill_width(),
+                    );
+                    after_node = ui.spacer(Size::Flex(1), Size::Fixed(40));
+                });
+                ui.spacer(Size::Fixed(360), Size::Fixed(500));
+            });
+        }
+        compute_layout(&mut arena, 930, 1240, &theme, &fonts);
+
+        let text_rect = arena.rect(text_node);
+        let after_rect = arena.rect(after_node);
+        assert_eq!(text_rect.w, 240);
+        assert_eq!(
+            text_rect.h,
+            expected_lines_240 * line_h,
+            "wrapping text height must match exact wrapped line count at settled 240px width"
+        );
+        assert_eq!(
+            after_rect.y,
+            text_rect.bottom(),
+            "following sibling must sit flush below wrapped text with no clip or orphan gap"
+        );
     }
 }
