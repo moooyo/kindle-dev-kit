@@ -16,9 +16,14 @@ use std::path::Path;
 pub const DEFAULT_PAGE_SIZE: usize = 8;
 pub const MAX_COMPOSITION: usize = 64;
 pub const MAX_CANDIDATES: usize = 128;
+pub const KIME_MAGIC: &[u8; 8] = b"KIME0001";
+pub const DEFAULT_SHARED_KIME_PATH: &str = "/var/local/kindle-shared/pinyin/dict.kime";
 pub const DEFAULT_SHARED_DICTIONARY_PATH: &str = "/var/local/kindle-shared/pinyin/dictionary.tsv";
 /// Maximum dictionary file size loaded by [`Dictionary::from_file`] (32 MiB).
 pub const MAX_DICTIONARY_FILE_BYTES: usize = 32 * 1024 * 1024;
+const KIME_HEADER_LEN: usize = 20;
+const KIME_GROUP_RECORD_LEN: usize = 16;
+const KIME_ENTRY_RECORD_LEN: usize = 12;
 const BEAM_WIDTH: usize = 12;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -283,7 +288,196 @@ impl Dictionary {
         Ok(Self::from_tsv(text))
     }
 
-    /// Load a UTF-8 TSV dictionary from disk (capped at [`MAX_DICTIONARY_FILE_BYTES`]).
+    /// Serialize this dictionary into the compact, pre-sorted `KIME0001` binary
+    /// format for instant zero-sort loading on Kindle.
+    ///
+    /// Layout (all integers little-endian):
+    /// - Header (20 bytes): `b"KIME0001"` + `u32 group_count` + `u32 entry_count`
+    ///   + `u32 string_table_bytes`.
+    /// - `group_count` records of `(key_off: u32, key_len: u32, entry_start: u32, entry_len: u32)`.
+    /// - `entry_count` records of `(word_off: u32, word_len: u32, rank: u32)`.
+    /// - Raw UTF-8 string table (`string_table_bytes` bytes).
+    pub fn to_kime_bytes(&self) -> Vec<u8> {
+        let mut string_table: Vec<u8> = Vec::new();
+        let mut groups_out: Vec<(u32, u32, u32, u32)> = Vec::with_capacity(self.groups.len());
+        let mut entries_out: Vec<(u32, u32, u32)> = Vec::with_capacity(self.entries.len());
+
+        for group in &self.groups {
+            let key = self.slice(group.key_start, group.key_len);
+            let key_off = string_table.len() as u32;
+            let key_len = key.len() as u32;
+            string_table.extend_from_slice(key.as_bytes());
+
+            let entry_start = entries_out.len() as u32;
+            let start = group.entry_start as usize;
+            let end = start + (group.entry_len as usize);
+            for entry in &self.entries[start..end] {
+                let word = self.slice(entry.text_start, entry.text_len);
+                let word_off = string_table.len() as u32;
+                let word_len = word.len() as u32;
+                string_table.extend_from_slice(word.as_bytes());
+                entries_out.push((word_off, word_len, entry.rank));
+            }
+            let entry_len = (entries_out.len() as u32) - entry_start;
+            groups_out.push((key_off, key_len, entry_start, entry_len));
+        }
+
+        let total = KIME_HEADER_LEN
+            + groups_out.len() * KIME_GROUP_RECORD_LEN
+            + entries_out.len() * KIME_ENTRY_RECORD_LEN
+            + string_table.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(KIME_MAGIC);
+        out.extend_from_slice(&(groups_out.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(entries_out.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(string_table.len() as u32).to_le_bytes());
+
+        for (key_off, key_len, entry_start, entry_len) in groups_out {
+            out.extend_from_slice(&key_off.to_le_bytes());
+            out.extend_from_slice(&key_len.to_le_bytes());
+            out.extend_from_slice(&entry_start.to_le_bytes());
+            out.extend_from_slice(&entry_len.to_le_bytes());
+        }
+        for (word_off, word_len, rank) in entries_out {
+            out.extend_from_slice(&word_off.to_le_bytes());
+            out.extend_from_slice(&word_len.to_le_bytes());
+            out.extend_from_slice(&rank.to_le_bytes());
+        }
+        out.extend_from_slice(&string_table);
+        out
+    }
+
+    /// Decode a pre-sorted `KIME0001` binary dictionary without sorting or
+    /// per-line TSV parsing, validating all offsets, UTF-8 boundaries, and
+    /// lexicographic group ordering.
+    pub fn from_kime_bytes(bytes: &[u8]) -> io::Result<Self> {
+        let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg);
+        if bytes.len() < KIME_HEADER_LEN || &bytes[0..8] != KIME_MAGIC {
+            return Err(invalid("invalid KIME0001 header magic"));
+        }
+        let read_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        let group_count = read_u32(8) as usize;
+        let entry_count = read_u32(12) as usize;
+        let string_table_bytes = read_u32(16) as usize;
+
+        let groups_bytes = group_count
+            .checked_mul(KIME_GROUP_RECORD_LEN)
+            .ok_or_else(|| invalid("KIME0001 group table size overflow"))?;
+        let entries_bytes = entry_count
+            .checked_mul(KIME_ENTRY_RECORD_LEN)
+            .ok_or_else(|| invalid("KIME0001 entry table size overflow"))?;
+        let entries_start = KIME_HEADER_LEN
+            .checked_add(groups_bytes)
+            .ok_or_else(|| invalid("KIME0001 offset overflow"))?;
+        let str_start = entries_start
+            .checked_add(entries_bytes)
+            .ok_or_else(|| invalid("KIME0001 string table offset overflow"))?;
+        let total_len = str_start
+            .checked_add(string_table_bytes)
+            .ok_or_else(|| invalid("KIME0001 total size overflow"))?;
+        if bytes.len() != total_len {
+            return Err(invalid("KIME0001 byte length does not match header"));
+        }
+
+        let str_slice = std::str::from_utf8(&bytes[str_start..total_len])
+            .map_err(|_| invalid("KIME0001 string table is not valid UTF-8"))?;
+        let str_len = str_slice.len();
+
+        let mut entries = Vec::with_capacity(entry_count);
+        for idx in 0..entry_count {
+            let off = entries_start + idx * KIME_ENTRY_RECORD_LEN;
+            let word_off = read_u32(off);
+            let word_len = read_u32(off + 4);
+            let rank = read_u32(off + 8);
+            let start = word_off as usize;
+            let end = start
+                .checked_add(word_len as usize)
+                .ok_or_else(|| invalid("KIME0001 word slice overflow"))?;
+            if word_len == 0
+                || end > str_len
+                || !str_slice.is_char_boundary(start)
+                || !str_slice.is_char_boundary(end)
+            {
+                return Err(invalid("KIME0001 entry word offset out of bounds"));
+            }
+            entries.push(Entry {
+                text_start: word_off,
+                text_len: word_len,
+                rank,
+            });
+        }
+
+        let mut groups = Vec::with_capacity(group_count);
+        let mut max_key_length = 1usize;
+        let mut prev_key: Option<&str> = None;
+        for idx in 0..group_count {
+            let off = KIME_HEADER_LEN + idx * KIME_GROUP_RECORD_LEN;
+            let key_off = read_u32(off);
+            let key_len = read_u32(off + 4);
+            let entry_start = read_u32(off + 8);
+            let entry_len = read_u32(off + 12);
+
+            let k_start = key_off as usize;
+            let k_end = k_start
+                .checked_add(key_len as usize)
+                .ok_or_else(|| invalid("KIME0001 key slice overflow"))?;
+            if key_len == 0
+                || k_end > str_len
+                || !str_slice.is_char_boundary(k_start)
+                || !str_slice.is_char_boundary(k_end)
+            {
+                return Err(invalid("KIME0001 group key offset out of bounds"));
+            }
+            let e_end = (entry_start as usize)
+                .checked_add(entry_len as usize)
+                .ok_or_else(|| invalid("KIME0001 group entry range overflow"))?;
+            if e_end > entry_count {
+                return Err(invalid("KIME0001 group entry range out of bounds"));
+            }
+            let key = &str_slice[k_start..k_end];
+            if let Some(prev) = prev_key
+                && key <= prev
+            {
+                return Err(invalid("KIME0001 group keys are not strictly sorted"));
+            }
+            prev_key = Some(key);
+            max_key_length = max_key_length.max(key_len as usize);
+            groups.push(KeyGroup {
+                key_start: key_off,
+                key_len,
+                entry_start,
+                entry_len,
+            });
+        }
+
+        Ok(Self {
+            backing: Cow::Owned(str_slice.to_owned()),
+            groups,
+            entries,
+            max_key_length,
+        })
+    }
+
+    /// Load a compact binary `KIME0001` dictionary from disk (capped at
+    /// [`MAX_DICTIONARY_FILE_BYTES`]).
+    pub fn from_kime_file(path: &Path) -> io::Result<Self> {
+        let file = File::open(path)?;
+        let mut buf = Vec::new();
+        file.take((MAX_DICTIONARY_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_DICTIONARY_FILE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dictionary file exceeds MAX_DICTIONARY_FILE_BYTES",
+            ));
+        }
+        Self::from_kime_bytes(&buf)
+    }
+
+    /// Load a dictionary from disk (auto-detecting `KIME0001` binary vs UTF-8
+    /// TSV, capped at [`MAX_DICTIONARY_FILE_BYTES`]).
     pub fn from_file(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let mut buf = Vec::new();
@@ -295,6 +489,9 @@ impl Dictionary {
                 "dictionary file exceeds MAX_DICTIONARY_FILE_BYTES",
             ));
         }
+        if buf.starts_with(KIME_MAGIC) {
+            return Self::from_kime_bytes(&buf);
+        }
         let text = String::from_utf8(buf).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -305,8 +502,9 @@ impl Dictionary {
     }
 
     /// Load the first readable, non-empty shared dictionary from `shared_paths`
-    /// (for example `/var/local/kindle-shared/pinyin/dictionary.tsv`), falling
-    /// back to `fallback_tsv` or an empty dictionary if none are available.
+    /// (for example `/var/local/kindle-shared/pinyin/dict.kime` or
+    /// `dictionary.tsv`), falling back to `fallback_tsv` or an empty dictionary
+    /// if none are available.
     pub fn load_shared_or_embedded(shared_paths: &[&Path], fallback_tsv: Option<&str>) -> Self {
         for path in shared_paths {
             if let Ok(dict) = Self::from_file(path)
@@ -319,27 +517,35 @@ impl Dictionary {
     }
 
     /// Process-wide lazily loaded shared Pinyin dictionary probing:
-    /// `KINDLE_PINYIN_DICT` env override -> `/var/local/kindle-shared/pinyin/dictionary.tsv`
-    /// -> `<app_data_dir>/pinyin/dictionary.tsv` -> `third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv`
-    /// -> `assets/pinyin/dictionary.tsv`.
+    /// `KINDLE_PINYIN_DICT` env override -> `/var/local/kindle-shared/pinyin/dict.kime`
+    /// -> `/var/local/kindle-shared/pinyin/dictionary.tsv`
+    /// -> `<app_data_dir>/pinyin/{dict.kime,dictionary.tsv}`
+    /// -> `third_party/kindle-dev-kit/assets/pinyin/{dict.kime,dictionary.tsv}`
+    /// -> `assets/pinyin/{dict.kime,dictionary.tsv}`.
     pub fn shared_global(app_data_dir: Option<&Path>) -> &'static Self {
         use std::path::PathBuf;
         use std::sync::OnceLock;
         static SHARED: OnceLock<Dictionary> = OnceLock::new();
         SHARED.get_or_init(|| {
-            let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
+            let mut candidates: Vec<PathBuf> = Vec::with_capacity(9);
             if let Some(env_path) = std::env::var_os("KINDLE_PINYIN_DICT")
                 && !env_path.is_empty()
             {
                 candidates.push(PathBuf::from(env_path));
             }
+            candidates.push(PathBuf::from(DEFAULT_SHARED_KIME_PATH));
             candidates.push(PathBuf::from(DEFAULT_SHARED_DICTIONARY_PATH));
             if let Some(dir) = app_data_dir {
+                candidates.push(dir.join("pinyin/dict.kime"));
                 candidates.push(dir.join("pinyin/dictionary.tsv"));
             }
             candidates.push(PathBuf::from(
+                "third_party/kindle-dev-kit/assets/pinyin/dict.kime",
+            ));
+            candidates.push(PathBuf::from(
                 "third_party/kindle-dev-kit/assets/pinyin/dictionary.tsv",
             ));
+            candidates.push(PathBuf::from("assets/pinyin/dict.kime"));
             candidates.push(PathBuf::from("assets/pinyin/dictionary.tsv"));
             let refs: Vec<&Path> = candidates.iter().map(PathBuf::as_path).collect();
             Self::load_shared_or_embedded(&refs, None)
@@ -1474,5 +1680,74 @@ shujia\t书架\t2
         assert_eq!(none.key_count(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kime_binary_roundtrip_matches_tsv_suggestions_bit_for_bit() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let tsv_dict = dict();
+        let kime_bytes = tsv_dict.to_kime_bytes();
+        assert_eq!(&kime_bytes[0..8], KIME_MAGIC);
+        let group_count = u32::from_le_bytes(kime_bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(group_count, tsv_dict.key_count());
+
+        let loaded = Dictionary::from_kime_bytes(&kime_bytes).expect("decode KIME0001");
+        assert_eq!(loaded.key_count(), tsv_dict.key_count());
+        assert_eq!(loaded.to_kime_bytes(), kime_bytes);
+
+        for query in [
+            "ni",
+            "hao",
+            "nihao",
+            "zhong",
+            "zhongguo",
+            "zhongguoren",
+            "zhongguoxyz",
+            "z",
+            "shu",
+            "shujia",
+            "shuj",
+            "lv",
+            "Ni'Hao",
+            "unknown",
+            "",
+        ] {
+            assert_eq!(
+                loaded.suggestions(query),
+                tsv_dict.suggestions(query),
+                "suggestions mismatch for query={query:?}"
+            );
+        }
+
+        // File round-trip via both `from_kime_file` and auto-detecting `from_file`.
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "kindle-ime-kime-test-{}-{stamp}.kime",
+            std::process::id()
+        ));
+        std::fs::write(&path, &kime_bytes).expect("write dict.kime");
+
+        let via_kime_file = Dictionary::from_kime_file(&path).expect("from_kime_file");
+        let via_auto_file = Dictionary::from_file(&path).expect("from_file auto-detect");
+        assert_eq!(
+            via_kime_file.suggestions("zhongguo"),
+            tsv_dict.suggestions("zhongguo")
+        );
+        assert_eq!(
+            via_auto_file.suggestions("zhongguoxyz"),
+            tsv_dict.suggestions("zhongguoxyz")
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // Reject malformed/truncated buffers cleanly.
+        assert!(Dictionary::from_kime_bytes(b"BADMAGIC").is_err());
+        assert!(Dictionary::from_kime_bytes(&kime_bytes[..kime_bytes.len() - 1]).is_err());
+        let mut bad_magic = kime_bytes.clone();
+        bad_magic[7] = b'2';
+        assert!(Dictionary::from_kime_bytes(&bad_magic).is_err());
     }
 }

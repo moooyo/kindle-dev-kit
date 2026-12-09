@@ -23,13 +23,14 @@ use kindle_hw::frontlight::{
     FRONTLIGHT_MAX_LEVEL, LightBackend, LightCapabilities, LightKind, LightReply, LightRequest,
     LightResult, LightState, LightWorker, clamp_level,
 };
+use kindle_hw::refresh::RefreshWaveform;
 use kindle_hw::supervisor_protocol::SnapshotEpdc;
 use kindle_hw::supervisor_sock::{IpcMessage, IpcMsgType};
 use kindle_hw::wake_pipe::{WakePipe, poke_pipe};
 
-use crate::diff::DamagePlan;
+use crate::diff::{DamagePlan, DamageRegion};
 use crate::input::{DRAG_SLOP_PX, LONG_PRESS_MS, PinchPhase, TouchEvent};
-use crate::runtime::{DisplayBackend, EinkApp, EinkRuntime, TimerCommand};
+use crate::runtime::{DisplayBackend, EinkApp, EinkRuntime, PreparedFrame, TimerCommand};
 use crate::stylus::{InkFastPath, InkFastPathConfig, PalmRejectionGate, StylusEvent};
 use crate::surface::{Rotation, SurfaceGeometry};
 use crate::theme::ThemeMetrics;
@@ -42,6 +43,11 @@ pub const EVDEV_READ_BATCH: usize = 32;
 /// Maximum number of concurrent Linux Type-B multi-touch slots tracked by
 /// [`EvdevTouchDecoder`].
 pub const MAX_MT_SLOTS: usize = 4;
+
+/// Delay in milliseconds after a `RefreshIntent::FastFirstScreen { fast_text: true }`
+/// Frame #0 `DU` flush before automatically firing a silent non-flashing `GL16`
+/// refinement pass to restore anti-aliased text crispness.
+pub const FAST_FIRST_SCREEN_REFINE_DELAY_MS: u64 = 180;
 
 // Linux `evdev` event type & code constants (defined explicitly for zero extra deps).
 pub const EV_SYN: u16 = 0x00;
@@ -1175,6 +1181,12 @@ struct PendingLongPress {
     start_time_ms: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PendingFirstScreenRefine {
+    deadline: Instant,
+    plan: DamagePlan,
+}
+
 /// Platform-independent event-loop state machine combining [`EinkRuntime`],
 /// cross-thread [`AppProxy`] wake pipe, [`TimerQueue`], [`FrontlightControl`],
 /// [`PalmRejectionGate`], [`InkFastPath`], and supervisor sleep/wake lifecycle
@@ -1192,6 +1204,7 @@ where
     ink_fast_path: Option<InkFastPath>,
     ink_refine_at: Option<(Instant, u64)>,
     ink_clean_snapshot: Option<Vec<u8>>,
+    first_screen_refine: Option<PendingFirstScreenRefine>,
     last_stylus_event: Option<StylusEvent>,
     pending_long_press: Option<PendingLongPress>,
     long_press_fired: bool,
@@ -1222,6 +1235,7 @@ where
             ink_fast_path: None,
             ink_refine_at: None,
             ink_clean_snapshot: None,
+            first_screen_refine: None,
             last_stylus_event: None,
             pending_long_press: None,
             long_press_fired: false,
@@ -1430,6 +1444,13 @@ where
 
     pub fn next_timeout_at(&self, now: Instant) -> Option<Duration> {
         let mut earliest = self.timers.next_timeout_at(now);
+        if let Some(refine) = self.first_screen_refine {
+            let rem = refine.deadline.saturating_duration_since(now);
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        }
         if let Some((deadline, _)) = self.ink_refine_at {
             let rem = deadline.saturating_duration_since(now);
             earliest = Some(match earliest {
@@ -1445,6 +1466,47 @@ where
             });
         }
         earliest
+    }
+
+    fn schedule_first_screen_refine(&mut self, frame0_plan: &DamagePlan, now: Instant) {
+        self.first_screen_refine = None;
+        if !matches!(
+            self.initial_refresh_intent,
+            RefreshIntent::FastFirstScreen { fast_text: true }
+        ) || frame0_plan.is_empty()
+        {
+            return;
+        }
+        let mut refine_regions: Vec<DamageRegion> = Vec::new();
+        for (idx, region) in frame0_plan.active_regions().iter().enumerate() {
+            if frame0_plan.region_force_monochrome(idx) {
+                refine_regions.push(DamageRegion {
+                    rect: region.rect,
+                    class: region.class,
+                    waveform: RefreshWaveform::Gl16,
+                    flashing: false,
+                    animation: None,
+                });
+            }
+        }
+        if !refine_regions.is_empty() {
+            self.first_screen_refine = Some(PendingFirstScreenRefine {
+                deadline: now + Duration::from_millis(FAST_FIRST_SCREEN_REFINE_DELAY_MS),
+                plan: DamagePlan::from_regions(&refine_regions),
+            });
+        }
+    }
+
+    fn cancel_first_screen_refine_if_superseded(&mut self, plan: &DamagePlan) {
+        if self.first_screen_refine.is_none() || plan.is_empty() {
+            return;
+        }
+        let (cw, ch) = self.runtime.backend().geometry().canvas_size();
+        if plan.dirty_ratio(cw, ch) >= 0.99
+            && !matches!(plan.waveform, RefreshWaveform::Du | RefreshWaveform::A2)
+        {
+            self.first_screen_refine = None;
+        }
     }
 
     fn sync_runtime_side_effects(&mut self, now: Instant) {
@@ -1489,6 +1551,7 @@ where
     pub fn dispatch_action(&mut self, action: App::Action) -> io::Result<DamagePlan> {
         let now = Instant::now();
         let plan = self.runtime.dispatch(action)?;
+        self.cancel_first_screen_refine_if_superseded(&plan);
         self.sync_runtime_side_effects(now);
         self.notify_ui_rendered_over_ink(&plan)?;
         if self.runtime.should_quit() {
@@ -1497,12 +1560,41 @@ where
         Ok(plan)
     }
 
+    /// Pre-build layout, display list, and CPU shadow rasterization for the
+    /// initial frame without touching `/dev/fb0` or submitting an EPDC update.
+    pub fn prepare_initial_frame(&mut self) -> PreparedFrame {
+        self.runtime.prepare_frame(self.initial_refresh_intent)
+    }
+
+    /// Commit a pre-built initial frame to the hardware display backend,
+    /// scheduling silent post-Frame-0 `GL16` refinement when configured with
+    /// `RefreshIntent::FastFirstScreen { fast_text: true }`.
+    pub fn commit_initial_frame(&mut self, prepared: PreparedFrame) -> io::Result<DamagePlan> {
+        self.commit_initial_frame_at(prepared, Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::commit_initial_frame`] anchored at `now`.
+    pub fn commit_initial_frame_at(
+        &mut self,
+        prepared: PreparedFrame,
+        now: Instant,
+    ) -> io::Result<DamagePlan> {
+        let plan = self.runtime.commit_prepared_frame(prepared)?;
+        self.schedule_first_screen_refine(&plan, now);
+        self.notify_ui_rendered_over_ink(&plan)?;
+        Ok(plan)
+    }
+
     /// Render the first screen using the configured initial refresh intent
     /// (defaults to `RefreshIntent::Auto`, which flashes cleanly on frame 0).
     pub fn render_initial_frame(&mut self) -> io::Result<DamagePlan> {
-        let plan = self.runtime.render_frame(self.initial_refresh_intent)?;
-        self.notify_ui_rendered_over_ink(&plan)?;
-        Ok(plan)
+        self.render_initial_frame_at(Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::render_initial_frame`] anchored at `now`.
+    pub fn render_initial_frame_at(&mut self, now: Instant) -> io::Result<DamagePlan> {
+        let prepared = self.prepare_initial_frame();
+        self.commit_initial_frame_at(prepared, now)
     }
 
     /// Feed a logical [`TouchEvent`] into the runtime when [`LifecyclePhase::Active`].
@@ -1581,6 +1673,7 @@ where
         let plan = self.runtime.handle_touch(event)?;
         self.sync_runtime_side_effects(now);
         if let Some(ref p) = plan {
+            self.cancel_first_screen_refine_if_superseded(p);
             self.notify_ui_rendered_over_ink(p)?;
         }
         if self.runtime.should_quit() {
@@ -1660,6 +1753,7 @@ where
             let plan = self.runtime.dispatch(action)?;
             self.sync_runtime_side_effects(now);
             if !plan.is_empty() {
+                self.cancel_first_screen_refine_if_superseded(&plan);
                 self.notify_ui_rendered_over_ink(&plan)?;
                 plans.push(plan);
             }
@@ -1671,10 +1765,22 @@ where
         Ok(plans)
     }
 
-    /// Fire due `InkFastPath` post-lift `GL16` refine passes, due live
-    /// `LongPress` gestures, and all user timers due at or before `now`.
+    /// Fire due `FastFirstScreen` post-Frame-0 `GL16` refinement, `InkFastPath`
+    /// post-lift `GL16` refine passes, due live `LongPress` gestures, and all
+    /// user timers due at or before `now`.
     pub fn poll_timers(&mut self, now: Instant) -> io::Result<Vec<DamagePlan>> {
         let mut plans = Vec::new();
+
+        // 0. Due silent post-Frame-0 GL16 refinement for `FastFirstScreen { fast_text: true }`.
+        if self.phase == LifecyclePhase::Active
+            && let Some(refine) = self.first_screen_refine
+            && now >= refine.deadline
+        {
+            self.first_screen_refine = None;
+            self.runtime.backend_mut().present(&refine.plan)?;
+            self.notify_ui_rendered_over_ink(&refine.plan)?;
+            plans.push(refine.plan);
+        }
 
         // 1. Due InkFastPath GL16 refine pass (bridged onto monotonic `Instant`).
         if self.phase == LifecyclePhase::Active
@@ -1728,6 +1834,7 @@ where
             let plan = self.runtime.dispatch(action)?;
             self.sync_runtime_side_effects(now);
             if !plan.is_empty() {
+                self.cancel_first_screen_refine_if_superseded(&plan);
                 self.notify_ui_rendered_over_ink(&plan)?;
                 plans.push(plan);
             }
@@ -1766,6 +1873,7 @@ where
                 self.pending_long_press = None;
                 self.long_press_fired = false;
                 self.ink_refine_at = None;
+                self.first_screen_refine = None;
                 self.runtime.cancel_touch();
                 self.runtime.backend_mut().wait_for_complete()?;
                 let cover_presented = if msg.allow_cover()
@@ -1797,6 +1905,7 @@ where
                 self.pending_long_press = None;
                 self.long_press_fired = false;
                 self.ink_refine_at = None;
+                self.first_screen_refine = None;
                 self.runtime.cancel_touch();
                 let plan = self.runtime.force_full_repaint()?;
                 self.notify_ui_rendered_over_ink(&plan)?;
@@ -2490,6 +2599,7 @@ mod linux_runner {
         let obs = core.runtime().backend().observation();
         let preempt = TouchPreemptGuard::new();
         preempt.set_active_fd(touch.as_deref().map(AsRawFd::as_raw_fd));
+        let mut prepared_initial: Option<PreparedFrame> = None;
 
         if let Some(sup) = supervisor {
             // Drain any initial queued supervisor frames (`HelloSnapshot` / `DisplayReady`)
@@ -2525,9 +2635,11 @@ mod linux_runner {
                     true,
                 ))?;
 
-                // When `wait_display_ready` was signaled in `HelloSnapshot`, wait up to a
-                // bounded timeout for supervisor's `DISPLAY_READY` before first framebuffer flush.
+                // When `wait_display_ready` was signaled in `HelloSnapshot`, pre-build
+                // layout and CPU shadow rasterization before `DISPLAY_READY` arrives so
+                // only the final hardware present waits on `DISPLAY_READY`.
                 if core.wait_display_ready() && !core.is_display_ready() {
+                    prepared_initial = Some(core.prepare_initial_frame());
                     let deadline = Instant::now() + DISPLAY_READY_WAIT_TIMEOUT;
                     while !core.is_display_ready() && !core.should_quit() {
                         let rem = deadline.saturating_duration_since(Instant::now());
@@ -2561,7 +2673,10 @@ mod linux_runner {
         }
 
         if !core.should_quit() {
-            let _ = core.render_initial_frame()?;
+            let _ = match prepared_initial {
+                Some(prepared) => core.commit_initial_frame(prepared)?,
+                None => core.render_initial_frame()?,
+            };
         }
 
         let mut touch_events: Vec<TouchEvent> = Vec::with_capacity(EVDEV_READ_BATCH);
@@ -3742,5 +3857,49 @@ mod tests {
         let core = EventLoopCore::new(runtime).unwrap();
         assert!(!core.frontlight().capabilities().brightness);
         assert!(!core.frontlight().capabilities().warmth);
+    }
+
+    #[test]
+    fn fast_first_screen_auto_refines_text_in_gl16_after_180ms_and_prelayout_waits_for_commit() {
+        let mut core = make_core(RefreshPolicyConfig::default())
+            .with_initial_refresh_intent(RefreshIntent::FastFirstScreen { fast_text: true });
+        let now = Instant::now();
+
+        // Pre-building layout before DISPLAY_READY must NOT call backend.present().
+        let prepared = core.prepare_initial_frame();
+        assert!(core.runtime().backend().history().is_empty());
+        assert_eq!(core.runtime().frame_count(), 0);
+        assert!(!prepared.plan.is_empty());
+
+        // Committing after DISPLAY_READY presents Frame #0 in fast DU with force_monochrome.
+        let frame0 = core.commit_initial_frame_at(prepared, now).unwrap();
+        assert_eq!(core.runtime().backend().history().len(), 1);
+        assert_eq!(core.runtime().frame_count(), 1);
+        assert_eq!(frame0.waveform, RefreshWaveform::Du);
+        assert!(!frame0.flashing);
+        assert_ne!(frame0.force_monochrome_mask, 0);
+
+        // Silent GL16 refinement must be scheduled exactly 180 ms later.
+        assert_eq!(
+            core.next_timeout_at(now),
+            Some(Duration::from_millis(FAST_FIRST_SCREEN_REFINE_DELAY_MS))
+        );
+        assert!(
+            core.poll_timers(now + Duration::from_millis(FAST_FIRST_SCREEN_REFINE_DELAY_MS - 1))
+                .unwrap()
+                .is_empty()
+        );
+        let refine_plans = core
+            .poll_timers(now + Duration::from_millis(FAST_FIRST_SCREEN_REFINE_DELAY_MS))
+            .unwrap();
+        assert_eq!(refine_plans.len(), 1);
+        assert_eq!(refine_plans[0].waveform, RefreshWaveform::Gl16);
+        assert!(!refine_plans[0].flashing);
+        assert_eq!(core.runtime().backend().history().len(), 2);
+        assert_eq!(
+            core.next_timeout_at(now + Duration::from_millis(FAST_FIRST_SCREEN_REFINE_DELAY_MS)),
+            None
+        );
+        core.runtime().backend().assert_du_updates_strictly_binary();
     }
 }

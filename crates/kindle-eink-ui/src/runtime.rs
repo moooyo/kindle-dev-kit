@@ -170,6 +170,27 @@ pub trait DisplayBackend {
     fn present_direct_region(&mut self, _region: &crate::diff::DamageRegion) -> io::Result<()> {
         Ok(())
     }
+    /// Present a full-bleed pre-encoded native [`crate::types::GrayImageRef`]
+    /// directly to the scanout buffer without intermediate shadow compositing.
+    ///
+    /// Default implementation blits `image` onto [`Self::surface_mut`] and
+    /// delegates to [`Self::present`] so headless and custom backends work
+    /// seamlessly.
+    fn present_direct_scanout(
+        &mut self,
+        image: &crate::types::GrayImageRef,
+        plan: &DamagePlan,
+    ) -> io::Result<()> {
+        let (cw, ch) = self.geometry().canvas_size();
+        let full = crate::types::RectI32::new(0, 0, cw as i32, ch as i32);
+        let src_crop =
+            crate::types::RectI32::new(0, 0, image.width as i32, image.height as i32);
+        {
+            let mut surface = self.surface_mut();
+            surface.blit_image(full, src_crop, full, image);
+        }
+        self.present(plan)
+    }
     fn wait_for_complete(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -323,6 +344,64 @@ impl InFlightTracker {
         self.len -= 1;
         self.slots[self.len] = None;
     }
+}
+
+/// Pre-laid-out and pre-rasterized frame ready for immediate hardware present
+/// (used to overlap Frame 0 CPU layout/rasterization with supervisor
+/// `DISPLAY_READY` handoff).
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedFrame {
+    pub plan: DamagePlan,
+    pub geometry: SurfaceGeometry,
+    pub intent: RefreshIntent,
+    pub direct_scanout: bool,
+    frame_count: u64,
+}
+
+fn detect_direct_scanout_image<'a>(
+    dl: &'a DisplayList,
+    geom: SurfaceGeometry,
+    plan: &DamagePlan,
+) -> Option<&'a crate::types::GrayImageRef> {
+    let [tagged] = dl.commands() else {
+        return None;
+    };
+    let crate::display_list::PaintCmd::DrawImage {
+        dst,
+        src_crop,
+        image,
+    } = &tagged.cmd
+    else {
+        return None;
+    };
+    if !image.is_valid() {
+        return None;
+    }
+    let spec = image.preencoded_spec?;
+    let (cw, ch) = geom.canvas_size();
+    let full = crate::types::RectI32::new(0, 0, cw as i32, ch as i32);
+    if spec.width != geom.fb_width
+        || spec.height != geom.fb_height
+        || Rotation::from_degrees(spec.rotation) != geom.rotation
+        || spec.invert != geom.inverted_gray8
+        || *dst != full
+        || tagged.clip.intersect(full) != full
+        || src_crop.x != 0
+        || src_crop.y != 0
+        || src_crop.w != image.width as i32
+        || src_crop.h != image.height as i32
+    {
+        return None;
+    }
+    let regions = plan.active_regions();
+    if regions.len() != 1 {
+        return None;
+    }
+    let r = regions[0].rect;
+    if r.x != 0 || r.y != 0 || r.width != cw || r.height != ch {
+        return None;
+    }
+    Some(image)
 }
 
 /// Complete single-threaded Kindle E-ink UI runtime owning the reusable frame
@@ -547,8 +626,10 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
         }
     }
 
-    /// Build, lay out, tile-diff, rasterize dirty regions, and present one frame.
-    pub fn render_frame(&mut self, intent: RefreshIntent) -> io::Result<DamagePlan> {
+    /// Stage 1 of frame rendering: run `app.view`, layout, display-list lowering,
+    /// tile diffing, and CPU shadow-buffer rasterization without submitting any
+    /// hardware EPDC update. Pair with [`Self::commit_prepared_frame`].
+    pub fn prepare_frame(&mut self, intent: RefreshIntent) -> PreparedFrame {
         let geom = self.backend.geometry();
         let (phys_w, phys_h) = geom.canvas_size();
         let (log_w, log_h) = geom.logical_size();
@@ -580,20 +661,59 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
             .differ
             .diff(&self.display_list, effective_intent, is_first);
 
-        if !plan.is_empty() {
-            {
-                let mut surface = self.backend.surface_mut();
-                surface.render_display_list(
+        let direct_scanout = !plan.is_empty()
+            && detect_direct_scanout_image(&self.display_list, geom, &plan).is_some();
+
+        if !plan.is_empty() && !direct_scanout {
+            let mut surface = self.backend.surface_mut();
+            surface.render_display_list(
+                &self.display_list,
+                plan.active_rects(),
+                &mut self.fonts,
+                geom.scale_factor,
+            );
+        }
+
+        PreparedFrame {
+            plan,
+            geometry: geom,
+            intent,
+            direct_scanout,
+            frame_count: self.frame_count,
+        }
+    }
+
+    /// Stage 2 of frame rendering: present a [`PreparedFrame`] to the display
+    /// backend (re-laying out automatically if backend geometry changed in the
+    /// interim).
+    pub fn commit_prepared_frame(&mut self, prepared: PreparedFrame) -> io::Result<DamagePlan> {
+        if self.backend.geometry() != prepared.geometry || self.frame_count != prepared.frame_count
+        {
+            self.differ.reset();
+            return self.render_frame(prepared.intent);
+        }
+        if !prepared.plan.is_empty() {
+            if prepared.direct_scanout
+                && let Some(image) = detect_direct_scanout_image(
                     &self.display_list,
-                    plan.active_rects(),
-                    &mut self.fonts,
-                    geom.scale_factor,
-                );
+                    prepared.geometry,
+                    &prepared.plan,
+                )
+            {
+                self.backend
+                    .present_direct_scanout(image, &prepared.plan)?;
+            } else {
+                self.backend.present(&prepared.plan)?;
             }
-            self.backend.present(&plan)?;
             self.frame_count = self.frame_count.saturating_add(1);
         }
-        Ok(plan)
+        Ok(prepared.plan)
+    }
+
+    /// Build, lay out, tile-diff, rasterize dirty regions, and present one frame.
+    pub fn render_frame(&mut self, intent: RefreshIntent) -> io::Result<DamagePlan> {
+        let prepared = self.prepare_frame(intent);
+        self.commit_prepared_frame(prepared)
     }
 
     /// Dispatch a programmatic action into `app.update` and render the resulting frame.
@@ -719,13 +839,15 @@ mod linux_fb {
     use std::os::fd::{AsRawFd, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt;
     use std::ptr;
+    use std::sync::Arc;
 
     use kindle_hw::epdc::ffi::{
         EPDC_FLAG_FORCE_MONOCHROME, MTK_EPDC_FLAG_ENABLE_SWIPE, MTK_EPDC_FLAG_USE_DITHERING_Y4,
         MXCFB_SEND_UPDATE, MXCFB_SEND_UPDATE_MTK, MXCFB_SEND_UPDATE_REX,
-        MXCFB_SEND_UPDATE_ZELDA, MXCFB_WAIT_FOR_UPDATE_COMPLETE, SwipeData, TEMP_USE_AMBIENT,
-        UPDATE_MODE_FULL, UPDATE_MODE_PARTIAL, UpdateMarkerData, UpdateRect, UpdateRequest,
-        UpdateRequestMtk, UpdateRequestRex, UpdateRequestZelda, WAVEFORM_MODE_AUTO,
+        MXCFB_SEND_UPDATE_ZELDA, MXCFB_WAIT_FOR_UPDATE_COMPLETE, MXCFB_WAIT_FOR_UPDATE_SUBMISSION,
+        SwipeData, TEMP_USE_AMBIENT, UPDATE_MODE_FULL, UPDATE_MODE_PARTIAL, UpdateMarkerData,
+        UpdateRect, UpdateRequest, UpdateRequestMtk, UpdateRequestRex, UpdateRequestZelda,
+        WAVEFORM_MODE_AUTO,
     };
     use kindle_hw::epdc::night_mode::{LinuxFbModeIo, ModeIo, NightModeConfig, NightModeState};
     use kindle_hw::epdc::{
@@ -735,7 +857,7 @@ mod linux_fb {
     use kindle_hw::refresh::RefreshWaveform;
 
     use super::*;
-    use crate::types::SurfaceClass;
+    use crate::types::{GrayImageRef, SurfaceClass};
 
     /// Native Linux `/dev/fb0` EPDC backend backed directly by `kindle_hw::epdc`.
     pub struct KindleFbBackend {
@@ -743,6 +865,7 @@ mod linux_fb {
         ptr: *mut u8,
         map_len: usize,
         shadow: Vec<u8>,
+        deferred_shadow_source: Option<Arc<[u8]>>,
         obs: NativeFramebufferObservation,
         rotation: Rotation,
         scale_factor: u32,
@@ -750,7 +873,13 @@ mod linux_fb {
         night_mode_hw: bool,
         night_mode_state: Option<NightModeState>,
         markers: UpdateMarkers,
+        /// Overlapping-buffer fence tracker drained via `MXCFB_WAIT_FOR_UPDATE_SUBMISSION`.
         in_flight: InFlightTracker,
+        /// Visual-completion fence tracker drained via `MXCFB_WAIT_FOR_UPDATE_COMPLETE`.
+        pending_complete: InFlightTracker,
+        submission_wait_supported: bool,
+        collision_count: u64,
+        last_collision_test: u32,
     }
 
     impl KindleFbBackend {
@@ -815,6 +944,7 @@ mod linux_fb {
                 ptr: mapped.cast::<u8>(),
                 map_len,
                 shadow: vec![white_byte; map_len],
+                deferred_shadow_source: None,
                 obs,
                 rotation: Rotation::from_fb_rotate(obs.rotation),
                 scale_factor: scale_factor.max(1),
@@ -823,6 +953,10 @@ mod linux_fb {
                 night_mode_state,
                 markers: UpdateMarkers::default(),
                 in_flight: InFlightTracker::new(),
+                pending_complete: InFlightTracker::new(),
+                submission_wait_supported: true,
+                collision_count: 0,
+                last_collision_test: 0,
             })
         }
 
@@ -830,8 +964,52 @@ mod linux_fb {
             self.obs
         }
 
+        /// Total number of completed EPDC updates that reported a non-zero
+        /// `collision_test` bitmask from `MXCFB_WAIT_FOR_UPDATE_COMPLETE`.
+        #[inline]
+        pub const fn collision_count(&self) -> u64 {
+            self.collision_count
+        }
+
+        /// Most recent `collision_test` value returned by
+        /// `MXCFB_WAIT_FOR_UPDATE_COMPLETE`.
+        #[inline]
+        pub const fn last_collision_test(&self) -> u32 {
+            self.last_collision_test
+        }
+
+        /// Whether the running kernel supports `MXCFB_WAIT_FOR_UPDATE_SUBMISSION`.
+        #[inline]
+        pub const fn submission_wait_supported(&self) -> bool {
+            self.submission_wait_supported
+        }
+
         pub fn set_night_mode_hw(&mut self, enabled: bool) {
             self.night_mode_hw = enabled;
+        }
+
+        fn sync_shadow_if_stale(&mut self) {
+            let Some(src) = self.deferred_shadow_source.take() else {
+                return;
+            };
+            let fb_w = self.obs.xres as usize;
+            let fb_h = self.obs.yres as usize;
+            let stride = self.obs.line_length as usize;
+            if src.len() != fb_w.saturating_mul(fb_h) {
+                return;
+            }
+            if stride == fb_w && src.len() <= self.shadow.len() {
+                self.shadow[..src.len()].copy_from_slice(&src);
+            } else {
+                for row in 0..fb_h {
+                    let src_off = row * fb_w;
+                    let dst_off = row * stride;
+                    if dst_off + fb_w <= self.shadow.len() {
+                        self.shadow[dst_off..dst_off + fb_w]
+                            .copy_from_slice(&src[src_off..src_off + fb_w]);
+                    }
+                }
+            }
         }
 
         /// Toggle hardware EPDC night mode using [`NightModeState`] (automatically
@@ -841,13 +1019,15 @@ mod linux_fb {
                 let mut mode_io = LinuxFbModeIo::new(self.file.as_raw_fd());
                 let _ = state.apply(&mut mode_io, enabled)?;
                 let new_inverted = state.observed_kernel_inverse();
+                let hw_inv = state.hardware_inverse();
                 if self.obs.inverted_gray8 != new_inverted {
+                    self.sync_shadow_if_stale();
                     for b in &mut self.shadow {
                         *b = !*b;
                     }
                     self.obs.inverted_gray8 = new_inverted;
                 }
-                self.night_mode_hw = state.hardware_inverse();
+                self.night_mode_hw = hw_inv;
             } else {
                 self.night_mode_hw = enabled;
             }
@@ -877,15 +1057,15 @@ mod linux_fb {
             true
         }
 
-        fn wait_marker_ioctl(fd: libc::c_int, marker: u32) -> io::Result<()> {
+        /// Buffer-ownership fence: waits only until EPDC copies `/dev/fb0` into
+        /// its working buffer (~5–15 ms).
+        fn wait_submission_ioctl(fd: libc::c_int, marker: u32) -> io::Result<()> {
             loop {
-                let mut data = UpdateMarkerData {
-                    update_marker: marker,
-                    collision_test: 0,
-                };
-                // SAFETY: Valid `UpdateMarkerData` buffer for wait ioctl.
+                let mut m = marker;
+                // SAFETY: `MXCFB_WAIT_FOR_UPDATE_SUBMISSION` (`_IOW('F', 0x37, u32)`)
+                // accepts a pointer to a `u32` marker.
                 let rc = unsafe {
-                    libc::ioctl(fd, MXCFB_WAIT_FOR_UPDATE_COMPLETE as _, &mut data as *mut _)
+                    libc::ioctl(fd, MXCFB_WAIT_FOR_UPDATE_SUBMISSION as _, &mut m as *mut u32)
                 };
                 if rc < 0 {
                     let err = io::Error::last_os_error();
@@ -896,6 +1076,63 @@ mod linux_fb {
                 }
                 return Ok(());
             }
+        }
+
+        /// Visual-completion fence: waits until the E-ink waveform finishes and
+        /// returns the kernel-reported `collision_test` bitmask.
+        fn wait_complete_ioctl(fd: libc::c_int, marker: u32) -> io::Result<u32> {
+            loop {
+                let mut data = UpdateMarkerData {
+                    update_marker: marker,
+                    collision_test: 0,
+                };
+                // SAFETY: Valid `UpdateMarkerData` buffer for wait-complete ioctl.
+                let rc = unsafe {
+                    libc::ioctl(fd, MXCFB_WAIT_FOR_UPDATE_COMPLETE as _, &mut data as *mut _)
+                };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                return Ok(data.collision_test);
+            }
+        }
+
+        /// Wait until `/dev/fb0` is safe to overwrite for `marker`: uses
+        /// `MXCFB_WAIT_FOR_UPDATE_SUBMISSION` when supported, falling back
+        /// transparently to `MXCFB_WAIT_FOR_UPDATE_COMPLETE` on `ENOTTY`/`EINVAL`.
+        fn wait_for_buffer_reuse(
+            fd: libc::c_int,
+            marker: u32,
+            submission_supported: &mut bool,
+            pending_complete: &mut InFlightTracker,
+            collision_count: &mut u64,
+            last_collision_test: &mut u32,
+        ) -> io::Result<()> {
+            if *submission_supported {
+                match Self::wait_submission_ioctl(fd, marker) {
+                    Ok(()) => return Ok(()),
+                    Err(err)
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::ENOTTY | libc::EINVAL | libc::EOPNOTSUPP)
+                        ) =>
+                    {
+                        *submission_supported = false;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            let collision = Self::wait_complete_ioctl(fd, marker)?;
+            *last_collision_test = collision;
+            if collision != 0 {
+                *collision_count = collision_count.saturating_add(1);
+            }
+            pending_complete.mark_completed(marker);
+            Ok(())
         }
 
         fn copy_shadow_rect_to_fb(&mut self, fb_rect: PhysicalRect) {
@@ -925,7 +1162,9 @@ mod linux_fb {
             &mut self,
             region: &DamageRegion,
             force_monochrome: bool,
+            skip_binary_guard: bool,
         ) -> io::Result<()> {
+            self.sync_shadow_if_stale();
             let fb_rect = {
                 let surface = self.surface_mut();
                 surface.map_rect_to_fb(region.rect)
@@ -937,9 +1176,13 @@ mod linux_fb {
             // Hardware binary-DU safety guard: non-`force_monochrome` `DU`
             // updates containing grayscale pixels are upgraded to `GL16` so
             // anti-aliased UI/covers never suffer binary thresholding artifacts.
+            // Direct EMR ink (`skip_binary_guard == true`) intentionally bypasses
+            // this guard so live stylus strokes over anti-aliased book text stay
+            // on fast `A2`/`DU` and never silently degrade to 260 ms `GL16`.
             let mut effective = *region;
             if effective.waveform == RefreshWaveform::Du
                 && !force_monochrome
+                && !skip_binary_guard
                 && !self.is_fb_rect_binary(fb_rect)
             {
                 effective.waveform = RefreshWaveform::Gl16;
@@ -949,9 +1192,22 @@ mod linux_fb {
             }
 
             let fd = self.file.as_raw_fd();
-            // Wait ONLY for overlapping in-flight updates before copying shadow -> fb0.
-            self.in_flight
-                .wait_for_overlapping(fb_rect, |marker| Self::wait_marker_ioctl(fd, marker))?;
+            // Wait ONLY for overlapping in-flight updates to copy `/dev/fb0` into
+            // the EPDC working buffer before writing shadow -> fb0.
+            let sub_supported = &mut self.submission_wait_supported;
+            let pending_complete = &mut self.pending_complete;
+            let collision_count = &mut self.collision_count;
+            let last_collision_test = &mut self.last_collision_test;
+            self.in_flight.wait_for_overlapping(fb_rect, |marker| {
+                Self::wait_for_buffer_reuse(
+                    fd,
+                    marker,
+                    sub_supported,
+                    pending_complete,
+                    collision_count,
+                    last_collision_test,
+                )
+            })?;
 
             self.copy_shadow_rect_to_fb(fb_rect);
 
@@ -972,8 +1228,24 @@ mod linux_fb {
                 )
             })?;
 
-            self.in_flight
-                .record(marker, fb_rect, |evicted| Self::wait_marker_ioctl(fd, evicted))
+            let sub_supported = &mut self.submission_wait_supported;
+            let pending_complete = &mut self.pending_complete;
+            let collision_count = &mut self.collision_count;
+            let last_collision_test = &mut self.last_collision_test;
+            self.in_flight.record(marker, fb_rect, |evicted| {
+                Self::wait_for_buffer_reuse(
+                    fd,
+                    evicted,
+                    sub_supported,
+                    pending_complete,
+                    collision_count,
+                    last_collision_test,
+                )
+            })?;
+            let _ = self
+                .pending_complete
+                .record(marker, fb_rect, |_| Ok::<(), io::Error>(()));
+            Ok(())
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -1179,6 +1451,7 @@ mod linux_fb {
         }
 
         fn surface_mut(&mut self) -> PhysicalSurface<'_> {
+            self.sync_shadow_if_stale();
             PhysicalSurface::new(
                 &mut self.shadow,
                 self.obs.xres,
@@ -1191,19 +1464,153 @@ mod linux_fb {
 
         fn present(&mut self, plan: &DamagePlan) -> io::Result<()> {
             for (idx, region) in plan.active_regions().iter().enumerate() {
-                self.present_region(region, plan.region_force_monochrome(idx))?;
+                self.present_region(region, plan.region_force_monochrome(idx), false)?;
             }
             Ok(())
         }
 
         fn present_direct_region(&mut self, region: &DamageRegion) -> io::Result<()> {
-            self.present_region(region, false)
+            let skip_binary_guard =
+                matches!(region.waveform, RefreshWaveform::A2 | RefreshWaveform::Du);
+            self.present_region(region, skip_binary_guard, skip_binary_guard)
+        }
+
+        fn present_direct_scanout(
+            &mut self,
+            image: &GrayImageRef,
+            plan: &DamagePlan,
+        ) -> io::Result<()> {
+            let matches_native = image.is_valid()
+                && image.preencoded_spec.is_some_and(|spec| {
+                    spec.width == self.obs.xres
+                        && spec.height == self.obs.yres
+                        && Rotation::from_degrees(spec.rotation) == self.rotation
+                        && spec.invert == self.obs.inverted_gray8
+                });
+            if !matches_native {
+                let (cw, ch) = self.geometry().canvas_size();
+                let full = crate::types::RectI32::new(0, 0, cw as i32, ch as i32);
+                let src_crop =
+                    crate::types::RectI32::new(0, 0, image.width as i32, image.height as i32);
+                {
+                    let mut surface = self.surface_mut();
+                    surface.blit_image(full, src_crop, full, image);
+                }
+                return self.present(plan);
+            }
+
+            let fb_rect = PhysicalRect {
+                x: 0,
+                y: 0,
+                width: self.obs.xres,
+                height: self.obs.yres,
+            };
+            let fd = self.file.as_raw_fd();
+            let sub_supported = &mut self.submission_wait_supported;
+            let pending_complete = &mut self.pending_complete;
+            let collision_count = &mut self.collision_count;
+            let last_collision_test = &mut self.last_collision_test;
+            self.in_flight.wait_for_overlapping(fb_rect, |marker| {
+                Self::wait_for_buffer_reuse(
+                    fd,
+                    marker,
+                    sub_supported,
+                    pending_complete,
+                    collision_count,
+                    last_collision_test,
+                )
+            })?;
+
+            // Copy directly from pre-encoded `image.pixels` into `/dev/fb0`
+            // without touching `self.shadow` (synced lazily only if switching
+            // back to composite UI).
+            let stride = self.obs.line_length as usize;
+            let fb_w = self.obs.xres as usize;
+            let fb_h = self.obs.yres as usize;
+            // SAFETY: Exclusive `&mut self` borrow guards mapped `/dev/fb0` slice.
+            let fb_slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.map_len) };
+            if stride == fb_w && image.pixels.len() == self.map_len {
+                fb_slice.copy_from_slice(&image.pixels);
+            } else {
+                for row in 0..fb_h {
+                    let src_off = row * fb_w;
+                    let dst_off = row * stride;
+                    if dst_off + fb_w <= self.map_len && src_off + fb_w <= image.pixels.len() {
+                        fb_slice[dst_off..dst_off + fb_w]
+                            .copy_from_slice(&image.pixels[src_off..src_off + fb_w]);
+                    }
+                }
+            }
+
+            let mut region = plan
+                .active_regions()
+                .first()
+                .copied()
+                .unwrap_or(DamageRegion {
+                    rect: fb_rect,
+                    class: SurfaceClass::PhotoRaw,
+                    waveform: plan.waveform,
+                    flashing: plan.flashing,
+                    animation: plan.animation,
+                });
+            region.class = SurfaceClass::PhotoRaw;
+            if matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2) {
+                region.waveform = RefreshWaveform::Gl16;
+            }
+
+            let obs = self.obs;
+            let rotation = self.rotation;
+            let night_mode_hw = self.night_mode_hw;
+            let abi_slot = &mut self.abi;
+            let marker = self.markers.submit_checked(|marker| {
+                Self::send_update_ioctl(
+                    fd,
+                    abi_slot,
+                    obs,
+                    rotation,
+                    night_mode_hw,
+                    fb_rect,
+                    &region,
+                    marker,
+                )
+            })?;
+
+            let sub_supported = &mut self.submission_wait_supported;
+            let pending_complete = &mut self.pending_complete;
+            let collision_count = &mut self.collision_count;
+            let last_collision_test = &mut self.last_collision_test;
+            self.in_flight.record(marker, fb_rect, |evicted| {
+                Self::wait_for_buffer_reuse(
+                    fd,
+                    evicted,
+                    sub_supported,
+                    pending_complete,
+                    collision_count,
+                    last_collision_test,
+                )
+            })?;
+            let _ = self
+                .pending_complete
+                .record(marker, fb_rect, |_| Ok::<(), io::Error>(()));
+
+            self.deferred_shadow_source = Some(Arc::clone(&image.pixels));
+            Ok(())
         }
 
         fn wait_for_complete(&mut self) -> io::Result<()> {
             let fd = self.file.as_raw_fd();
-            self.in_flight
-                .wait_all(|marker| Self::wait_marker_ioctl(fd, marker))
+            let collision_count = &mut self.collision_count;
+            let last_collision_test = &mut self.last_collision_test;
+            self.pending_complete.wait_all(|marker| {
+                let collision = Self::wait_complete_ioctl(fd, marker)?;
+                *last_collision_test = collision;
+                if collision != 0 {
+                    *collision_count = collision_count.saturating_add(1);
+                }
+                Ok::<(), io::Error>(())
+            })?;
+            self.in_flight.clear();
+            Ok(())
         }
 
         fn set_rotation(&mut self, rotation: Rotation) {
@@ -1212,6 +1619,7 @@ mod linux_fb {
 
         fn set_inverted_gray8(&mut self, inverted: bool) {
             if self.obs.inverted_gray8 != inverted {
+                self.sync_shadow_if_stale();
                 for b in &mut self.shadow {
                     *b = !*b;
                 }
@@ -1448,5 +1856,159 @@ mod tests {
         // Modal barrier swallows background tap gesture (must not invoke `on_gesture`).
         let _ = rt.tap(100, 100).unwrap();
         assert_eq!(rt.app().gestures, 0);
+    }
+
+    #[test]
+    fn full_bleed_preencoded_image_uses_direct_scanout_and_falls_back_on_composite() {
+        use std::sync::Arc;
+
+        use crate::headless::HeadlessBackend;
+        use crate::types::{BoxStyle, Gray, GrayImageRef, ImageFit, LayoutStyle, SurfaceClass};
+        use kindle_hw::epdc::FrameRenderSpec;
+        use kindle_hw::profile::DeviceProfile;
+
+        struct SpyBackend {
+            inner: HeadlessBackend,
+            surface_calls: usize,
+            present_calls: usize,
+            direct_scanout_calls: usize,
+        }
+
+        impl DisplayBackend for SpyBackend {
+            fn geometry(&self) -> SurfaceGeometry {
+                self.inner.geometry()
+            }
+            fn surface_mut(&mut self) -> PhysicalSurface<'_> {
+                self.surface_calls += 1;
+                self.inner.surface_mut()
+            }
+            fn present(&mut self, plan: &DamagePlan) -> io::Result<()> {
+                self.present_calls += 1;
+                self.inner.present(plan)
+            }
+            fn present_direct_scanout(
+                &mut self,
+                image: &GrayImageRef,
+                plan: &DamagePlan,
+            ) -> io::Result<()> {
+                self.direct_scanout_calls += 1;
+                let (cw, ch) = self.inner.geometry().canvas_size();
+                let full = crate::types::RectI32::new(0, 0, cw as i32, ch as i32);
+                let src = crate::types::RectI32::new(0, 0, image.width as i32, image.height as i32);
+                self.inner.surface_mut().blit_image(full, src, full, image);
+                self.inner.present(plan)
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum Act {
+            NextPage,
+            ToggleOverlay,
+        }
+
+        struct ComicApp {
+            page: GrayImageRef,
+            overlay: bool,
+        }
+
+        impl EinkApp for ComicApp {
+            type Action = Act;
+            fn update(&mut self, action: Act, ctx: &mut AppContext<Act>) {
+                match action {
+                    Act::NextPage => {
+                        let spec = self.page.preencoded_spec.unwrap();
+                        let len = (spec.width * spec.height) as usize;
+                        self.page = GrayImageRef::from_preencoded(
+                            Arc::from(vec![0x7Au8; len]),
+                            spec,
+                            self.page.generation + 1,
+                            SurfaceClass::PhotoRaw,
+                        );
+                        ctx.request_refresh(RefreshIntent::FastPageTurn);
+                    }
+                    Act::ToggleOverlay => {
+                        self.overlay = !self.overlay;
+                        ctx.request_refresh(RefreshIntent::UiNormal);
+                    }
+                }
+            }
+            fn view(&self, ui: &mut Ui<'_, Act>) {
+                ui.zstack(LayoutStyle::fill(), |ui| {
+                    ui.image(self.page.clone(), ImageFit::Stretch, LayoutStyle::fill());
+                    if self.overlay {
+                        ui.panel(
+                            LayoutStyle::fixed(200, 60),
+                            BoxStyle::solid(Gray::BLACK),
+                            |_| {},
+                        );
+                    }
+                });
+            }
+        }
+
+        let inner = HeadlessBackend::new_kpw6();
+        let geom = inner.geometry();
+        let spec = FrameRenderSpec {
+            width: geom.fb_width,
+            height: geom.fb_height,
+            rotation: 0,
+            invert: false,
+            black_and_white: false,
+        };
+        let init_pixels = vec![0x42u8; (geom.fb_width * geom.fb_height) as usize];
+        let app = ComicApp {
+            page: GrayImageRef::from_preencoded(
+                Arc::from(init_pixels),
+                spec,
+                1,
+                SurfaceClass::PhotoRaw,
+            ),
+            overlay: false,
+        };
+        let spy = SpyBackend {
+            inner,
+            surface_calls: 0,
+            present_calls: 0,
+            direct_scanout_calls: 0,
+        };
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
+        let mut rt = EinkRuntime::new(app, spy, theme);
+
+        // Frame 0 & Frame 1: single full-bleed matching pre-encoded image -> direct scanout, 0 surface_mut calls!
+        let _ = rt.render_frame(RefreshIntent::Auto).unwrap();
+        assert_eq!(rt.backend().direct_scanout_calls, 1);
+        assert_eq!(rt.backend().surface_calls, 0);
+        assert_eq!(rt.backend().present_calls, 0);
+        assert_eq!(rt.backend().inner.pixel_luma(100, 100), Some(0x42));
+
+        let _ = rt.dispatch(Act::NextPage).unwrap();
+        assert_eq!(rt.backend().direct_scanout_calls, 2);
+        assert_eq!(rt.backend().surface_calls, 0);
+        assert_eq!(rt.backend().present_calls, 0);
+        assert_eq!(rt.backend().inner.pixel_luma(100, 100), Some(0x7A));
+
+        // Frame 2: adding overlay chrome switches to composite surface_mut + present.
+        let _ = rt.dispatch(Act::ToggleOverlay).unwrap();
+        assert_eq!(rt.backend().direct_scanout_calls, 2);
+        assert_eq!(rt.backend().surface_calls, 1);
+        assert_eq!(rt.backend().present_calls, 1);
+
+        // Verify HeadlessBackend default `present_direct_scanout` works seamlessly too.
+        let mut hb_rt = EinkRuntime::new(
+            ComicApp {
+                page: GrayImageRef::from_preencoded(
+                    Arc::from(vec![0x55u8; (geom.fb_width * geom.fb_height) as usize]),
+                    spec,
+                    1,
+                    SurfaceClass::PhotoRaw,
+                ),
+                overlay: false,
+            },
+            HeadlessBackend::new_kpw6(),
+            theme,
+        );
+        let _ = hb_rt.render_frame(RefreshIntent::Auto).unwrap();
+        assert_eq!(hb_rt.backend().pixel_luma(10, 10), Some(0x55));
+        assert_eq!(hb_rt.backend().history().len(), 1);
     }
 }

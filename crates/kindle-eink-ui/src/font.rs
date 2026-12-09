@@ -1680,22 +1680,128 @@ pub fn compute_font_fingerprint(paths: &[Option<&Path>]) -> u64 {
     h
 }
 
+const TLS_ADVANCE_SLOTS: usize = 4096;
+const TLS_KERN_SLOTS: usize = 1024;
+
+static NEXT_MEASURER_FACE_ID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1);
+
+#[inline]
+fn next_measurer_face_id() -> u32 {
+    loop {
+        let id = NEXT_MEASURER_FACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TlsAdvanceEntry {
+    face_id: u32,
+    ch: u32,
+    advance: f32,
+    px_q4: u16,
+    _pad: u16,
+}
+
+impl TlsAdvanceEntry {
+    const EMPTY: Self = Self {
+        face_id: 0,
+        ch: 0,
+        advance: 0.0,
+        px_q4: 0,
+        _pad: 0,
+    };
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TlsKernEntry {
+    face_id: u32,
+    left: u32,
+    right: u32,
+    kern: f32,
+    px_q4: u16,
+    _pad: u16,
+}
+
+impl TlsKernEntry {
+    const EMPTY: Self = Self {
+        face_id: 0,
+        left: 0,
+        right: 0,
+        kern: 0.0,
+        px_q4: 0,
+        _pad: 0,
+    };
+}
+
+struct GlyphMetricsTlsCache {
+    advances: Box<[TlsAdvanceEntry]>,
+    kerns: Box<[TlsKernEntry]>,
+}
+
+impl GlyphMetricsTlsCache {
+    fn new() -> Self {
+        Self {
+            advances: vec![TlsAdvanceEntry::EMPTY; TLS_ADVANCE_SLOTS].into_boxed_slice(),
+            kerns: vec![TlsKernEntry::EMPTY; TLS_KERN_SLOTS].into_boxed_slice(),
+        }
+    }
+}
+
+thread_local! {
+    static GLYPH_METRICS_TLS: std::cell::RefCell<GlyphMetricsTlsCache> =
+        std::cell::RefCell::new(GlyphMetricsTlsCache::new());
+}
+
+#[inline]
+fn tls_advance_slot(face_id: u32, px_q4: u16, ch: u32) -> usize {
+    let mut h = u64::from(face_id).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (u64::from(px_q4) << 21)
+        ^ u64::from(ch).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    (h as usize) & (TLS_ADVANCE_SLOTS - 1)
+}
+
+#[inline]
+fn tls_kern_slot(face_id: u32, px_q4: u16, left: u32, right: u32) -> usize {
+    let mut h = u64::from(face_id).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ (u64::from(px_q4) << 21)
+        ^ (u64::from(left) << 11)
+        ^ u64::from(right).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 27;
+    (h as usize) & (TLS_KERN_SLOTS - 1)
+}
+
 /// Shared [`kindle_text_layout::GlyphMeasurer`] backed by the exact same
 /// `Arc<dyn FontFaceEngine>` faces registered in [`FontRegistry`], keeping UI
 /// rendering and book pagination metrics bit-identical.
+///
+/// Uses a lock-free thread-local direct-mapped cache keyed by
+/// `(face_id, px_q4, char)` / `(face_id, px_q4, left, right)` so chapter
+/// pagination avoids acquiring `Mutex<SkrifaCache>` and re-parsing
+/// `FontRef::from_index` on every character while remaining `Send + Sync`.
 #[derive(Clone)]
 pub struct SharedGlyphMeasurer {
     sans: Arc<dyn FontFaceEngine>,
     serif: Arc<dyn FontFaceEngine>,
+    sans_id: u32,
+    serif_id: u32,
     active_family: FontFamily,
 }
 
 impl Default for SharedGlyphMeasurer {
     fn default() -> Self {
         let fb: Arc<dyn FontFaceEngine> = Arc::new(FallbackFont);
+        let id = next_measurer_face_id();
         Self {
             sans: Arc::clone(&fb),
             serif: fb,
+            sans_id: id,
+            serif_id: id,
             active_family: FontFamily::Serif,
         }
     }
@@ -1706,6 +1812,8 @@ impl SharedGlyphMeasurer {
         Self {
             sans,
             serif,
+            sans_id: next_measurer_face_id(),
+            serif_id: next_measurer_face_id(),
             active_family: FontFamily::Serif,
         }
     }
@@ -1714,16 +1822,20 @@ impl SharedGlyphMeasurer {
         Self {
             sans: Arc::clone(&self.sans),
             serif: Arc::clone(&self.serif),
+            sans_id: self.sans_id,
+            serif_id: self.serif_id,
             active_family: family,
         }
     }
 
     pub fn set_sans(&mut self, face: Arc<dyn FontFaceEngine>) {
         self.sans = face;
+        self.sans_id = next_measurer_face_id();
     }
 
     pub fn set_serif(&mut self, face: Arc<dyn FontFaceEngine>) {
         self.serif = face;
+        self.serif_id = next_measurer_face_id();
     }
 
     pub fn sans_face(&self) -> Arc<dyn FontFaceEngine> {
@@ -1733,23 +1845,105 @@ impl SharedGlyphMeasurer {
     pub fn serif_face(&self) -> Arc<dyn FontFaceEngine> {
         Arc::clone(&self.serif)
     }
+
+    #[inline]
+    fn active_face(&self) -> (&dyn FontFaceEngine, u32) {
+        match self.active_family {
+            FontFamily::Sans => (self.sans.as_ref(), self.sans_id),
+            FontFamily::Serif => (self.serif.as_ref(), self.serif_id),
+        }
+    }
 }
 
 impl GlyphMeasurer for SharedGlyphMeasurer {
     #[inline]
     fn advance(&self, ch: char, font_size: f32) -> f32 {
-        match self.active_family {
-            FontFamily::Sans => self.sans.advance(ch, font_size),
-            FontFamily::Serif => self.serif.advance(ch, font_size),
+        if ch == '\r' || ch == '\n' {
+            return 0.0;
         }
+        let (face, face_id) = self.active_face();
+        if !font_size.is_finite() || !(1.0..=4095.0).contains(&font_size) {
+            return face.advance(ch, font_size);
+        }
+        let px_q4 = quantize_px_q4(font_size);
+        let ch_u32 = ch as u32;
+        let slot = tls_advance_slot(face_id, px_q4, ch_u32);
+        let hit = GLYPH_METRICS_TLS
+            .try_with(|cell| {
+                let cache = cell.try_borrow().ok()?;
+                let entry = cache.advances[slot];
+                if entry.face_id == face_id && entry.px_q4 == px_q4 && entry.ch == ch_u32 {
+                    Some(entry.advance)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some(adv) = hit {
+            return adv;
+        }
+        let adv = face.advance(ch, font_size);
+        let _ = GLYPH_METRICS_TLS.try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                cache.advances[slot] = TlsAdvanceEntry {
+                    face_id,
+                    ch: ch_u32,
+                    advance: adv,
+                    px_q4,
+                    _pad: 0,
+                };
+            }
+        });
+        adv
     }
 
     #[inline]
     fn kerning(&self, left: char, right: char, font_size: f32) -> f32 {
-        match self.active_family {
-            FontFamily::Sans => self.sans.kerning(left, right, font_size),
-            FontFamily::Serif => self.serif.kerning(left, right, font_size),
+        let lcp = left as u32;
+        let rcp = right as u32;
+        if (0x4E00..=0x9FFF).contains(&lcp) && (0x4E00..=0x9FFF).contains(&rcp) {
+            return 0.0;
         }
+        let (face, face_id) = self.active_face();
+        if !font_size.is_finite() || !(1.0..=4095.0).contains(&font_size) {
+            return face.kerning(left, right, font_size);
+        }
+        let px_q4 = quantize_px_q4(font_size);
+        let slot = tls_kern_slot(face_id, px_q4, lcp, rcp);
+        let hit = GLYPH_METRICS_TLS
+            .try_with(|cell| {
+                let cache = cell.try_borrow().ok()?;
+                let entry = cache.kerns[slot];
+                if entry.face_id == face_id
+                    && entry.px_q4 == px_q4
+                    && entry.left == lcp
+                    && entry.right == rcp
+                {
+                    Some(entry.kern)
+                } else {
+                    None
+                }
+            })
+            .ok()
+            .flatten();
+        if let Some(kern) = hit {
+            return kern;
+        }
+        let kern = face.kerning(left, right, font_size);
+        let _ = GLYPH_METRICS_TLS.try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut() {
+                cache.kerns[slot] = TlsKernEntry {
+                    face_id,
+                    left: lcp,
+                    right: rcp,
+                    kern,
+                    px_q4,
+                    _pad: 0,
+                };
+            }
+        });
+        kern
     }
 }
 
@@ -2226,5 +2420,82 @@ mod tests {
         assert_eq!(bundle2.sans_path.as_deref(), Some(full_entry.path.as_path()));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_glyph_measurer_caches_advances_and_kerning_in_tls_and_invalidates_on_swap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn assert_send_sync<T: Send + Sync + 'static>() {}
+        assert_send_sync::<SharedGlyphMeasurer>();
+
+        struct CountingFace {
+            scale: f32,
+            kern_val: f32,
+            adv_calls: Arc<AtomicUsize>,
+            kern_calls: Arc<AtomicUsize>,
+        }
+        impl FontFaceEngine for CountingFace {
+            fn advance(&self, ch: char, px: f32) -> f32 {
+                self.adv_calls.fetch_add(1, Ordering::Relaxed);
+                if ch.is_ascii() { px * 0.5 * self.scale } else { px * self.scale }
+            }
+            fn kerning(&self, left: char, right: char, px: f32) -> f32 {
+                self.kern_calls.fetch_add(1, Ordering::Relaxed);
+                if left == 'A' && right == 'V' {
+                    self.kern_val * px
+                } else {
+                    0.0
+                }
+            }
+            fn metrics(&self, px: f32) -> FontMetrics {
+                FontMetrics::fallback_for_px(px)
+            }
+            fn rasterize(&self, ch: char, px: f32) -> Option<GlyphBitmap> {
+                FallbackFont.rasterize(ch, px)
+            }
+        }
+
+        let adv_calls = Arc::new(AtomicUsize::new(0));
+        let kern_calls = Arc::new(AtomicUsize::new(0));
+        let face_a = Arc::new(CountingFace {
+            scale: 1.0,
+            kern_val: -0.1,
+            adv_calls: Arc::clone(&adv_calls),
+            kern_calls: Arc::clone(&kern_calls),
+        });
+        let face_b = Arc::new(CountingFace {
+            scale: 1.5,
+            kern_val: -0.2,
+            adv_calls: Arc::clone(&adv_calls),
+            kern_calls: Arc::clone(&kern_calls),
+        });
+
+        let mut measurer = SharedGlyphMeasurer::new(Arc::clone(&face_a) as _, Arc::clone(&face_a) as _);
+
+        // Repeated calls for same (family, px_q4, char) hit TLS without invoking FontFaceEngine again.
+        for _ in 0..100 {
+            assert!((measurer.advance('中', 24.0) - 24.0).abs() < 1e-4);
+            assert!((measurer.advance('A', 24.0) - 12.0).abs() < 1e-4);
+            assert!((measurer.kerning('A', 'V', 24.0) - (-2.4)).abs() < 1e-4);
+            // CJK pairs short-circuit without hitting FontFaceEngine.
+            assert_eq!(measurer.kerning('中', '文', 24.0), 0.0);
+        }
+        assert_eq!(adv_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(kern_calls.load(Ordering::Relaxed), 1);
+
+        // Swapping Serif face immediately invalidates Serif TLS cache entries without touching Sans.
+        measurer.set_serif(face_b);
+        assert!((measurer.advance('中', 24.0) - 36.0).abs() < 1e-4);
+        assert!((measurer.kerning('A', 'V', 24.0) - (-4.8)).abs() < 1e-4);
+        assert_eq!(adv_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(kern_calls.load(Ordering::Relaxed), 2);
+
+        // Sans family retains its own distinct face_id and metrics.
+        let sans_m = measurer.for_family(FontFamily::Sans);
+        assert!((sans_m.advance('中', 24.0) - 24.0).abs() < 1e-4);
+        assert_eq!(adv_calls.load(Ordering::Relaxed), 4);
+        assert!((sans_m.advance('中', 24.0) - 24.0).abs() < 1e-4);
+        assert_eq!(adv_calls.load(Ordering::Relaxed), 4);
     }
 }

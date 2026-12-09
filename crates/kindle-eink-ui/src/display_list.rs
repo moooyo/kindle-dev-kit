@@ -52,7 +52,7 @@ pub enum PaintCmd {
     DrawTextPage {
         rect: RectI32,
         source: Arc<str>,
-        page: LaidOutPage,
+        page: Arc<LaidOutPage>,
         config: LayoutConfig,
         font: FontFamily,
         color: Gray,
@@ -369,7 +369,7 @@ fn emit_node<A>(
                 cmd: PaintCmd::DrawTextPage {
                     rect: phys_rect,
                     source: Arc::clone(&payload.source),
-                    page: payload.page.clone(),
+                    page: Arc::clone(&payload.page),
                     config: payload.config,
                     font: payload.font,
                     color: payload.color,
@@ -482,5 +482,74 @@ fn emit_node<A>(
             }
         }
         NodeKind::Spacer => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::font::{FallbackFont, FontRegistry};
+    use crate::layout::compute_layout;
+    use crate::theme::ThemeMetrics;
+    use crate::types::LayoutStyle;
+    use kindle_hw::profile::DeviceProfile;
+    use kindle_text_layout::paginate;
+
+    #[test]
+    fn text_page_arc_is_shared_zero_copy_into_display_list() {
+        let cfg = LayoutConfig::default();
+        let source: Arc<str> = Arc::from("Zero-copy LaidOutPage test.");
+        let doc = paginate(&source, &cfg, &FallbackFont);
+        let shared_page = Arc::new(doc.pages[0].clone());
+
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
+        let fonts = FontRegistry::new_fallback();
+        let mut arena: FrameArena<()> = FrameArena::new();
+        {
+            let mut ui = arena.begin(&theme);
+            ui.text_page(
+                Arc::clone(&source),
+                Arc::clone(&shared_page),
+                cfg,
+                FontFamily::Serif,
+                Gray::BLACK,
+                None,
+                LayoutStyle::fill(),
+            );
+        }
+        compute_layout(&mut arena, 632, 840, &theme, &fonts);
+
+        let mut dl = DisplayList::new();
+        dl.build_from_arena(&arena, 2, 1264, 1680, None);
+        let found = dl.commands().iter().find_map(|c| match &c.cmd {
+            PaintCmd::DrawTextPage { page, .. } => Some(page),
+            _ => None,
+        });
+        let emitted = found.expect("DrawTextPage command");
+        assert!(
+            Arc::ptr_eq(&shared_page, emitted),
+            "expected DisplayList to share exact Arc<LaidOutPage> without cloning lines"
+        );
+
+        // Existing callers passing LaidOutPage by value also continue to compile and work.
+        let mut arena_val: FrameArena<()> = FrameArena::new();
+        {
+            let mut ui = arena_val.begin(&theme);
+            ui.text_page(
+                Arc::clone(&source),
+                doc.pages[0].clone(),
+                cfg,
+                FontFamily::Sans,
+                Gray::BLACK,
+                None,
+                LayoutStyle::fill(),
+            );
+        }
+        compute_layout(&mut arena_val, 632, 840, &theme, &fonts);
+        dl.build_from_arena(&arena_val, 2, 1264, 1680, None);
+        assert!(dl
+            .commands()
+            .iter()
+            .any(|c| matches!(c.cmd, PaintCmd::DrawTextPage { .. })));
     }
 }

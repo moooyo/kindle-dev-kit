@@ -5,10 +5,11 @@ Zero external dependencies (Python 3.9+ stdlib only).
 
 Packages shared CJK OpenType fonts (optional NotoSansSC / NotoSerifSC OTF paths
 plus any additional font files) and the offline Pinyin dictionary
-(`assets/pinyin/dictionary.tsv`) into a reproducible `mtime=0` `.tar.gz`,
-`.tar`, or `.zip` bundle containing:
+(`assets/pinyin/dictionary.tsv`, automatically compiled to `pinyin/dict.kime`)
+into a reproducible `mtime=0` `.tar.gz`, `.tar`, or `.zip` bundle containing:
   - `fonts/<stem>.<fnv1a64>.<ext>` (matching `kindle-fonts::SharedAssetStore`)
   - `pinyin/dictionary.tsv`
+  - `pinyin/dict.kime` (compiled zero-sort `KIME0001` binary dictionary)
   - `manifest.json` (schema version, bundle version, total bytes, per-asset sizes,
     SHA-256, and 64-bit FNV-1a fingerprints)
   - `install-shared-assets.sh` (idempotent POSIX `/bin/sh` installer for BusyBox
@@ -26,6 +27,7 @@ import io
 import json
 from pathlib import Path
 import re
+import struct
 import sys
 import tarfile
 import zipfile
@@ -33,6 +35,7 @@ import zipfile
 DEFAULT_TARGET_ROOT = "/var/local/kindle-shared"
 DEFAULT_VERSION = "1.0.0"
 SCHEMA_VERSION = 1
+KIME_MAGIC = b"KIME0001"
 
 _FNV1A_64_OFFSET_BASIS = 0xCBF29CE484222325
 _FNV1A_64_PRIME = 0x00000100000001B3
@@ -51,6 +54,124 @@ class AssetSpec:
     size: int
     sha256: str
     fnv1a64: str
+    payload: bytes | None = None
+
+
+def compile_kime_bytes(tsv_bytes: bytes) -> bytes | None:
+    """Compile a UTF-8 `key\\tword\\trank` Pinyin TSV into the `KIME0001` binary format.
+
+    Produces byte-for-byte identical output to `kindle_ime::Dictionary::to_kime_bytes`.
+    Returns `None` when the input contains no valid 3-column `key\\tword\\trank` rows.
+    """
+    try:
+        raw = tsv_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if raw.startswith(chr(0xFEFF)):
+        raw = raw[1:]
+
+    rows: list[tuple[str, int, str]] = []
+    for line in raw.split("\n"):
+        if line.endswith("\r"):
+            line = line[:-1]
+        tab1 = line.find("\t")
+        if tab1 < 0:
+            continue
+        rest1 = line[tab1 + 1 :]
+        tab2 = rest1.find("\t")
+        if tab2 < 0:
+            continue
+        key = line[:tab1]
+        word = rest1[:tab2]
+        rank_field = rest1[tab2 + 1 :].split("\t", 1)[0]
+        if not key or not word or not all("a" <= ch <= "z" for ch in key):
+            continue
+        if not rank_field or not all("0" <= ch <= "9" for ch in rank_field):
+            continue
+        rank = int(rank_field)
+        if rank > 0xFFFFFFFF:
+            continue
+        rows.append((key, rank, word))
+
+    if not rows:
+        return None
+
+    rows.sort(key=lambda item: (item[0], item[1]))
+
+    string_table = bytearray()
+    group_records: list[tuple[int, int, int, int]] = []
+    entry_records: list[tuple[int, int, int]] = []
+
+    idx = 0
+    total_rows = len(rows)
+    while idx < total_rows:
+        key = rows[idx][0]
+        key_bytes = key.encode("utf-8")
+        key_off = len(string_table)
+        key_len = len(key_bytes)
+        string_table.extend(key_bytes)
+
+        entry_start = len(entry_records)
+        seen_words: set[str] = set()
+        while idx < total_rows and rows[idx][0] == key:
+            _, rank, word = rows[idx]
+            if word not in seen_words:
+                seen_words.add(word)
+                word_bytes = word.encode("utf-8")
+                word_off = len(string_table)
+                word_len = len(word_bytes)
+                string_table.extend(word_bytes)
+                entry_records.append((word_off, word_len, rank))
+            idx += 1
+
+        entry_len = len(entry_records) - entry_start
+        group_records.append((key_off, key_len, entry_start, entry_len))
+
+    out = bytearray(
+        20 + len(group_records) * 16 + len(entry_records) * 12 + len(string_table)
+    )
+    struct.pack_into(
+        "<8sIII",
+        out,
+        0,
+        KIME_MAGIC,
+        len(group_records),
+        len(entry_records),
+        len(string_table),
+    )
+    pos = 20
+    for key_off, key_len, entry_start, entry_len in group_records:
+        struct.pack_into("<IIII", out, pos, key_off, key_len, entry_start, entry_len)
+        pos += 16
+    for word_off, word_len, rank in entry_records:
+        struct.pack_into("<III", out, pos, word_off, word_len, rank)
+        pos += 12
+    out[pos:] = string_table
+    return bytes(out)
+
+
+def build_derived_assets(assets: list[AssetSpec]) -> list[AssetSpec]:
+    """Build deterministic derived assets (such as `pinyin/dict.kime` from `pinyin/dictionary.tsv`)."""
+    derived: list[AssetSpec] = []
+    for item in assets:
+        if item.relpath == "pinyin/dictionary.tsv":
+            tsv_bytes = item.payload if item.payload is not None else item.source_path.read_bytes()
+            kime_bytes = compile_kime_bytes(tsv_bytes)
+            if kime_bytes is not None:
+                derived.append(
+                    AssetSpec(
+                        category="pinyin",
+                        relpath="pinyin/dict.kime",
+                        source_name="dict.kime",
+                        source_path=item.source_path,
+                        size=len(kime_bytes),
+                        sha256=hashlib.sha256(kime_bytes).hexdigest(),
+                        fnv1a64=format_fnv1a_64(kime_bytes),
+                        payload=kime_bytes,
+                    )
+                )
+    derived.sort(key=lambda item: item.relpath)
+    return derived
 
 
 def fnv1a_64(data: bytes) -> int:
@@ -186,9 +307,10 @@ def build_manifest(
     *,
     version: str = DEFAULT_VERSION,
     target_root: str = DEFAULT_TARGET_ROOT,
+    derived_assets: list[AssetSpec] | None = None,
 ) -> dict[str, object]:
     """Construct the deterministic JSON manifest structure for the asset pack."""
-    return {
+    manifest: dict[str, object] = {
         "schema_version": SCHEMA_VERSION,
         "version": version,
         "target_root": target_root,
@@ -205,6 +327,19 @@ def build_manifest(
             for item in assets
         ],
     }
+    if derived_assets:
+        manifest["derived_assets"] = [
+            {
+                "category": item.category,
+                "relpath": item.relpath,
+                "source_name": item.source_name,
+                "size": item.size,
+                "sha256": item.sha256,
+                "fnv1a64": item.fnv1a64,
+            }
+            for item in derived_assets
+        ]
+    return manifest
 
 
 def render_manifest_json(manifest: dict[str, object]) -> bytes:
@@ -215,6 +350,7 @@ def render_install_script(
     assets: list[AssetSpec],
     *,
     target_root: str = DEFAULT_TARGET_ROOT,
+    derived_assets: list[AssetSpec] | None = None,
 ) -> bytes:
     """Render an idempotent, BusyBox-ash-compatible POSIX `/bin/sh` installer."""
     lines: list[str] = [
@@ -288,7 +424,12 @@ def render_install_script(
         "",
     ]
 
-    for item in assets:
+    all_install_items = list(assets)
+    if derived_assets:
+        all_install_items.extend(derived_assets)
+        all_install_items.sort(key=lambda item: item.relpath)
+
+    for item in all_install_items:
         lines.append(
             f'install_if_changed "{item.relpath}" "{item.size}" "{item.sha256}"'
         )
@@ -319,13 +460,19 @@ def _build_bundle_entries(
     assets: list[AssetSpec],
     manifest_bytes: bytes,
     installer_bytes: bytes,
+    *,
+    derived_assets: list[AssetSpec] | None = None,
 ) -> list[tuple[str, bytes, int]]:
     entries: list[tuple[str, bytes, int]] = [
         ("install-shared-assets.sh", installer_bytes, 0o755),
         ("manifest.json", manifest_bytes, 0o644),
     ]
     for item in assets:
-        entries.append((item.relpath, item.source_path.read_bytes(), 0o644))
+        data = item.payload if item.payload is not None else item.source_path.read_bytes()
+        entries.append((item.relpath, data, 0o644))
+    for item in derived_assets or []:
+        data = item.payload if item.payload is not None else item.source_path.read_bytes()
+        entries.append((item.relpath, data, 0o644))
     entries.sort(key=lambda e: e[0])
     return entries
 
@@ -397,10 +544,25 @@ def build_shared_asset_bundle(
         ca_bundle=ca_bundle,
         versioned_font_names=versioned_font_names,
     )
-    manifest = build_manifest(assets, version=version, target_root=target_root)
+    derived_assets = build_derived_assets(assets)
+    manifest = build_manifest(
+        assets,
+        version=version,
+        target_root=target_root,
+        derived_assets=derived_assets,
+    )
     manifest_bytes = render_manifest_json(manifest)
-    installer_bytes = render_install_script(assets, target_root=target_root)
-    entries = _build_bundle_entries(assets, manifest_bytes, installer_bytes)
+    installer_bytes = render_install_script(
+        assets,
+        target_root=target_root,
+        derived_assets=derived_assets,
+    )
+    entries = _build_bundle_entries(
+        assets,
+        manifest_bytes,
+        installer_bytes,
+        derived_assets=derived_assets,
+    )
 
     lower_name = output_path.name.lower()
     if lower_name.endswith(".zip"):

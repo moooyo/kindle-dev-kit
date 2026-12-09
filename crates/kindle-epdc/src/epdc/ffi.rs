@@ -178,6 +178,10 @@ const _: () = assert!(std::mem::size_of::<UpdateRequestZelda>() == 88);
 const _: () = assert!(std::mem::size_of::<UpdateRequestMtk>() == 96);
 
 pub const MXCFB_WAIT_FOR_UPDATE_COMPLETE: libc::c_ulong = 0xc008_462f;
+/// Buffer-ownership fence (`_IOW('F', 0x37, u32)`): returns once the EPDC
+/// controller has copied `/dev/fb0` into its internal working buffer (~5–15 ms),
+/// allowing safe framebuffer reuse without waiting for full waveform completion.
+pub const MXCFB_WAIT_FOR_UPDATE_SUBMISSION: libc::c_ulong = 0x4004_4637;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

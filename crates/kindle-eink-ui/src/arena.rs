@@ -22,7 +22,7 @@ pub struct NodeId(pub u32);
 #[derive(Clone, Debug)]
 pub struct TextPagePayload {
     pub source: Arc<str>,
-    pub page: LaidOutPage,
+    pub page: Arc<LaidOutPage>,
     pub config: LayoutConfig,
     pub font: FontFamily,
     pub color: Gray,
@@ -443,7 +443,7 @@ impl<'a, A> Ui<'a, A> {
     pub fn text_page(
         &mut self,
         source: Arc<str>,
-        page: LaidOutPage,
+        page: impl Into<Arc<LaidOutPage>>,
         config: LayoutConfig,
         font: FontFamily,
         color: Gray,
@@ -469,7 +469,7 @@ impl<'a, A> Ui<'a, A> {
     pub fn rich_text_page(
         &mut self,
         source: Arc<str>,
-        page: LaidOutPage,
+        page: impl Into<Arc<LaidOutPage>>,
         config: LayoutConfig,
         font: FontFamily,
         color: Gray,
@@ -481,7 +481,7 @@ impl<'a, A> Ui<'a, A> {
         let payload_idx = self.arena.text_pages.len() as u32;
         self.arena.text_pages.push(TextPagePayload {
             source,
-            page,
+            page: page.into(),
             config,
             font,
             color,
