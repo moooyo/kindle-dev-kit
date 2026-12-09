@@ -66,6 +66,14 @@ pub enum RefreshIntent {
     Auto,
     /// Immediate binary press feedback (routes to `DU` when strictly binary).
     FastPress,
+    /// Interactive fast-burst UI update (`A2` with hardware force-monochrome
+    /// thresholding on `UiGray`/`Binary`, concurrent `GL16` on `PhotoRaw`) for
+    /// shelf/list/TOC pagination, touch keyboard typing, and slider/tab controls.
+    /// [`crate::EventLoopCore`] automatically debounces and fires a silent
+    /// non-flashing `GL16` refinement pass over all touched `UiGray` regions
+    /// once interaction pauses (`FAST_UI_REFINE_DELAY_MS`).
+    /// Never used for reading page turns.
+    FastUi,
     /// Standard UI navigation or chrome update.
     UiNormal,
     /// Reader page turn with optional hardware swipe animation direction.
@@ -76,11 +84,12 @@ pub enum RefreshIntent {
     FastPageTurn,
     /// Non-flashing per-region concurrent first screen breaking the ~365ms
     /// `GC16` CleanFlash wall on MTK EPDC hardware:
-    /// - `Binary` bands submit first via `DU` (~212ms).
+    /// - `Binary` bands submit first via `A2` (~110-125ms).
     /// - `PhotoRaw` bands submit concurrently via 4px-aligned non-flashing
     ///   `GL16` (~295-307ms, never `DU`/`A2`).
-    /// - `UiGray` bands submit via `DU` when `fast_text` is `true` (~250ms
-    ///   readable first screen) or `GL16` when `fast_text` is `false`.
+    /// - `UiGray` bands submit via `A2` with hardware force-monochrome when
+    ///   `fast_text` is `true` (followed by an automatic 180ms silent `GL16`
+    ///   refinement pass in `EventLoopCore`) or `GL16` when `fast_text` is `false`.
     FastFirstScreen { fast_text: bool },
     /// Explicit full-quality flashing refresh (`GC16` flashing) to clear ghosting.
     CleanFlash,

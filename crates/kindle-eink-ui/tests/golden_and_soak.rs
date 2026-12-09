@@ -2,7 +2,10 @@
 //! light/dark x portrait/landscape) and 500-turn / 100-sleep-wake RSS & FD
 //! soak test suite.
 
+use std::sync::Mutex;
 use std::time::Duration;
+
+static PROCESS_RSS_LOCK: Mutex<()> = Mutex::new(());
 
 use kindle_eink_ui::types::{
     BoxStyle, Edges, FontFamily, LayoutStyle, PressStyle, RefreshIntent, Size, TextStyle,
@@ -84,6 +87,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 
 #[test]
 fn golden_matrix_ksc_and_kpw6_light_dark_portrait_landscape_is_deterministic() {
+    let _guard = PROCESS_RSS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [
         (DeviceProfile::Scribe, false, false),
         (DeviceProfile::Scribe, true, false),
@@ -143,6 +147,7 @@ fn golden_matrix_ksc_and_kpw6_light_dark_portrait_landscape_is_deterministic() {
 
 #[test]
 fn preview_session_supports_all_six_device_profiles_and_stylus() {
+    let _guard = PROCESS_RSS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cfg = PreviewConfig::default();
     let mut session = PreviewSession::new(
         SoakApp {
@@ -205,6 +210,7 @@ fn vm_rss_kb() -> u64 {
 
 #[test]
 fn soak_500_page_turns_and_100_sleep_wake_cycles_leak_zero_fds_and_bound_rss() {
+    let _guard = PROCESS_RSS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let backend = HeadlessBackend::new_kpw6();
     let theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
     let rt = EinkRuntime::new(

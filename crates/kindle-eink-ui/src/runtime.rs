@@ -83,6 +83,9 @@ impl<A> AppContext<A> {
             (_, RefreshIntent::FastPageTurn) | (RefreshIntent::FastPageTurn, _) => {
                 RefreshIntent::FastPageTurn
             }
+            (RefreshIntent::UiNormal, RefreshIntent::FastUi | RefreshIntent::FastPress | RefreshIntent::Auto) => {
+                RefreshIntent::UiNormal
+            }
             (_, next) => next,
         };
     }
@@ -1180,7 +1183,7 @@ mod linux_fb {
             // this guard so live stylus strokes over anti-aliased book text stay
             // on fast `A2`/`DU` and never silently degrade to 260 ms `GL16`.
             let mut effective = *region;
-            if effective.waveform == RefreshWaveform::Du
+            if matches!(effective.waveform, RefreshWaveform::Du | RefreshWaveform::A2)
                 && !force_monochrome
                 && !skip_binary_guard
                 && !self.is_fb_rect_binary(fb_rect)

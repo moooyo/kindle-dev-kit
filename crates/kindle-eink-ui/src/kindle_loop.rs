@@ -45,9 +45,14 @@ pub const EVDEV_READ_BATCH: usize = 32;
 pub const MAX_MT_SLOTS: usize = 4;
 
 /// Delay in milliseconds after a `RefreshIntent::FastFirstScreen { fast_text: true }`
-/// Frame #0 `DU` flush before automatically firing a silent non-flashing `GL16`
+/// Frame #0 `A2` flush before automatically firing a silent non-flashing `GL16`
 /// refinement pass to restore anti-aliased text crispness.
 pub const FAST_FIRST_SCREEN_REFINE_DELAY_MS: u64 = 180;
+
+/// Debounce delay in milliseconds after the last `RefreshIntent::FastUi` (`A2`
+/// fast burst on lists, shelf pagination, touch keyboards, or sliders) before
+/// automatically firing ONE merged silent non-flashing `GL16` refinement pass.
+pub const FAST_UI_REFINE_DELAY_MS: u64 = 200;
 
 // Linux `evdev` event type & code constants (defined explicitly for zero extra deps).
 pub const EV_SYN: u16 = 0x00;
@@ -1468,41 +1473,48 @@ where
         earliest
     }
 
-    fn schedule_first_screen_refine(&mut self, frame0_plan: &DamagePlan, now: Instant) {
-        self.first_screen_refine = None;
-        if !matches!(
-            self.initial_refresh_intent,
-            RefreshIntent::FastFirstScreen { fast_text: true }
-        ) || frame0_plan.is_empty()
-        {
-            return;
-        }
-        let mut refine_regions: Vec<DamageRegion> = Vec::new();
-        for (idx, region) in frame0_plan.active_regions().iter().enumerate() {
-            if frame0_plan.region_force_monochrome(idx) {
-                refine_regions.push(DamageRegion {
-                    rect: region.rect,
-                    class: region.class,
-                    waveform: RefreshWaveform::Gl16,
-                    flashing: false,
-                    animation: None,
-                });
-            }
-        }
-        if !refine_regions.is_empty() {
-            self.first_screen_refine = Some(PendingFirstScreenRefine {
-                deadline: now + Duration::from_millis(FAST_FIRST_SCREEN_REFINE_DELAY_MS),
-                plan: DamagePlan::from_regions(&refine_regions),
-            });
-        }
-    }
-
-    fn cancel_first_screen_refine_if_superseded(&mut self, plan: &DamagePlan) {
-        if self.first_screen_refine.is_none() || plan.is_empty() {
+    /// Schedule or debounce a silent non-flashing `GL16` refinement pass whenever
+    /// `plan` emitted any `force_monochrome` (`A2`/`DU` over `UiGray`) regions,
+    /// merging dirty rects across rapid interactive bursts (`FastUi`) and
+    /// cancelling any pending refinement if superseded by a full-screen `GL16`/`GC16`.
+    fn track_silent_refine(&mut self, plan: &DamagePlan, now: Instant, delay_ms: u64) {
+        if plan.is_empty() {
             return;
         }
         let (cw, ch) = self.runtime.backend().geometry().canvas_size();
-        if plan.dirty_ratio(cw, ch) >= 0.99
+        if plan.force_monochrome_mask != 0 {
+            let mut refine_regions: Vec<DamageRegion> = Vec::new();
+            if let Some(existing) = self.first_screen_refine {
+                refine_regions.extend_from_slice(existing.plan.active_regions());
+            }
+            for (idx, region) in plan.active_regions().iter().enumerate() {
+                if plan.region_force_monochrome(idx) {
+                    refine_regions.push(DamageRegion {
+                        rect: region.rect,
+                        class: region.class,
+                        waveform: RefreshWaveform::Gl16,
+                        flashing: false,
+                        animation: None,
+                    });
+                }
+            }
+            if !refine_regions.is_empty() {
+                crate::diff::resolve_non_overlapping_regions(
+                    &mut refine_regions,
+                    cw,
+                    ch,
+                    crate::diff::MAX_DAMAGE_RECTS,
+                );
+                self.first_screen_refine = Some(PendingFirstScreenRefine {
+                    deadline: now + Duration::from_millis(delay_ms),
+                    plan: DamagePlan::from_regions(&refine_regions),
+                });
+            }
+            return;
+        }
+
+        if self.first_screen_refine.is_some()
+            && plan.dirty_ratio(cw, ch) >= 0.99
             && !matches!(plan.waveform, RefreshWaveform::Du | RefreshWaveform::A2)
         {
             self.first_screen_refine = None;
@@ -1549,9 +1561,17 @@ where
     /// Dispatch a single action into `EinkRuntime`, draining any queued
     /// frontlight requests, timer commands, and ink overlay coherence hooks.
     pub fn dispatch_action(&mut self, action: App::Action) -> io::Result<DamagePlan> {
-        let now = Instant::now();
+        self.dispatch_action_at(action, Instant::now())
+    }
+
+    /// Deterministic variant of [`Self::dispatch_action`] anchored at `now`.
+    pub fn dispatch_action_at(
+        &mut self,
+        action: App::Action,
+        now: Instant,
+    ) -> io::Result<DamagePlan> {
         let plan = self.runtime.dispatch(action)?;
-        self.cancel_first_screen_refine_if_superseded(&plan);
+        self.track_silent_refine(&plan, now, FAST_UI_REFINE_DELAY_MS);
         self.sync_runtime_side_effects(now);
         self.notify_ui_rendered_over_ink(&plan)?;
         if self.runtime.should_quit() {
@@ -1580,7 +1600,8 @@ where
         now: Instant,
     ) -> io::Result<DamagePlan> {
         let plan = self.runtime.commit_prepared_frame(prepared)?;
-        self.schedule_first_screen_refine(&plan, now);
+        self.first_screen_refine = None;
+        self.track_silent_refine(&plan, now, FAST_FIRST_SCREEN_REFINE_DELAY_MS);
         self.notify_ui_rendered_over_ink(&plan)?;
         Ok(plan)
     }
@@ -1673,7 +1694,7 @@ where
         let plan = self.runtime.handle_touch(event)?;
         self.sync_runtime_side_effects(now);
         if let Some(ref p) = plan {
-            self.cancel_first_screen_refine_if_superseded(p);
+            self.track_silent_refine(p, now, FAST_UI_REFINE_DELAY_MS);
             self.notify_ui_rendered_over_ink(p)?;
         }
         if self.runtime.should_quit() {
@@ -1753,7 +1774,7 @@ where
             let plan = self.runtime.dispatch(action)?;
             self.sync_runtime_side_effects(now);
             if !plan.is_empty() {
-                self.cancel_first_screen_refine_if_superseded(&plan);
+                self.track_silent_refine(&plan, now, FAST_UI_REFINE_DELAY_MS);
                 self.notify_ui_rendered_over_ink(&plan)?;
                 plans.push(plan);
             }
@@ -1834,7 +1855,7 @@ where
             let plan = self.runtime.dispatch(action)?;
             self.sync_runtime_side_effects(now);
             if !plan.is_empty() {
-                self.cancel_first_screen_refine_if_superseded(&plan);
+                self.track_silent_refine(&plan, now, FAST_UI_REFINE_DELAY_MS);
                 self.notify_ui_rendered_over_ink(&plan)?;
                 plans.push(plan);
             }
@@ -4021,11 +4042,11 @@ mod tests {
         assert_eq!(core.runtime().frame_count(), 0);
         assert!(!prepared.plan.is_empty());
 
-        // Committing after DISPLAY_READY presents Frame #0 in fast DU with force_monochrome.
+        // Committing after DISPLAY_READY presents Frame #0 in fast A2 with force_monochrome.
         let frame0 = core.commit_initial_frame_at(prepared, now).unwrap();
         assert_eq!(core.runtime().backend().history().len(), 1);
         assert_eq!(core.runtime().frame_count(), 1);
-        assert_eq!(frame0.waveform, RefreshWaveform::Du);
+        assert_eq!(frame0.waveform, RefreshWaveform::A2);
         assert!(!frame0.flashing);
         assert_ne!(frame0.force_monochrome_mask, 0);
 
@@ -4050,6 +4071,73 @@ mod tests {
             core.next_timeout_at(now + Duration::from_millis(FAST_FIRST_SCREEN_REFINE_DELAY_MS)),
             None
         );
+        core.runtime().backend().assert_du_updates_strictly_binary();
+    }
+
+    #[test]
+    fn fast_ui_burst_debounces_and_merges_silent_gl16_refinement() {
+        struct BurstApp {
+            text: String,
+        }
+        #[derive(Clone)]
+        enum BurstAct {
+            Type(String),
+        }
+        impl EinkApp for BurstApp {
+            type Action = BurstAct;
+            fn update(&mut self, action: BurstAct, ctx: &mut AppContext<BurstAct>) {
+                let BurstAct::Type(s) = action;
+                self.text = s;
+                ctx.request_refresh(RefreshIntent::FastUi);
+            }
+            fn view(&self, ui: &mut Ui<'_, BurstAct>) {
+                let t = *ui.theme();
+                ui.panel(
+                    crate::types::LayoutStyle::fill(),
+                    crate::types::BoxStyle::solid(t.palette.paper),
+                    |ui| {
+                        ui.text(
+                            &self.text,
+                            crate::types::TextStyle::new(t.title_size, t.palette.ink),
+                        );
+                    },
+                );
+            }
+        }
+
+        let backend = HeadlessBackend::new_kpw6();
+        let theme = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
+        let rt = EinkRuntime::new(BurstApp { text: "A".into() }, backend, theme);
+        let mut core = EventLoopCore::new(rt).unwrap();
+        let t0 = Instant::now();
+        let _ = core.render_initial_frame_at(t0).unwrap();
+
+        // Rapid burst: 2 fast typing updates 80 ms apart stay on instant A2 + debounce deadline.
+        let p1 = core
+            .dispatch_action_at(BurstAct::Type("AB".into()), t0 + Duration::from_millis(10))
+            .unwrap();
+        assert_eq!(p1.waveform, RefreshWaveform::A2);
+        assert_ne!(p1.force_monochrome_mask, 0);
+
+        let p2 = core
+            .dispatch_action_at(BurstAct::Type("ABC".into()), t0 + Duration::from_millis(90))
+            .unwrap();
+        assert_eq!(p2.waveform, RefreshWaveform::A2);
+        assert_ne!(p2.force_monochrome_mask, 0);
+
+        // At t0 + 210ms (200ms after first tap, only 120ms after second tap): must NOT fire yet!
+        assert!(
+            core.poll_timers(t0 + Duration::from_millis(210))
+                .unwrap()
+                .is_empty()
+        );
+        // At t0 + 290ms (200ms after second tap): fires ONE silent non-flashing GL16 refine pass!
+        let refined = core
+            .poll_timers(t0 + Duration::from_millis(290))
+            .unwrap();
+        assert_eq!(refined.len(), 1);
+        assert_eq!(refined[0].waveform, RefreshWaveform::Gl16);
+        assert!(!refined[0].flashing);
         core.runtime().backend().assert_du_updates_strictly_binary();
     }
 }

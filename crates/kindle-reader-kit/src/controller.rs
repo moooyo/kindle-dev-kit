@@ -564,7 +564,7 @@ impl ReaderController {
                 } else {
                     self.panel.toc_page = self.panel.toc_page.saturating_add(delta as usize);
                 }
-                res.refresh_intent = RefreshIntent::UiNormal;
+                res.refresh_intent = RefreshIntent::FastUi;
             }
             ReaderAction::ToggleChrome => {
                 self.set_chrome_visible(!self.chrome_visible);
@@ -622,11 +622,11 @@ impl ReaderController {
             }
             ReaderAction::SetFrontlightBrightness(level) => {
                 self.panel.display.set_brightness(level);
-                res.refresh_intent = RefreshIntent::UiNormal;
+                res.refresh_intent = RefreshIntent::FastUi;
             }
             ReaderAction::SetFrontlightWarmth(level) => {
                 self.panel.display.set_warmth(level);
-                res.refresh_intent = RefreshIntent::UiNormal;
+                res.refresh_intent = RefreshIntent::FastUi;
             }
             ReaderAction::SetFrontlightPreset(b, w) => {
                 self.panel.display.set_brightness(b);
