@@ -96,6 +96,104 @@ int main(int argc, char **argv) {
         return fail("PREFETCH /etc/hosts failed", pid, sock_path);
     }
 
+    /* Security hardening: PREFETCH must reject symlinks and FIFOs without blocking. */
+    char sec_dir[128];
+    snprintf(sec_dir, sizeof(sec_dir), "/tmp/test-kindled-sec-%ld", (long)getpid());
+    if (mkdir(sec_dir, 0700) == 0) {
+        char sym_path[192];
+        char fifo_path[192];
+        char reg_path[192];
+        char cmd[256];
+        snprintf(sym_path, sizeof(sym_path), "%s/hosts.lnk", sec_dir);
+        snprintf(fifo_path, sizeof(fifo_path), "%s/pipe.fifo", sec_dir);
+        snprintf(reg_path, sizeof(reg_path), "%s/not-a-sock.txt", sec_dir);
+
+        if (symlink("/etc/hosts", sym_path) == 0) {
+            snprintf(cmd, sizeof(cmd), "PREFETCH %s", sym_path);
+            if (!kindled_request(sock_path, cmd, pf_resp, sizeof(pf_resp), 500) ||
+                strncmp(pf_resp, "ERR ", 4) != 0) {
+                (void)unlink(sym_path);
+                (void)rmdir(sec_dir);
+                return fail("PREFETCH accepted symlink", pid, sock_path);
+            }
+            (void)unlink(sym_path);
+        }
+
+        if (mkfifo(fifo_path, 0600) == 0) {
+            snprintf(cmd, sizeof(cmd), "PREFETCH %s", fifo_path);
+            if (!kindled_request(sock_path, cmd, pf_resp, sizeof(pf_resp), 500) ||
+                strncmp(pf_resp, "ERR ", 4) != 0) {
+                (void)unlink(fifo_path);
+                (void)rmdir(sec_dir);
+                return fail("PREFETCH accepted or stalled on FIFO", pid, sock_path);
+            }
+            (void)unlink(fifo_path);
+        }
+
+        /* Second kindled on the same live socket must fail and leave original alive. */
+        pid_t dup_pid = fork();
+        if (dup_pid == 0) {
+            char *const dargs[] = {
+                (char *)daemon_bin,
+                (char *)"--socket",
+                sock_path,
+                (char *)"--fb",
+                (char *)"/nonexistent/fb0",
+                (char *)"--dbus-socket",
+                (char *)"/nonexistent/dbus.sock",
+                NULL,
+            };
+            execv(daemon_bin, dargs);
+            _exit(127);
+        }
+        int dup_st = 0;
+        if (dup_pid > 0) {
+            (void)waitpid(dup_pid, &dup_st, 0);
+            if (!WIFEXITED(dup_st) || WEXITSTATUS(dup_st) == 0) {
+                (void)rmdir(sec_dir);
+                return fail("duplicate kindled hijacked live socket", pid, sock_path);
+            }
+        }
+        if (!kindled_ping(sock_path, 500)) {
+            (void)rmdir(sec_dir);
+            return fail("original kindled unreachable after duplicate launch", pid, sock_path);
+        }
+
+        /* kindled must refuse to unlink a non-socket file at --socket path. */
+        FILE *rf = fopen(reg_path, "w");
+        if (rf) {
+            fputs("keep-me\n", rf);
+            fclose(rf);
+            pid_t reg_pid = fork();
+            if (reg_pid == 0) {
+                char *const rargs[] = {
+                    (char *)daemon_bin,
+                    (char *)"--socket",
+                    reg_path,
+                    (char *)"--fb",
+                    (char *)"/nonexistent/fb0",
+                    (char *)"--dbus-socket",
+                    (char *)"/nonexistent/dbus.sock",
+                    NULL,
+                };
+                execv(daemon_bin, rargs);
+                _exit(127);
+            }
+            int reg_st = 0;
+            if (reg_pid > 0) {
+                (void)waitpid(reg_pid, &reg_st, 0);
+                struct stat rst;
+                if (!WIFEXITED(reg_st) || WEXITSTATUS(reg_st) == 0 || stat(reg_path, &rst) != 0) {
+                    (void)unlink(reg_path);
+                    (void)rmdir(sec_dir);
+                    return fail("kindled unlinked non-socket file", pid, sock_path);
+                }
+            }
+            (void)unlink(reg_path);
+        }
+        (void)rmdir(sec_dir);
+    }
+
     /* Exercise persistent connection with multiple sequential requests. */
     int fd1 = kindled_connect(sock_path, 500);
     if (fd1 < 0) {

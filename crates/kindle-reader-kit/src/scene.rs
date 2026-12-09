@@ -95,7 +95,7 @@ pub struct CompositePageScene {
     pub layout_config: LayoutConfig,
     pub font: FontFamily,
     pub spans: Arc<[RichTextSpan]>,
-    pub inline_images: Vec<InlineImageSlot>,
+    pub inline_images: Arc<[InlineImageSlot]>,
     pub ink_strokes: Vec<ReflowableInkStroke>,
 }
 
@@ -112,7 +112,7 @@ impl CompositePageScene {
             layout_config,
             font,
             spans: Arc::from([]),
-            inline_images: Vec::new(),
+            inline_images: Arc::from([]),
             ink_strokes: Vec::new(),
         }
     }
@@ -122,8 +122,8 @@ impl CompositePageScene {
         self
     }
 
-    pub fn with_inline_images(mut self, inline_images: Vec<InlineImageSlot>) -> Self {
-        self.inline_images = inline_images;
+    pub fn with_inline_images(mut self, inline_images: impl Into<Arc<[InlineImageSlot]>>) -> Self {
+        self.inline_images = inline_images.into();
         self
     }
 

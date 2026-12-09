@@ -225,8 +225,6 @@ CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-10}" cargo test -p kindle-imaging --featur
 
 echo "==> C kindled resident daemon host tests"
 "$CC_BIN" "${CFLAGS[@]}" \
-    -I "$ROOT/c/dbus_lipc" \
-    "$ROOT/c/dbus_lipc/kindle_dbus.c" \
     "$ROOT/c/kindled/kindled.c" \
     -o "$TMP_BIN/kindled"
 "$CC_BIN" "${CFLAGS[@]}" \
@@ -352,8 +350,6 @@ if command -v zig >/dev/null 2>&1; then
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/kindle_generic_launcher.arm"
     echo "ARMv7 musl static kindle_generic_launcher link + ELF check OK: $(ls -lh "$TMP_BIN/kindle_generic_launcher.arm" | awk '{print $5}')"
     zig cc -target arm-linux-musleabihf -mcpu=cortex_a7 -static -Os -s -ffunction-sections -fdata-sections -Wl,--gc-sections "${CFLAGS[@]}" \
-        -I "$ROOT/c/dbus_lipc" \
-        "$ROOT/c/dbus_lipc/kindle_dbus.c" \
         "$ROOT/c/kindled/kindled.c" \
         -o "$TMP_BIN/kindled.arm"
     python3 "$ROOT/tools/arm_elf_check.py" --require-hard-float --require-static "$TMP_BIN/kindled.arm"

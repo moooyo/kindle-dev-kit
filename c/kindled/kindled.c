@@ -8,6 +8,12 @@
  * - Zero-subprocess `com.lab126.powerd` idle keep-awake (`TOUCH_IDLE`)
  * - Clean test/lifecycle teardown (`SHUTDOWN`)
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include <errno.h>
@@ -655,8 +661,17 @@ static bool kindled_prefetch_file(const char *path) {
     if (!path || path[0] != '/') {
         return false;
     }
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, flags);
     if (fd < 0) {
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
         return false;
     }
 #if defined(POSIX_FADV_WILLNEED)
@@ -782,6 +797,42 @@ static void kindled_handle_command(struct kindled_state *st,
     }
 }
 
+static bool kindled_peer_authorized(int cfd) {
+    uid_t my_uid = geteuid();
+#if defined(__linux__) && defined(SO_PEERCRED)
+    struct ucred cred;
+    socklen_t len = (socklen_t)sizeof(cred);
+    if (getsockopt(cfd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        return false;
+    }
+    return cred.uid == my_uid || cred.uid == 0;
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    uid_t peer_uid = (uid_t)-1;
+    gid_t peer_gid = (gid_t)-1;
+    if (getpeereid(cfd, &peer_uid, &peer_gid) != 0) {
+        return false;
+    }
+    (void)peer_gid;
+    return peer_uid == my_uid || peer_uid == 0;
+#else
+    (void)cfd;
+    (void)my_uid;
+    return true;
+#endif
+}
+
+static bool kindled_socket_has_live_listener(const struct sockaddr_un *sa, socklen_t salen) {
+    int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (probe < 0) {
+        return false;
+    }
+    (void)kindled_set_nonblock_cloexec(probe);
+    int rc = connect(probe, (const struct sockaddr *)sa, salen);
+    int saved = errno;
+    close(probe);
+    return rc == 0 || saved == EINPROGRESS || saved == EAGAIN || saved == EWOULDBLOCK;
+}
+
 static int kindled_bind_socket(const char *socket_path, bool *is_abstract_out) {
     if (!socket_path || socket_path[0] == '\0') {
         return -1;
@@ -822,10 +873,27 @@ static int kindled_bind_socket(const char *socket_path, bool *is_abstract_out) {
             close(fd);
             return -1;
         }
-        (void)unlink(socket_path);
         memcpy(sa.sun_path, socket_path, plen + 1U);
         salen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + plen + 1U);
         *is_abstract_out = false;
+
+        struct stat st;
+        if (lstat(socket_path, &st) == 0) {
+            if (!S_ISSOCK(st.st_mode)) {
+                close(fd);
+                errno = EEXIST;
+                return -1;
+            }
+            if (kindled_socket_has_live_listener(&sa, salen)) {
+                close(fd);
+                errno = EADDRINUSE;
+                return -1;
+            }
+            if (unlink(socket_path) != 0 && errno != ENOENT) {
+                close(fd);
+                return -1;
+            }
+        }
     }
 
     if (bind(fd, (struct sockaddr *)&sa, salen) != 0) {
@@ -1015,6 +1083,10 @@ int main(int argc, char **argv) {
                         continue;
                     }
                     break;
+                }
+                if (!kindled_peer_authorized(cfd)) {
+                    close(cfd);
+                    continue;
                 }
                 if (!kindled_set_nonblock_cloexec(cfd)) {
                     close(cfd);

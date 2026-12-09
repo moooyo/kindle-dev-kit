@@ -122,7 +122,7 @@ fn render_page_scene<A>(
                         t.palette.ink,
                         Some(t.palette.paper),
                         comp.spans.clone(),
-                        Arc::from(comp.inline_images.as_slice()),
+                        Arc::clone(&comp.inline_images),
                         LayoutStyle::fill(),
                     );
                 },

@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 
-use kindle_hw::refresh::PhysicalRect;
+use kindle_hw::refresh::{PhysicalRect, RefreshWaveform};
 use kindle_hw::refresh_policy::{
     RefreshKind, RefreshPolicyConfig, RefreshPreset, RefreshReason, RefreshScheduler,
 };
@@ -19,7 +19,7 @@ use crate::input::{Gesture, GestureRecognizer, TouchEvent};
 use crate::layout::{compute_layout, hit_test, is_blocked_by_modal};
 use crate::surface::{PhysicalSurface, Rotation, SurfaceGeometry};
 use crate::theme::ThemeMetrics;
-use crate::types::{PressStyle, RefreshIntent};
+use crate::types::{PressStyle, RefreshIntent, SurfaceClass};
 
 /// Timer scheduling command emitted by [`AppContext`] and drained by the host
 /// event loop (`EventLoopCore`).
@@ -405,6 +405,60 @@ fn detect_direct_scanout_image<'a>(
         return None;
     }
     Some(image)
+}
+
+/// Fast SWAR check returning `true` iff every byte in `bytes` is strictly
+/// binary (`0x00` or `0xFF`).
+///
+/// For any byte `b`, `(b ^ (b >> 1)) & 0x7F == 0` holds if and only if all 8
+/// bits of `b` are identical (`0x00` or `0xFF`). Processing 8 bytes per word
+/// keeps each byte's 7 tested bits isolated because bit 7 is masked out.
+#[inline]
+pub(crate) fn is_slice_strictly_binary(bytes: &[u8]) -> bool {
+    const MASK: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        if ((word ^ (word >> 1)) & MASK) != 0 {
+            return false;
+        }
+    }
+    chunks.remainder().iter().all(|&b| b == 0x00 || b == 0xFF)
+}
+
+/// Resolve the effective [`DamageRegion`] for full-screen direct scanout.
+///
+/// Preserves explicit binary fast-mode (`DU` / `A2`) when either:
+/// - `force_monochrome` is requested with `DU` (16->2 LUT, safe over grayscale), or
+/// - the pre-encoded buffer is declared binary (`SurfaceClass::Binary` or
+///   `black_and_white == true`) and verified strictly binary (`0x00`/`0xFF`).
+///
+/// Upgrades `DU` / `A2` to `GL16` for grayscale surfaces without
+/// `force_monochrome` so MTK `hwtcon_v2` never tears grayscale pixels.
+pub(crate) fn resolve_direct_scanout_region(
+    image_class: SurfaceClass,
+    spec_black_and_white: bool,
+    base_region: DamageRegion,
+    force_monochrome: bool,
+    is_binary_pixels: impl FnOnce() -> bool,
+) -> DamageRegion {
+    let mut region = base_region;
+    region.class = if spec_black_and_white {
+        SurfaceClass::Binary
+    } else {
+        image_class
+    };
+    if matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2) {
+        let allow_du_monochrome = region.waveform == RefreshWaveform::Du && force_monochrome;
+        let declared_binary = spec_black_and_white || image_class == SurfaceClass::Binary;
+        if !allow_du_monochrome && !(declared_binary && is_binary_pixels()) {
+            region.waveform = RefreshWaveform::Gl16;
+            if region.class == SurfaceClass::Binary {
+                region.class = SurfaceClass::PhotoRaw;
+            }
+        }
+    }
+    region
 }
 
 /// Complete single-threaded Kindle E-ink UI runtime owning the reusable frame
@@ -1142,10 +1196,29 @@ mod linux_fb {
             Ok(())
         }
 
+        /// Write `src` into the `MAP_SHARED` `/dev/fb0` mapping at `offset`
+        /// via raw pointer copy without creating a `&mut [u8]` slice over
+        /// kernel/EPDC-accessible shared memory.
+        #[inline]
+        fn write_fb_bytes(&mut self, offset: usize, src: &[u8]) {
+            if src.is_empty() {
+                return;
+            }
+            if let Some(end) = offset.checked_add(src.len())
+                && end <= self.map_len
+            {
+                // SAFETY: `self.ptr` points to a valid `PROT_WRITE` `mmap`
+                // region of `self.map_len` bytes, bounds are checked above,
+                // `src` is a distinct Rust buffer, and overlapping EPDC
+                // buffer-reuse fences have already completed.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len());
+                }
+            }
+        }
+
         fn copy_shadow_rect_to_fb(&mut self, fb_rect: PhysicalRect) {
             let stride = self.obs.line_length as usize;
-            // SAFETY: Mutable borrow of `self` grants exclusive access to the mapped `/dev/fb0` slice.
-            let fb_slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.map_len) };
             let fx0 = fb_rect.x.max(0) as usize;
             let fy0 = fb_rect.y.max(0) as usize;
             let fw = fb_rect.width as usize;
@@ -1153,13 +1226,21 @@ mod linux_fb {
             if fx0 == 0 && fw == stride && (fy0 + fh) * stride <= self.map_len {
                 let start = fy0 * stride;
                 let end = (fy0 + fh) * stride;
-                fb_slice[start..end].copy_from_slice(&self.shadow[start..end]);
+                let src_ptr = self.shadow.as_ptr();
+                // SAFETY: `start..end` is within both `self.shadow` and `self.map_len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src_ptr.add(start), self.ptr.add(start), end - start);
+                }
             } else {
+                let src_ptr = self.shadow.as_ptr();
                 for row in fy0..(fy0 + fh) {
                     let off = row * stride + fx0;
                     let end = off + fw;
-                    if end <= self.map_len {
-                        fb_slice[off..end].copy_from_slice(&self.shadow[off..end]);
+                    if end <= self.map_len && end <= self.shadow.len() {
+                        // SAFETY: `off..end` is within both `self.shadow` and `self.map_len`.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(src_ptr.add(off), self.ptr.add(off), fw);
+                        }
                     }
                 }
             }
@@ -1551,36 +1632,39 @@ mod linux_fb {
             let stride = self.obs.line_length as usize;
             let fb_w = self.obs.xres as usize;
             let fb_h = self.obs.yres as usize;
-            // SAFETY: Exclusive `&mut self` borrow guards mapped `/dev/fb0` slice.
-            let fb_slice = unsafe { std::slice::from_raw_parts_mut(self.ptr, self.map_len) };
             if stride == fb_w && image.pixels.len() == self.map_len {
-                fb_slice.copy_from_slice(&image.pixels);
+                self.write_fb_bytes(0, &image.pixels);
             } else {
                 for row in 0..fb_h {
                     let src_off = row * fb_w;
                     let dst_off = row * stride;
-                    if dst_off + fb_w <= self.map_len && src_off + fb_w <= image.pixels.len() {
-                        fb_slice[dst_off..dst_off + fb_w]
-                            .copy_from_slice(&image.pixels[src_off..src_off + fb_w]);
+                    if let Some(src_end) = src_off.checked_add(fb_w)
+                        && src_end <= image.pixels.len()
+                    {
+                        self.write_fb_bytes(dst_off, &image.pixels[src_off..src_end]);
                     }
                 }
             }
 
-            let mut region = plan
+            let base_region = plan
                 .active_regions()
                 .first()
                 .copied()
                 .unwrap_or(DamageRegion {
                     rect: fb_rect,
-                    class: SurfaceClass::PhotoRaw,
+                    class: image.class,
                     waveform: plan.waveform,
                     flashing: plan.flashing,
                     animation: plan.animation,
                 });
-            region.class = SurfaceClass::PhotoRaw;
-            if matches!(region.waveform, RefreshWaveform::Du | RefreshWaveform::A2) {
-                region.waveform = RefreshWaveform::Gl16;
-            }
+            let spec_bw = image.preencoded_spec.is_some_and(|s| s.black_and_white);
+            let region = resolve_direct_scanout_region(
+                image.class,
+                spec_bw,
+                base_region,
+                plan.region_force_monochrome(0),
+                || is_slice_strictly_binary(&image.pixels),
+            );
 
             let obs = self.obs;
             let rotation = self.rotation;
@@ -2138,5 +2222,73 @@ mod tests {
                 "direct scanout must bypass shadow surface rasterization for {fit:?}"
             );
         }
+    }
+
+    #[test]
+    fn swar_binary_pixel_check_matches_scalar_truth() {
+        assert!(is_slice_strictly_binary(&[]));
+        assert!(is_slice_strictly_binary(&[0x00, 0xFF, 0x00, 0xFF]));
+        let mut all_bin = vec![0xFFu8; 31];
+        for i in (0..all_bin.len()).step_by(3) {
+            all_bin[i] = 0x00;
+        }
+        assert!(is_slice_strictly_binary(&all_bin));
+
+        for bad in 1u8..=0xFEu8 {
+            for pos in [0usize, 7, 8, 15, 29, 30] {
+                let mut buf = all_bin.clone();
+                buf[pos] = bad;
+                assert!(
+                    !is_slice_strictly_binary(&buf),
+                    "non-binary byte 0x{bad:02x} at pos {pos} must be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn direct_scanout_preserves_binary_du_and_protects_grayscale() {
+        let base_du = DamageRegion {
+            rect: PhysicalRect {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            },
+            class: SurfaceClass::PhotoRaw,
+            waveform: RefreshWaveform::Du,
+            flashing: false,
+            animation: None,
+        };
+        // Genuine binary pre-encoded comic page keeps fast DU waveform.
+        let r_bin = resolve_direct_scanout_region(SurfaceClass::Binary, true, base_du, false, || true);
+        assert_eq!(r_bin.waveform, RefreshWaveform::Du);
+        assert_eq!(r_bin.class, SurfaceClass::Binary);
+
+        // Mislabeled binary frame containing gray pixels upgrades safely to GL16.
+        let r_fake_bin =
+            resolve_direct_scanout_region(SurfaceClass::Binary, true, base_du, false, || false);
+        assert_eq!(r_fake_bin.waveform, RefreshWaveform::Gl16);
+        assert_eq!(r_fake_bin.class, SurfaceClass::PhotoRaw);
+
+        // Grayscale PhotoRaw without force_monochrome upgrades DU -> GL16.
+        let r_gray =
+            resolve_direct_scanout_region(SurfaceClass::PhotoRaw, false, base_du, false, || true);
+        assert_eq!(r_gray.waveform, RefreshWaveform::Gl16);
+        assert_eq!(r_gray.class, SurfaceClass::PhotoRaw);
+
+        // Explicit force_monochrome allows 16->2 DU over grayscale.
+        let r_mono =
+            resolve_direct_scanout_region(SurfaceClass::PhotoRaw, false, base_du, true, || false);
+        assert_eq!(r_mono.waveform, RefreshWaveform::Du);
+
+        // Explicit force_monochrome NEVER allows 2->2 A2 over grayscale.
+        let base_a2 = DamageRegion {
+            waveform: RefreshWaveform::A2,
+            ..base_du
+        };
+        let r_a2_gray =
+            resolve_direct_scanout_region(SurfaceClass::PhotoRaw, false, base_a2, true, || false);
+        assert_eq!(r_a2_gray.waveform, RefreshWaveform::Gl16);
     }
 }
