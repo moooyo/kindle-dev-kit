@@ -154,6 +154,102 @@ pub fn decode_png_direct_luma_with_cancel(
     Ok((width, height, pixels))
 }
 
+/// General bounded PNG-to-Gray8 decoder handling indexed palettes, 1/2/4/16-bit
+/// depths, tRNS transparency, and interlaced PNGs via `EXPAND | STRIP_16`.
+///
+/// Fast-paths standard 8-bit non-interlaced PNGs through
+/// [`decode_png_direct_luma_with_cancel`] (zero full-frame RGB allocation), then
+/// falls back to `png`'s `EXPAND | STRIP_16` full-frame decoder for exotic PNGs
+/// without pulling in the `image` crate.
+pub fn decode_png_any_luma_with_cancel(
+    bytes: &[u8],
+    limits: ImageAdmissionLimits,
+    pool: Option<&PixelBufferPool>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(u32, u32, Vec<u8>), PngDecodeError> {
+    match decode_png_direct_luma_with_cancel(bytes, limits, pool, &cancelled) {
+        Ok(res) => return Ok(res),
+        Err(PngDecodeError::Unsupported) if bytes.starts_with(PNG_SIGNATURE) => {}
+        Err(err) => return Err(err),
+    }
+
+    if cancelled() {
+        return Err(PngDecodeError::Cancelled);
+    }
+    validate_encoded_len(bytes.len(), limits.max_encoded_bytes)
+        .map_err(|e| PngDecodeError::LimitExceeded(e.to_string()))?;
+
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut png_limits = png::Limits::default();
+    png_limits.bytes = limits.max_decoded_bytes;
+    decoder.set_limits(png_limits);
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+
+    let header = decoder
+        .read_header_info()
+        .map_err(|e| PngDecodeError::Invalid(e.to_string()))?;
+    let (width, height) = (header.width, header.height);
+    validate_dimensions(width, height, 4, &limits)
+        .map_err(|e| PngDecodeError::LimitExceeded(e.to_string()))?;
+
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| PngDecodeError::Invalid(e.to_string()))?;
+    let out_size = reader
+        .output_buffer_size()
+        .ok_or_else(|| PngDecodeError::LimitExceeded("output buffer overflow".to_owned()))?;
+    if out_size > limits.max_decoded_bytes {
+        return Err(PngDecodeError::LimitExceeded(
+            "decoded PNG exceeds budget".to_owned(),
+        ));
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(out_size)
+        .map_err(|_| PngDecodeError::LimitExceeded("PNG buffer allocation failed".to_owned()))?;
+    buf.resize(out_size, 0u8);
+    let info = reader
+        .next_frame(&mut buf)
+        .map_err(|e| PngDecodeError::Invalid(e.to_string()))?;
+    if cancelled() {
+        return Err(PngDecodeError::Cancelled);
+    }
+    let raw = &buf[..info.buffer_size()];
+    let width_usize = info.width as usize;
+    let height_usize = info.height as usize;
+    let total_pixels = width_usize
+        .checked_mul(height_usize)
+        .ok_or_else(|| PngDecodeError::LimitExceeded("pixel count overflow".to_owned()))?;
+
+    let mut pixels = match pool {
+        Some(p) => p.take_overwrite(total_pixels),
+        None => vec![0u8; total_pixels],
+    };
+    let stride = info.line_size;
+    for y in 0..height_usize {
+        if y % 64 == 0 && cancelled() {
+            if let Some(p) = pool {
+                p.recycle(pixels);
+            }
+            return Err(PngDecodeError::Cancelled);
+        }
+        let src_row = &raw[y * stride..y * stride + width_usize * info.color_type.samples()];
+        let dst_row = &mut pixels[y * width_usize..(y + 1) * width_usize];
+        match info.color_type {
+            png::ColorType::Grayscale => dst_row.copy_from_slice(src_row),
+            png::ColorType::Rgb => rgb8_row_to_gray(dst_row, src_row),
+            png::ColorType::GrayscaleAlpha => luma_a8_row_to_gray(dst_row, src_row),
+            png::ColorType::Rgba => rgba8_row_to_gray(dst_row, src_row),
+            png::ColorType::Indexed => {
+                if let Some(p) = pool {
+                    p.recycle(pixels);
+                }
+                return Err(PngDecodeError::Unsupported);
+            }
+        }
+    }
+    Ok((info.width, info.height, pixels))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

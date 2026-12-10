@@ -5,7 +5,6 @@ pub mod child_pool;
 pub mod frontlight;
 pub mod gestures;
 pub mod input_discovery;
-pub mod powerd;
 pub mod powerd_props;
 pub mod system;
 pub mod wake_guard;
@@ -23,10 +22,6 @@ pub use input_discovery::{
     EVDEV_BTN_STYLUS, EVDEV_BTN_TOOL_PEN, EVDEV_BTN_TOOL_RUBBER, EVDEV_BTN_TOUCH, EventCandidate,
     EventSnapshot, KEY_CAPS_WORDS, MetadataKind, open_event, parse_key_caps,
     parse_key_caps_with_word_bits,
-};
-pub use powerd::{
-    MAX_RECORD_BYTES, PowerdEvent, PrivateRecordDir, is_valid_hex_nonce, read_proc_parent,
-    read_proc_parent_at, verify_launcher_ancestry, verify_launcher_ancestry_at,
 };
 pub use powerd_props::{
     BATTERY_MAX_PERCENT, POWERD_SERVICE, PROP_AMBER_LEVEL, PROP_BATT_LEVEL, PROP_FL_INTENSITY,

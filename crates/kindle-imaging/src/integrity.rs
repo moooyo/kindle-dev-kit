@@ -20,6 +20,7 @@ pub enum ImageFormat {
     Jpeg,
     Png,
     Webp,
+    Gif,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,9 +114,150 @@ pub fn inspect_image_container(
         inspect_png_container(bytes, limits)
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         inspect_webp_container(bytes, limits)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        inspect_gif_container(bytes, limits)
     } else {
         Err(IntegrityError::unsupported("image_format_unsupported"))
     }
+}
+
+/// Validate a GIF87a/GIF89a logical screen descriptor header against `limits`.
+pub fn inspect_gif_container(
+    bytes: &[u8],
+    limits: IntegrityLimits,
+) -> Result<ImageContainerInfo, IntegrityError> {
+    if bytes.len() < 13 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
+        return Err(IntegrityError::corrupt("gif_missing_header"));
+    }
+    if bytes.len() > limits.max_encoded_bytes {
+        return Err(IntegrityError::resource("image_encoded_limit"));
+    }
+    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    if width == 0 || height == 0 {
+        return Err(IntegrityError::corrupt("gif_dimensions_invalid"));
+    }
+    let pixels = u64::from(width).saturating_mul(u64::from(height));
+    if pixels > limits.max_source_pixels {
+        return Err(IntegrityError::resource("image_pixel_limit"));
+    }
+    let estimated = pixels.saturating_mul(4).saturating_add(bytes.len() as u64);
+    if estimated > limits.max_decode_allocation {
+        return Err(IntegrityError::resource("image_allocation_limit"));
+    }
+    Ok(ImageContainerInfo {
+        format: ImageFormat::Gif,
+        width,
+        height,
+        progressive: false,
+        estimated_decode_bytes: estimated,
+    })
+}
+
+/// Probe `(width, height)` of an image file on disk (PNG, JPEG, WebP, or GIF)
+/// by reading bounded container headers without invoking a full pixel decoder.
+pub fn probe_image_dimensions_file(
+    path: &std::path::Path,
+) -> std::io::Result<(u32, u32)> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let meta_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    // Read up to 64 KiB first (covers PNG IHDR, GIF header, WebP header, and
+    // nearly all JPEG SOF markers). Fall back to full bounded file read only if
+    // a JPEG has >64 KiB EXIF/APP segments before SOF.
+    let mut head = Vec::with_capacity(meta_len.min(65_536) as usize);
+    file.by_ref().take(65_536).read_to_end(&mut head)?;
+    if let Some(dims) = probe_dimensions_fast(&head) {
+        return Ok(dims);
+    }
+    if meta_len > 65_536 && meta_len <= DEFAULT_MAX_ENCODED_BYTES as u64 {
+        file.take(DEFAULT_MAX_ENCODED_BYTES as u64 - 65_536)
+            .read_to_end(&mut head)?;
+        if let Some(dims) = probe_dimensions_fast(&head) {
+            return Ok(dims);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "unable to probe image dimensions",
+    ))
+}
+
+/// Fast zero-copy header dimension probe for PNG, JPEG, WebP, and GIF buffers
+/// (does not require the full file / IEND / EOI tail).
+pub fn probe_dimensions_fast(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") && &bytes[12..16] == b"IHDR" {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        return (w > 0 && h > 0).then_some((w, h));
+    }
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        match &bytes[12..16] {
+            b"VP8 " if bytes.len() >= 30 && bytes[23] == 0x9D && bytes[24] == 0x01 && bytes[25] == 0x2A => {
+                let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+                let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            b"VP8L" if bytes.len() >= 25 && bytes[20] == 0x2F => {
+                let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+                let w = (bits & 0x3FFF) + 1;
+                let h = ((bits >> 14) & 0x3FFF) + 1;
+                return Some((w, h));
+            }
+            b"VP8X" if bytes.len() >= 30 => {
+                let w = (u32::from(bytes[24]) | (u32::from(bytes[25]) << 8) | (u32::from(bytes[26]) << 16)) + 1;
+                let h = (u32::from(bytes[27]) | (u32::from(bytes[28]) << 8) | (u32::from(bytes[29]) << 16)) + 1;
+                return Some((w, h));
+            }
+            _ => return None,
+        }
+    }
+    if bytes.len() >= 4 && bytes.starts_with(&[0xFF, 0xD8]) {
+        let mut i = 2usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
+                continue;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+            );
+            if is_sof && seg_len >= 7 {
+                let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+                let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+                return (w > 0 && h > 0).then_some((w, h));
+            }
+            i += seg_len;
+        }
+    }
+    None
 }
 
 fn checked_product(values: &[u64]) -> Result<u64, IntegrityError> {

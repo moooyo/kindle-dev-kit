@@ -74,7 +74,10 @@ pub use grayscale::{
 #[cfg(feature = "jpeg-luma")]
 pub use jpeg::{JpegDecodeError, decode_jpeg_direct_luma, decode_jpeg_direct_luma_pooled};
 #[cfg(feature = "png-luma")]
-pub use png_luma::{PngDecodeError, decode_png_direct_luma_with_cancel};
+pub use png_luma::{
+    PngDecodeError, decode_png_any_luma_with_cancel, decode_png_direct_luma_with_cancel,
+};
+pub use integrity::{probe_dimensions_fast, probe_image_dimensions_file};
 #[cfg(feature = "turbo-jpeg")]
 pub use turbo_jpeg::{
     TurboJpegError, decode_jpeg_turbo_gray_scaled, decode_jpeg_turbo_gray_scaled_into,
