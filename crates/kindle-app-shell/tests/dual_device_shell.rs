@@ -4,13 +4,19 @@
 use std::sync::Arc;
 
 use kindle_app_shell::{
-    AccountSummaryCard, ConfirmDialogModel, PopoverOverlayModel, QrActionButton, QrActionCardModel,
-    SettingsRow, SettingsSection, ShellHeader, ShellNavTab, ShellPageBar, SleepCoverModel,
-    qr_box_side, render_account_summary_card, render_confirm_dialog, render_empty_block,
-    render_popover_overlay, render_qr_action_card, render_settings_sections, render_shell_frame,
-    render_sleep_cover, render_waiting_overlay,
+    AccountSummaryCard, ConfirmDialogModel, DetailChapterItem, DetailHeroModel, ManagedListItem,
+    PopoverOverlayModel, QrActionButton, QrActionCardModel, SearchBarModel, SettingsRow,
+    SettingsSection, ShelfCardItem, ShelfListItem, ShellHeader, ShellNavTab, ShellPageBar,
+    SleepCoverModel, SnippetJumpItem, TransferQueueItem, clamp_chip_label, qr_box_side,
+    render_account_summary_card, render_chapter_list, render_confirm_dialog, render_cover_grid,
+    render_empty_block, render_episode_grid, render_filter_chip_bar, render_keyword_chips,
+    render_managed_list, render_popover_overlay, render_qr_action_card, render_search_bar,
+    render_search_results, render_settings_sections, render_shell_frame, render_shelf_list,
+    render_sleep_cover, render_snippet_list, render_transfer_queue, render_waiting_overlay,
+    render_work_detail_hero, shelf_grid_dims,
 };
 use kindle_eink_ui::icons::IconId;
+use kindle_eink_ui::text_input::TextInputState;
 use kindle_eink_ui::types::{Gray, GrayImageRef, RefreshIntent, SurfaceClass};
 use kindle_eink_ui::widgets::PopoverItem;
 use kindle_eink_ui::{
@@ -41,6 +47,11 @@ enum ShellScene {
     Popover,
     SleepCover,
     WaitingAndEmpty,
+    ShelfGridAndFilters,
+    ShelfList,
+    DetailChaptersAndEpisodes,
+    SearchAndChips,
+    TransferManagedAndSnippets,
 }
 
 struct ShellTestApp {
@@ -317,6 +328,206 @@ impl EinkApp for ShellTestApp {
                     },
                 );
             }
+            ShellScene::ShelfGridAndFilters => {
+                let (cols, _) = shelf_grid_dims(ui.theme());
+                render_shell_frame(
+                    ui,
+                    Some(ShellHeader {
+                        title: "Shelf",
+                        left: Some((IconId::Search, ShellTestAction::Tab(1))),
+                        right: Some((IconId::More, ShellTestAction::Cancel)),
+                    }),
+                    Some((&tabs, 0)),
+                    None,
+                    None,
+                    |ui| {
+                        render_filter_chip_bar(
+                            ui,
+                            &[
+                                ("All", true, ShellTestAction::Tab(0)),
+                                ("Reading", false, ShellTestAction::Tab(1)),
+                            ],
+                            Some(("Sort: Recent", Some(ShellTestAction::Cancel))),
+                        );
+                        let cards = [
+                            ShelfCardItem {
+                                title: "Book One",
+                                subtitle: Some("Author A"),
+                                meta: Some("42%"),
+                                cover: Some(self.qr.clone()),
+                                action: ShellTestAction::Tab(0),
+                            },
+                            ShelfCardItem {
+                                title: "Book Two",
+                                subtitle: Some("Author B"),
+                                meta: Some("Unread"),
+                                cover: None,
+                                action: ShellTestAction::Tab(1),
+                            },
+                        ];
+                        render_cover_grid(ui, cols, &cards);
+                    },
+                );
+            }
+            ShellScene::ShelfList => {
+                render_shell_frame(
+                    ui,
+                    Some(ShellHeader {
+                        title: "Shelf List",
+                        left: None,
+                        right: None,
+                    }),
+                    Some((&tabs, 0)),
+                    None,
+                    None,
+                    |ui| {
+                        let rows = [ShelfListItem {
+                            title: "Novel Title",
+                            subtitle: "Author · 12 / 120 ch",
+                            badge: Some("10%"),
+                            action: ShellTestAction::Tab(0),
+                        }];
+                        render_shelf_list(ui, &rows);
+                    },
+                );
+            }
+            ShellScene::DetailChaptersAndEpisodes => {
+                render_shell_frame(
+                    ui,
+                    Some(ShellHeader {
+                        title: "Work Detail",
+                        left: Some((IconId::Back, ShellTestAction::Cancel)),
+                        right: None,
+                    }),
+                    None,
+                    None,
+                    None,
+                    |ui| {
+                        let btns = [QrActionButton {
+                            label: "Read",
+                            icon: Some(IconId::Book),
+                            primary: true,
+                            enabled: true,
+                            action: Some(ShellTestAction::Confirm),
+                        }];
+                        render_work_detail_hero(
+                            ui,
+                            DetailHeroModel {
+                                title: "Epic Chronicle",
+                                author: Some("Author Name"),
+                                status: Some("Ongoing · 120 ch"),
+                                synopsis: Some("A short monochrome synopsis."),
+                                cover: Some(self.qr.clone()),
+                                buttons: &btns,
+                            },
+                        );
+                        let chapters = [
+                            DetailChapterItem {
+                                title: "Chapter 1",
+                                meta: Some("Free"),
+                                active: true,
+                                locked: false,
+                                checked: true,
+                                action: ShellTestAction::Tab(0),
+                            },
+                            DetailChapterItem {
+                                title: "Chapter 2",
+                                meta: Some("Locked"),
+                                active: false,
+                                locked: true,
+                                checked: false,
+                                action: ShellTestAction::Tab(1),
+                            },
+                        ];
+                        render_chapter_list(ui, &chapters);
+                        render_episode_grid(ui, 3, &chapters);
+                    },
+                );
+            }
+            ShellScene::SearchAndChips => {
+                let input = TextInputState::new("Search books");
+                render_shell_frame(
+                    ui,
+                    Some(ShellHeader {
+                        title: "Search",
+                        left: Some((IconId::Back, ShellTestAction::Cancel)),
+                        right: None,
+                    }),
+                    None,
+                    None,
+                    None,
+                    |ui| {
+                        render_search_bar(
+                            ui,
+                            SearchBarModel {
+                                state: &input,
+                                composition: None,
+                                submit_label: "Search",
+                                submit_enabled: true,
+                                on_focus: ShellTestAction::Tab(0),
+                                on_clear: Some(ShellTestAction::Cancel),
+                                on_submit: ShellTestAction::Confirm,
+                            },
+                        );
+                        render_keyword_chips(
+                            ui,
+                            "Recent",
+                            Some(("Clear", ShellTestAction::ClearCache)),
+                            &[("Kindle", ShellTestAction::Tab(0))],
+                        );
+                        let res = [ShelfListItem {
+                            title: "Matched Title",
+                            subtitle: "Author · 3 sources",
+                            badge: Some("3"),
+                            action: ShellTestAction::Confirm,
+                        }];
+                        render_search_results(ui, &res);
+                    },
+                );
+            }
+            ShellScene::TransferManagedAndSnippets => {
+                render_shell_frame(
+                    ui,
+                    Some(ShellHeader {
+                        title: "Lists",
+                        left: None,
+                        right: None,
+                    }),
+                    Some((&tabs, 2)),
+                    None,
+                    None,
+                    |ui| {
+                        let q = [TransferQueueItem {
+                            title: "Comic Vol. 1",
+                            detail: "Ep 1 · 12/24 · Downloading",
+                            progress_pct: Some(50),
+                            primary_btn: Some(QrActionButton {
+                                label: "Pause",
+                                icon: None,
+                                primary: false,
+                                enabled: true,
+                                action: Some(ShellTestAction::Cancel),
+                            }),
+                            trailing_icon: Some((IconId::Close, ShellTestAction::ClearCache)),
+                        }];
+                        render_transfer_queue(ui, &q);
+                        let managed = [ManagedListItem {
+                            title: "Source Alpha",
+                            subtitle: Some("https://example.com"),
+                            enabled: true,
+                            on_toggle: ShellTestAction::ToggleDark,
+                        }];
+                        render_managed_list(ui, &managed);
+                        let snippets = [SnippetJumpItem {
+                            heading: "Book Title · Ch. 3",
+                            meta: Some("Today"),
+                            excerpt: "Highlighted excerpt text shown in list.",
+                            on_tap: ShellTestAction::Confirm,
+                        }];
+                        render_snippet_list(ui, &snippets);
+                    },
+                );
+            }
         }
     }
 }
@@ -344,7 +555,15 @@ fn all_phase1_shell_scenes_render_cleanly_on_ks1_and_kpw6_light_and_dark() {
         ShellScene::Popover,
         ShellScene::SleepCover,
         ShellScene::WaitingAndEmpty,
+        ShellScene::ShelfGridAndFilters,
+        ShellScene::ShelfList,
+        ShellScene::DetailChaptersAndEpisodes,
+        ShellScene::SearchAndChips,
+        ShellScene::TransferManagedAndSnippets,
     ];
+
+    assert_eq!(clamp_chip_label("abcdef", 4), "abcd…");
+    assert_eq!(clamp_chip_label("abc", 4), "abc");
 
     for profile in profiles {
         for dark in [false, true] {
