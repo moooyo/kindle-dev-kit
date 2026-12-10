@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 
 use kindle_book_kit::{FlushReason, ProgressFlushPolicy};
 use kindle_eink_ui::input::Gesture;
+use kindle_eink_ui::runtime::AppContext;
 use kindle_eink_ui::types::RefreshIntent;
 use kindle_hw::gestures::{
     ReadingDirection, TapAction, TapZonePreset, resolve_swipe_turn, resolve_tap_zone,
 };
 use kindle_hw::refresh::SwipeDirection;
+use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
 
 use crate::control::{
     BookmarkEntry, ControlProfile, ReaderAction, ReaderControlPanel, ReaderMode, ReaderPanelTab,
@@ -89,6 +91,56 @@ pub enum NavigationRequest {
     ScrubToPercent(u8),
 }
 
+/// Typed diff of display/hardware preferences mutated during a single
+/// [`ReaderController::apply_action`] call so host apps no longer need
+/// hand-written `prev_*` snapshots or per-action hardware intercepts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DisplaySettingsDelta {
+    pub dark_mode: Option<bool>,
+    pub frontlight_brightness: Option<u8>,
+    pub frontlight_warmth: Option<u8>,
+    pub refresh_preset: Option<RefreshPreset>,
+    pub full_refresh_every: Option<u32>,
+    pub full_refresh_requested: bool,
+}
+
+impl DisplaySettingsDelta {
+    pub const fn is_empty(&self) -> bool {
+        self.dark_mode.is_none()
+            && self.frontlight_brightness.is_none()
+            && self.frontlight_warmth.is_none()
+            && self.refresh_preset.is_none()
+            && self.full_refresh_every.is_none()
+            && !self.full_refresh_requested
+    }
+
+    pub const fn any_frontlight(&self) -> bool {
+        self.frontlight_brightness.is_some() || self.frontlight_warmth.is_some()
+    }
+
+    pub const fn any_refresh_policy(&self) -> bool {
+        self.refresh_preset.is_some() || self.full_refresh_every.is_some()
+    }
+
+    /// Push all hardware-level changes (`dark_mode`, frontlight, refresh policy)
+    /// to an [`AppContext`] in one unified call.
+    pub fn apply_to_context<A>(
+        &self,
+        ctx: &mut AppContext<A>,
+        build_refresh_policy: impl FnOnce() -> RefreshPolicyConfig,
+    ) {
+        if let Some(dark) = self.dark_mode {
+            ctx.set_dark_mode(dark);
+        }
+        if self.any_frontlight() {
+            ctx.set_frontlight(self.frontlight_brightness, self.frontlight_warmth);
+        }
+        if self.any_refresh_policy() {
+            ctx.set_refresh_policy(build_refresh_policy());
+        }
+    }
+}
+
 /// Outcome returned by [`ReaderController::apply_action`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReaderEventResult {
@@ -98,6 +150,9 @@ pub struct ReaderEventResult {
     pub layout_invalidated: bool,
     pub navigation: Option<NavigationRequest>,
     pub extension_triggered: Option<String>,
+    pub display_delta: DisplaySettingsDelta,
+    pub page_changed: bool,
+    pub comic_zoom_reset: bool,
 }
 
 impl Default for ReaderEventResult {
@@ -109,6 +164,9 @@ impl Default for ReaderEventResult {
             layout_invalidated: false,
             navigation: None,
             extension_triggered: None,
+            display_delta: DisplaySettingsDelta::default(),
+            page_changed: false,
+            comic_zoom_reset: false,
         }
     }
 }
@@ -458,6 +516,13 @@ impl ReaderController {
         scene: Option<&PageScene>,
         now: Instant,
     ) -> ReaderEventResult {
+        let before_display = self.panel.display;
+        let before_page = self.page_index;
+        let is_full_refresh = matches!(action, ReaderAction::TriggerFullRefresh);
+        let is_zoom_reset = matches!(
+            action,
+            ReaderAction::ResetComicZoom | ReaderAction::LightboxResetZoom
+        );
         let mut res = ReaderEventResult {
             handled: true,
             ..ReaderEventResult::default()
@@ -851,6 +916,26 @@ impl ReaderController {
                 res.refresh_intent = RefreshIntent::UiNormal;
             }
         }
+
+        let after_display = self.panel.display;
+        res.display_delta = DisplaySettingsDelta {
+            dark_mode: (after_display.dark_mode != before_display.dark_mode)
+                .then_some(after_display.dark_mode),
+            frontlight_brightness: (after_display.frontlight_brightness
+                != before_display.frontlight_brightness)
+                .then_some(after_display.frontlight_brightness),
+            frontlight_warmth: (after_display.frontlight_warmth
+                != before_display.frontlight_warmth)
+                .then_some(after_display.frontlight_warmth),
+            refresh_preset: (after_display.refresh_preset != before_display.refresh_preset)
+                .then_some(after_display.refresh_preset),
+            full_refresh_every: (after_display.full_refresh_every
+                != before_display.full_refresh_every)
+                .then_some(after_display.full_refresh_every),
+            full_refresh_requested: is_full_refresh,
+        };
+        res.page_changed = self.page_index != before_page;
+        res.comic_zoom_reset = is_zoom_reset;
 
         res
     }

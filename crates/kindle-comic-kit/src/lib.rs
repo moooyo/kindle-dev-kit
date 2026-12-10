@@ -13,10 +13,17 @@
 //!   `LeftToRight`, `VerticalStrip`, `DoubleSpread`, `PanelSplit`),
 //!   `ZoomPanState`, and consistent tap-vs-swipe `ReaderTurnIntent` mapping.
 
+pub mod engine;
 pub mod prefetch;
 pub mod render;
 pub mod thumbs;
 pub mod viewport;
+
+pub use engine::{
+    ComicViewportFrame, ComicViewportOutcome, MAX_VERTICAL_STRIP_WINDOW_TILES,
+    compose_comic_viewport, compute_vertical_strip_height, pack_prepared_page_to_fb,
+    split_wide_spread_pair_to_fb,
+};
 
 pub use prefetch::{
     ComicPageDecoder, ComicPrefetchPipeline, DecodedGrayPage, KPW6_RAM_BUDGET_BYTES,

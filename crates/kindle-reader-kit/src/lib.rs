@@ -26,7 +26,12 @@ pub use control::{
     TocItem,
 };
 pub use controller::{
-    InkAnchor, NavigationRequest, ReaderController, ReaderEventResult, ReflowableInkStore,
+    DisplaySettingsDelta, InkAnchor, NavigationRequest, ReaderController, ReaderEventResult,
+    ReflowableInkStore,
+};
+pub use kindle_comic_kit::engine::{
+    ComicViewportFrame, ComicViewportOutcome, compose_comic_viewport,
+    compute_vertical_strip_height, pack_prepared_page_to_fb, split_wide_spread_pair_to_fb,
 };
 pub use kindle_comic_kit::render::{
     ComicRenderOptions, pack_prepared_page_with_adjustments, pack_upright_buffer_to_fb,
@@ -652,5 +657,52 @@ mod tests {
             dirty < 0.35,
             "rotated landscape Scribe chrome toggle dirty ratio must stay compact, got {dirty:.4}"
         );
+    }
+
+    #[test]
+    fn apply_action_populates_display_delta_page_changed_and_zoom_reset() {
+        let now = Instant::now();
+        let mut ctrl = ReaderController::new(
+            "book-delta",
+            "Delta Book",
+            ControlProfile::Comic(ComicControlState::default()),
+            now,
+        );
+        ctrl.set_chapter_info(0, 2, "Ch 1", 0, 5);
+
+        let r_dark = ctrl.apply_action(ReaderAction::ToggleDarkMode, None, now);
+        assert_eq!(r_dark.display_delta.dark_mode, Some(true));
+        assert!(!r_dark.display_delta.is_empty());
+        assert!(!r_dark.page_changed);
+
+        let r_fl = ctrl.apply_action(ReaderAction::SetFrontlightPreset(18, 9), None, now);
+        assert_eq!(r_fl.display_delta.frontlight_brightness, Some(18));
+        assert_eq!(r_fl.display_delta.frontlight_warmth, Some(9));
+        assert!(r_fl.display_delta.any_frontlight());
+        assert!(!r_fl.display_delta.any_refresh_policy());
+
+        let r_ref = ctrl.apply_action(
+            ReaderAction::SetRefreshPreset(kindle_hw::refresh_policy::RefreshPreset::HighQuality),
+            None,
+            now,
+        );
+        assert_eq!(
+            r_ref.display_delta.refresh_preset,
+            Some(kindle_hw::refresh_policy::RefreshPreset::HighQuality)
+        );
+        assert!(r_ref.display_delta.any_refresh_policy());
+
+        let r_every = ctrl.apply_action(ReaderAction::SetFullRefreshEvery(12), None, now);
+        assert_eq!(r_every.display_delta.full_refresh_every, Some(12));
+
+        let r_flash = ctrl.apply_action(ReaderAction::TriggerFullRefresh, None, now);
+        assert!(r_flash.display_delta.full_refresh_requested);
+
+        let r_turn = ctrl.apply_action(ReaderAction::NextPage, None, now);
+        assert!(r_turn.page_changed);
+        assert!(r_turn.display_delta.is_empty());
+
+        let r_zoom = ctrl.apply_action(ReaderAction::ResetComicZoom, None, now);
+        assert!(r_zoom.comic_zoom_reset);
     }
 }
