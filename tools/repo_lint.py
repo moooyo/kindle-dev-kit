@@ -112,6 +112,10 @@ _LOCAL_KTHM_RE = re.compile(
 )
 _FRONTLIGHT_NAME_BUG_RE = re.compile(r"LightCapabilities::from_profile\([^)]*\.name\(\)")
 _LOCAL_INK_RASTER_RE = re.compile(r"\bfn\s+(?:rasterize_saved_strokes|rasterize_persisted_stroke)\b")
+_RAW_APP_SHELL_CALL_RE = re.compile(
+    r"(?<![A-Za-z0-9_:.])(?:kindle_eink_ui::(?:widgets::)?)?(bottom_nav|sleep_screen|popover_menu|toast)\s*\("
+)
+_LOCAL_CLAMP_CHIP_RE = re.compile(r"\bfn\s+clamp_chip_label\b")
 _SHARED_FONT_STAGE_RE = re.compile(r"\b(?:NotoSansSC|NotoSerifSC)\b")
 _FONT_STAGE_VERB_RE = re.compile(r"\b(?:gunzip|gzip\s+-d|zcat|cp|install|unzip)\b")
 
@@ -494,6 +498,7 @@ def check_app(app_root: Path) -> list[str]:
 
     # 1. Zero Slint / forbidden legacy dependencies + 2. No unused clap in [dependencies].
     clap_declared_in: list[Path] = []
+    uses_app_shell = False
     for manifest in manifests:
         rel = manifest.relative_to(root)
         sections = _parse_simple_toml(manifest.read_text(encoding="utf-8"))
@@ -507,6 +512,8 @@ def check_app(app_root: Path) -> list[str]:
                         errors.append(f"{rel}: [{sec_name}] forbidden legacy dependency {pkg!r}")
             if _is_runtime_dep_section(sec_name) and "clap" in deps:
                 clap_declared_in.append(manifest)
+            if _is_runtime_dep_section(sec_name) and "kindle-app-shell" in deps:
+                uses_app_shell = True
 
         # 7. Root release profile & hot-crate -O3 governance (when [profile.release] exists).
         if manifest == root / "Cargo.toml" and "profile.release" in sections:
@@ -602,6 +609,25 @@ def check_app(app_root: Path) -> list[str]:
                 f"{rel}: duplicated app-local EMR ink rasterizer detected "
                 "(use `kindle_eink_ui::stylus::replay_saved_strokes`)"
             )
+        if uses_app_shell:
+            if _LOCAL_CLAMP_CHIP_RE.search(stripped):
+                errors.append(
+                    f"{rel}: duplicated app-local `clamp_chip_label` detected "
+                    "(use `kindle_app_shell::clamp_chip_label`)"
+                )
+            for match in _RAW_APP_SHELL_CALL_RE.finditer(stripped):
+                # Ignore function declarations (e.g. `fn toast(...)`).
+                line_start = stripped.rfind("\n", 0, match.start()) + 1
+                prefix = stripped[line_start : match.start()]
+                if re.search(r"\bfn\s+$", prefix):
+                    continue
+                widget = match.group(1)
+                errors.append(
+                    f"{rel}: raw `{widget}(...)` call bypasses `kindle-app-shell` "
+                    "(use `kindle_app_shell::{render_shell_bottom_nav, render_sleep_cover, "
+                    "render_popover_overlay, render_toast_overlay, render_toast_overlay_at}`)"
+                )
+                break
 
     # 6. No raw >2 MiB fonts staged into per-app release ZIPs in scripts/build-kindle.sh.
     build_script = root / "scripts" / "build-kindle.sh"

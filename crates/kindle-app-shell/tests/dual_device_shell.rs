@@ -12,12 +12,12 @@ use kindle_app_shell::{
     render_empty_block, render_episode_grid, render_filter_chip_bar, render_keyword_chips,
     render_managed_list, render_popover_overlay, render_qr_action_card, render_search_bar,
     render_search_results, render_settings_sections, render_shell_frame, render_shelf_list,
-    render_sleep_cover, render_snippet_list, render_transfer_queue, render_waiting_overlay,
-    render_work_detail_hero, shelf_grid_dims,
+    render_sleep_cover, render_snippet_list, render_toast_overlay_at, render_transfer_queue,
+    render_waiting_overlay, render_work_detail_hero, shelf_grid_dims,
 };
 use kindle_eink_ui::icons::IconId;
 use kindle_eink_ui::text_input::TextInputState;
-use kindle_eink_ui::types::{Gray, GrayImageRef, RefreshIntent, SurfaceClass};
+use kindle_eink_ui::types::{Gray, GrayImageRef, PressStyle, RefreshIntent, SurfaceClass};
 use kindle_eink_ui::widgets::PopoverItem;
 use kindle_eink_ui::{
     AppContext, EinkApp, EinkRuntime, HeadlessBackend, Rotation, ThemeMetrics, Ui,
@@ -525,6 +525,12 @@ impl EinkApp for ShellTestApp {
                             on_tap: ShellTestAction::Confirm,
                         }];
                         render_snippet_list(ui, &snippets);
+                        render_toast_overlay_at(
+                            ui,
+                            Some("Dismissible toast"),
+                            88,
+                            Some((ShellTestAction::Cancel, PressStyle::InvertBinary)),
+                        );
                     },
                 );
             }

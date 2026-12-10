@@ -3,7 +3,7 @@
 
 use kindle_eink_ui::arena::Ui;
 use kindle_eink_ui::icons::IconId;
-use kindle_eink_ui::types::{Align, BoxStyle, Edges, Justify, LayoutStyle};
+use kindle_eink_ui::types::{Align, BoxStyle, Edges, Justify, LayoutStyle, PressStyle};
 use kindle_eink_ui::widgets::{
     bottom_nav, empty_state, page_bar_with_labels, page_header, toast, waiting_indicator,
 };
@@ -47,12 +47,14 @@ pub fn render_shell_bottom_nav<A: Clone>(
     bottom_nav(ui, &items, active_idx);
 }
 
-/// Render a centered, non-blocking inverted-binary toast banner floating above
-/// either the bottom navigation bar or the bottom screen margin.
-pub fn render_toast_overlay<A>(
+/// Render a centered, non-blocking inverted-binary toast banner floating at an
+/// explicit `bottom_pad` distance from the bottom edge, with an optional
+/// tap-to-dismiss action.
+pub fn render_toast_overlay_at<A>(
     ui: &mut Ui<'_, A>,
     message: Option<&str>,
-    above_bottom_nav: bool,
+    bottom_pad: u16,
+    on_dismiss: Option<(A, PressStyle)>,
 ) {
     let Some(msg) = message else {
         return;
@@ -61,20 +63,34 @@ pub fn render_toast_overlay<A>(
         return;
     }
     let t = *ui.theme();
-    let bottom_pad = if above_bottom_nav {
-        t.bottom_nav_height + t.gap_md
-    } else {
-        t.margin
-    };
     ui.vstack(
         LayoutStyle::fill()
             .with_padding(Edges::new(0, t.margin, bottom_pad, t.margin))
             .with_align(Align::Center)
             .with_justify(Justify::End),
         |ui| {
-            toast(ui, msg);
+            let banner = toast(ui, msg);
+            if let Some((action, press)) = on_dismiss {
+                ui.on_touch(banner, action, press);
+            }
         },
     );
+}
+
+/// Render a centered, non-blocking inverted-binary toast banner floating above
+/// either the bottom navigation bar or the bottom screen margin.
+pub fn render_toast_overlay<A>(
+    ui: &mut Ui<'_, A>,
+    message: Option<&str>,
+    above_bottom_nav: bool,
+) {
+    let t = *ui.theme();
+    let bottom_pad = if above_bottom_nav {
+        t.bottom_nav_height + t.gap_md
+    } else {
+        t.margin
+    };
+    render_toast_overlay_at(ui, message, bottom_pad, None);
 }
 
 /// Render a centered, strictly non-animated waiting card inside the active container.

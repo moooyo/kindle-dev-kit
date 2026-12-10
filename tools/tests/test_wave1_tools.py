@@ -150,6 +150,45 @@ class Wave1ToolsTests(unittest.TestCase):
             self.assertIn("kindle-eink-ui", joined)
             self.assertIn("kindle-app.toml", joined)
 
+    def test_repo_lint_enforces_app_shell_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "shell-app"
+            (app / "src").mkdir(parents=True)
+            (app / "src" / "main.rs").write_text(
+                "fn clamp_chip_label(s: &str, n: usize) -> String { s.to_owned() }\n"
+                "fn main() {\n"
+                "    kindle_hot_pages::record();\n"
+                "    bottom_nav(ui, &[], 0);\n"
+                "    toast(ui, \"hi\");\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (app / "Cargo.toml").write_text(
+                '[package]\nname = "shell-app"\nversion = "0.1.0"\n'
+                '[dependencies]\n'
+                'kindle-app-shell = { path = "../kdk/crates/kindle-app-shell" }\n'
+                '[profile.release]\n'
+                'lto = "fat"\n'
+                'codegen-units = 1\n'
+                'panic = "abort"\n',
+                encoding="utf-8",
+            )
+            errs = repo_lint.check_app(app)
+            joined = "\n".join(errs)
+            self.assertIn("clamp_chip_label", joined)
+            self.assertIn("bypasses `kindle-app-shell`", joined)
+
+            # Once migrated onto kindle-app-shell helpers, check_app passes cleanly.
+            (app / "src" / "main.rs").write_text(
+                "fn main() {\n"
+                "    kindle_hot_pages::record();\n"
+                "    kindle_app_shell::render_shell_bottom_nav(ui, &[], 0);\n"
+                "    kindle_app_shell::render_toast_overlay(ui, Some(\"hi\"), true);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(repo_lint.check_app(app), [])
+
     def test_sync_apps_reports_missing_repo_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rows = sync_apps.audit_apps(

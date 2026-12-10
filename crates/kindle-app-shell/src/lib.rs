@@ -20,7 +20,7 @@ pub mod sleep;
 pub use account_card::{AccountSummaryCard, render_account_summary_card};
 pub use chrome::{
     ShellHeader, ShellNavTab, ShellPageBar, render_empty_block, render_shell_bottom_nav,
-    render_shell_frame, render_toast_overlay, render_waiting_overlay,
+    render_shell_frame, render_toast_overlay, render_toast_overlay_at, render_waiting_overlay,
 };
 pub use detail::{
     DetailChapterItem, DetailHeroModel, render_chapter_list, render_episode_grid,
