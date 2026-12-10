@@ -21,25 +21,17 @@ use std::{
 };
 
 pub mod bootstrap;
-pub mod budget;
 pub mod build_support;
 pub mod otf;
 pub mod shared_store;
-pub mod two_stage;
 
 pub use bootstrap::{FontBootstrap, FontFaceRole, FontFaceSpec};
-pub use budget::{
-    FontBudget, FontBudgetError, FontLimitError, FontLimits, FontUsage, MAX_FAMILY_BYTES,
-    MAX_VARIATION_AXES, font_inventory, read_font_payload,
-};
 pub use otf::{OtfError, extract_otf_cmap_ranges, repack_otf_for_fast_startup, sfnt_table_checksum};
 pub use shared_store::{
-    ASSETS_SUBDIR, CERTS_SUBDIR, DEFAULT_CA_BUNDLE_PATH, DEFAULT_MIN_FREE_BYTES,
-    DEFAULT_SHARED_ROOT, FONTS_SUBDIR, MIN_FULL_CJK_FONT_BYTES, MmapSharedAsset,
-    STARTUP_SUBSET_SANS_STEM, SharedAssetEntry, SharedAssetStatus, SharedAssetStore,
-    content_hash64, format_hash16,
+    ASSETS_SUBDIR, DEFAULT_MIN_FREE_BYTES, DEFAULT_SHARED_ROOT, FONTS_SUBDIR,
+    MIN_FULL_CJK_FONT_BYTES, MmapSharedAsset, STARTUP_SUBSET_SANS_STEM, SharedAssetEntry,
+    SharedAssetStatus, SharedAssetStore, content_hash64, format_hash16,
 };
-pub use two_stage::{Stage1Selection, TwoStageFontPlan, TwoStageFontSet, select_stage1_sans};
 
 /// Unified immutable font payload handle usable for both embedded static slices
 /// (`.rodata.startup_hot` / `.rodata.cold_deferred`) and read-only `mmap` files.

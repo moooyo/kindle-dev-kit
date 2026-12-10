@@ -43,12 +43,6 @@ pub const MIN_FULL_CJK_FONT_BYTES: u64 = 256 * 1024;
 /// Default subdirectory for shared non-font assets (`<root>/assets`).
 pub const ASSETS_SUBDIR: &str = "assets";
 
-/// Default subdirectory for shared TLS CA certificate bundles (`<root>/certs`).
-pub const CERTS_SUBDIR: &str = "certs";
-
-/// Canonical path to the shared TLS CA bundle on Kindle.
-pub const DEFAULT_CA_BUNDLE_PATH: &str = "/var/local/kindle-shared/certs/ca-bundle.pem";
-
 /// Snapshot of which shared Kindle assets are currently present on disk.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SharedAssetStatus {
@@ -56,7 +50,6 @@ pub struct SharedAssetStatus {
     pub has_full_sans: bool,
     pub has_full_serif: bool,
     pub has_pinyin_dict: bool,
-    pub has_ca_bundle: bool,
 }
 
 impl SharedAssetStatus {
@@ -92,15 +85,11 @@ impl SharedAssetStatus {
             || fs::symlink_metadata(root.join("pinyin/dictionary.tsv"))
                 .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
                 .unwrap_or(false);
-        let has_ca_bundle = fs::symlink_metadata(root.join("certs/ca-bundle.pem"))
-            .map(|m| !m.file_type().is_symlink() && m.is_file() && m.len() > 0)
-            .unwrap_or(false);
         Self {
             has_manifest,
             has_full_sans,
             has_full_serif,
             has_pinyin_dict,
-            has_ca_bundle,
         }
     }
 

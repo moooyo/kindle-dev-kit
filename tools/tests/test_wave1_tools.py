@@ -126,25 +126,6 @@ class Wave1ToolsTests(unittest.TestCase):
                     root, TOOLS_DIR.parent, profile="release-fast", byte_verified=True
                 )
 
-    def test_build_shared_assets_supports_ca_bundle(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            ca = root / "ca-bundle.pem"
-            ca.write_text("-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n", encoding="utf-8")
-            out = root / "shared.tar.gz"
-            manifest = build_shared_assets.build_shared_asset_bundle(
-                out,
-                ca_bundle=ca,
-                version="1.1.0",
-            )
-            self.assertEqual(manifest["version"], "1.1.0")
-            relpaths = [a["relpath"] for a in manifest["assets"]]  # type: ignore[index]
-            self.assertIn("certs/ca-bundle.pem", relpaths)
-            with tarfile.open(out, "r:gz") as tf:
-                names = tf.getnames()
-                self.assertIn("certs/ca-bundle.pem", names)
-                self.assertIn("manifest.json", names)
-
     def test_repo_lint_enforces_wave1_profile_and_forbidden_deps(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             app = Path(tmp) / "bad-app"

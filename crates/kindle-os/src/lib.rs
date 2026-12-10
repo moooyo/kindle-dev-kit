@@ -5,7 +5,6 @@ pub mod child_pool;
 pub mod frontlight;
 pub mod gestures;
 pub mod input_discovery;
-pub mod power;
 pub mod powerd;
 pub mod powerd_props;
 pub mod system;

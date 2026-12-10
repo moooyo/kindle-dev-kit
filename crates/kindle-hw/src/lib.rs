@@ -9,8 +9,7 @@ pub use kindle_epdc::{
 };
 pub use kindle_ipc::{kipc_wire, supervisor_protocol, supervisor_sock, wake_pipe};
 pub use kindle_os::{
-    child_pool, frontlight, gestures, input_discovery, power, powerd, powerd_props, system,
-    wake_guard,
+    child_pool, frontlight, gestures, input_discovery, powerd, powerd_props, system, wake_guard,
 };
 pub use kindle_storage::{
     archive_guard, disk_cache, memory_governor, sqlite_pragma, storage_io, weighted_lru,

@@ -23,8 +23,6 @@
 //! - FAT32 2-second mtime quantization tolerance when comparing timestamps
 //!   originating from `/mnt/us` (`fuse.fsp` / FAT32) against ext3 cache mirrors.
 
-pub mod app_cache;
-
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},

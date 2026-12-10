@@ -9,7 +9,7 @@ This document defines the multi-wave technical overhaul spanning `kindle-dev-kit
 1. **Five Independent Repositories, Four Independent Releases, One Shared Submodule**
    - `weread`, `legado-kindle`, `bilicomics`, and `aidokuForKindle` remain independent Git repositories and ship independent release ELFs and installation packages.
    - All shared platform runtimes, daemons, UI/rendering/layout/imaging engines, unified reader components, build/packaging/lint tooling, and shared assets live in the single shared submodule `third_party/kindle-dev-kit`.
-   - Any single app must install and run standalone; when multiple apps are installed on the same Kindle, they may reuse read-only static assets under `/var/local/kindle-shared` (fonts, binary IME dictionary, CA bundle) with zero shared runtime daemons.
+   - Any single app must install and run standalone; when multiple apps are installed on the same Kindle, they may reuse read-only static assets under `/var/local/kindle-shared` (fonts and binary IME dictionary) with zero shared runtime daemons.
 
 2. **Zero Legacy Compatibility Burden**
    - Because the suite is pre-release, caches, IPC frames, directory layouts, manifests, and dead historical code are redesigned cleanly without backward-compatibility shims.
@@ -59,7 +59,7 @@ This document defines the multi-wave technical overhaul spanning `kindle-dev-kit
 |  - KindleAppRunner: CLI, fonts/IME, panic/log bridge, preview, benchmarks   |
 |  - Per-app static C11 launcher/supervisor: D-Bus/Upstart/power/USB/fb       |
 |  - EPDC pipeline: UPDATE_SUBMISSION fence, direct scanout, EMR A2 fast path |
-|  - Zero-copy assets: dict.kime (mmap trie), ext3 mmap glyph cache, CA cert  |
+|  - Zero-copy assets: dict.kime (mmap trie), ext3 mmap glyph cache          |
 |  - Unified build/package/launcher/lint + QEMU/golden/soak verification      |
 +-----------------------------------------------------------------------------+
 ```
@@ -122,7 +122,7 @@ Waves are designed for incremental delivery and high parallelism. **Wave 2 and W
 **Execution order:** Build declarative infrastructure & test harnesses in `kindle-dev-kit`, then migrate all 4 app repos in parallel.
 
 - **Declarative App Manifest & Unified Build/Package/Launcher:** Provide unified `tools/build_app.py`, `tools/package_app.py`, and one parameterized C launcher (`kindle-launcher`) inside `kindle-dev-kit`. Each app repo keeps only a concise declarative `kindle-app.toml` (app ID, metadata, KUAL/KPM fields, Cargo features) and deletes its custom `build-kindle.sh`, `launch.sh`, and `*_launcher.c`.
-- **Shared `KindleAppRunner` & Independent ELF Slimming:** Extract duplicated CLI parsing, runtime setup, font/IME discovery, hot-page recording, and `--bench-perf` harnesses into `kindle-dev-kit`. Slim each independent ARMv7 ELF by **30–40%** by dropping the `image` crate in favor of `kindle-imaging` direct-luma decoders, eliminating dual JPEG and triple Deflate stacks, externalizing `webpki-roots` (~300 KB/app) to `/var/local/kindle-shared/certs/ca-bundle.pem`, and removing unnecessary multi-thread Tokio instances.
+- **Shared `KindleAppRunner` & Independent ELF Slimming:** Extract duplicated CLI parsing, runtime setup, font/IME discovery, hot-page recording, and `--bench-perf` harnesses into `kindle-dev-kit`. Slim each independent ARMv7 ELF by **30–40%** by dropping the `image` crate in favor of `kindle-imaging` direct-luma decoders, eliminating dual JPEG and triple Deflate stacks, and removing unnecessary multi-thread Tokio instances (each app keeps its own bundled TLS roots for standalone reliability).
 - **Cross-Repo Dependency & Submodule Governance:** Maintain a canonical `Cargo.lock` in `kindle-dev-kit`, extend [tools/repo_lint.py](../tools/repo_lint.py) `--check-app` to detect version drift, forbidden/duplicate dependencies, and missing `-O3` overrides on hot crates, and add `tools/sync_apps.py` to audit and bump the submodule across sibling repos deterministically.
 - **Versioned Shared Assets & Capability Probing:** Add a schema-versioned `/var/local/kindle-shared/manifest.json` checked at app startup with clear in-app degraded-mode notices if full CJK fonts or IME dictionaries are absent. Replace static exact-firmware allowlist lockouts with runtime `/dev/fb0` and D-Bus capability probes so Kindle OS updates do not brick installed apps.
 - **Close Testing & Preview Gaps:**
@@ -214,7 +214,7 @@ All four app repos execute **fully in parallel**, deleting ~3,500+ LOC of duplic
 ### Wave 5: Full-Matrix Verification & Official Independent Release Delivery
 
 - Run the full `test-env` verification matrix across all 5 repositories (Rust, C, Python, ARMv7 Fat-LTO cross-builds, QEMU-arm NEON, KSC+KPW6 golden regression, and 500-turn / 100-sleep soak tests).
-- Merge and push `main` in dependency order (`kindle-dev-kit` -> 4 apps), then build 4 independent official Fat-LTO release bundles plus the updated `/var/local/kindle-shared` read-only asset pack (`dict.kime`, full Noto fonts, CA bundle, `manifest.json`).
+- Merge and push `main` in dependency order (`kindle-dev-kit` -> 4 apps), then build 4 independent official Fat-LTO release bundles plus the updated `/var/local/kindle-shared` read-only asset pack (`dict.kime`, full Noto fonts, `manifest.json`).
 - Acquire the physical Kindle exclusive lock, deploy shared assets and all 4 official bundles to physical Kindle Scribe (preserving `/mnt/us/*/data`), verify end-to-end online/offline flows, record final first-screen and page-turn performance metrics, clean temporary artifacts, and release the lock.
 
 ---
