@@ -20,9 +20,9 @@ pub mod thumbs;
 pub mod viewport;
 
 pub use engine::{
-    ComicViewportFrame, ComicViewportOutcome, MAX_VERTICAL_STRIP_WINDOW_TILES,
-    compose_comic_viewport, compute_vertical_strip_height, pack_prepared_page_to_fb,
-    split_wide_spread_pair_to_fb,
+    ComicViewportFrame, ComicViewportOptions, ComicViewportOutcome,
+    MAX_VERTICAL_STRIP_WINDOW_TILES, compose_comic_viewport, compute_vertical_strip_height,
+    pack_prepared_page_to_fb, split_wide_spread_pair_to_fb,
 };
 
 pub use prefetch::{

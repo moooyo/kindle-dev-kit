@@ -30,6 +30,21 @@ use crate::viewport::{ComicReaderController, ReadingMode, SpreadPair};
 /// Maximum adjacent webtoon tiles stitched into a single vertical-strip window.
 pub const MAX_VERTICAL_STRIP_WINDOW_TILES: usize = 3;
 
+/// Mode-independent rendering configuration for [`compose_comic_viewport`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ComicViewportOptions {
+    /// Post-processing & framebuffer render options (dark mode, contrast,
+    /// sharpen, spatial dither, spread gutter, fit mode).
+    pub render: ComicRenderOptions,
+    /// True when the host's prefetch pipeline already baked contrast, sharpen,
+    /// dither, and dark mode into `PreparedComicPage.image`, so single-page
+    /// mode can adopt `prepared.image` directly without double-applying them.
+    pub prepared_includes_adjustments: bool,
+    /// When true in single-page RTL/LTR mode, wide landscape spreads are split
+    /// to their first portrait half in reading order.
+    pub split_wide_single: bool,
+}
+
 /// Rendered comic viewport frame returned by [`compose_comic_viewport`].
 #[derive(Clone, Debug)]
 pub struct ComicViewportFrame {
@@ -111,7 +126,8 @@ pub fn split_wide_spread_pair_to_fb(
 
 /// Pack a [`PreparedComicPage`] into a framebuffer-ready [`GrayImageRef`],
 /// returning `prepared.image` verbatim (zero-copy direct scanout) when its
-/// pre-encoded spec already matches `fb_spec` and `dark_mode` is disabled.
+/// pre-encoded spec already matches `fb_spec` (`ComicPrefetchPipeline` bakes
+/// `dark_mode` and `dither` during prefetch).
 pub fn pack_prepared_page_to_fb(
     prepared: &PreparedComicPage,
     fb_spec: FrameRenderSpec,
@@ -123,8 +139,9 @@ pub fn pack_prepared_page_to_fb(
             && s.height == fb_spec.height
             && s.rotation == fb_spec.rotation
             && s.invert == fb_spec.invert
-    });
-    if !dark_mode && matches_spec {
+    }) && prepared.image.width == fb_spec.width
+        && prepared.image.height == fb_spec.height;
+    if matches_spec {
         let mut img = prepared.image.clone();
         img.generation = generation;
         return img;
@@ -166,7 +183,7 @@ pub fn compose_comic_viewport<FP, FS>(
     total_pages: usize,
     rtl: bool,
     fb_spec: FrameRenderSpec,
-    options: ComicRenderOptions,
+    viewport_opts: ComicViewportOptions,
     generation: u64,
     mut load_prepared: FP,
     mut load_strip_tile: FS,
@@ -178,6 +195,7 @@ where
     if total_pages == 0 || page_index >= total_pages {
         return ComicViewportOutcome::Pending;
     }
+    let options = viewport_opts.render;
 
     // 1. Zoomed viewport takes precedence when zoom > 1.0.
     if ctrl.zoom_pan.is_zoomed() {
@@ -202,7 +220,7 @@ where
                 used_direct_prepared: false,
             });
         }
-        return finish_single_prepared(prepared, fb_spec, options, generation);
+        return finish_single_prepared(prepared, fb_spec, viewport_opts, generation);
     }
 
     // 2. Mode-specific composition.
@@ -214,7 +232,7 @@ where
                         let Some(prepared) = load_prepared(single_idx) else {
                             return ComicViewportOutcome::Pending;
                         };
-                        return finish_single_prepared(prepared, fb_spec, options, generation);
+                        return finish_single_prepared(prepared, fb_spec, viewport_opts, generation);
                     }
                     SpreadPair::Pair {
                         left,
@@ -248,14 +266,14 @@ where
                                 used_direct_prepared: false,
                             });
                         }
-                        return finish_single_prepared(p1, fb_spec, options, generation);
+                        return finish_single_prepared(p1, fb_spec, viewport_opts, generation);
                     }
                 }
             }
             let Some(prepared) = load_prepared(page_index) else {
                 return ComicViewportOutcome::Pending;
             };
-            finish_single_prepared(prepared, fb_spec, options, generation)
+            finish_single_prepared(prepared, fb_spec, viewport_opts, generation)
         }
         ReadingMode::VerticalStrip => {
             let (cw, ch) = upright_canvas_size(fb_spec);
@@ -288,7 +306,7 @@ where
             let Some(prepared) = load_prepared(page_index) else {
                 return ComicViewportOutcome::Pending;
             };
-            finish_single_prepared(prepared, fb_spec, options, generation)
+            finish_single_prepared(prepared, fb_spec, viewport_opts, generation)
         }
         ReadingMode::PanelSplit => {
             let Some(prepared) = load_prepared(page_index) else {
@@ -321,13 +339,32 @@ where
                     });
                 }
             }
-            finish_single_prepared(prepared, fb_spec, options, generation)
+            finish_single_prepared(prepared, fb_spec, viewport_opts, generation)
         }
         ReadingMode::RightToLeft | ReadingMode::LeftToRight => {
             let Some(prepared) = load_prepared(page_index) else {
                 return ComicViewportOutcome::Pending;
             };
-            finish_single_prepared(prepared, fb_spec, options, generation)
+            if viewport_opts.split_wide_single
+                && let Some(gray) = prepared.canonical_gray.as_deref()
+                && let Some([first_half, _]) = split_wide_spread_pair_to_fb(
+                    gray,
+                    prepared.display_width,
+                    prepared.display_height,
+                    rtl,
+                    fb_spec,
+                    options,
+                    generation,
+                )
+            {
+                return ComicViewportOutcome::Ready(ComicViewportFrame {
+                    image: first_half,
+                    prepared: Some(prepared),
+                    vertical_strip_total_height: None,
+                    used_direct_prepared: false,
+                });
+            }
+            finish_single_prepared(prepared, fb_spec, viewport_opts, generation)
         }
     }
 }
@@ -335,17 +372,20 @@ where
 fn finish_single_prepared(
     prepared: Arc<PreparedComicPage>,
     fb_spec: FrameRenderSpec,
-    options: ComicRenderOptions,
+    viewport_opts: ComicViewportOptions,
     generation: u64,
 ) -> ComicViewportOutcome {
-    let needs_post = options.contrast != 0 || (options.sharpen.is_finite() && options.sharpen > 0.05);
+    let options = viewport_opts.render;
+    let needs_post = !viewport_opts.prepared_includes_adjustments
+        && (options.contrast != 0 || (options.sharpen.is_finite() && options.sharpen > 0.05));
     let matches_spec = prepared.image.preencoded_spec.is_some_and(|s| {
         s.width == fb_spec.width
             && s.height == fb_spec.height
             && s.rotation == fb_spec.rotation
             && s.invert == fb_spec.invert
-    });
-    if !needs_post && !options.dark_mode && matches_spec {
+    }) && prepared.image.width == fb_spec.width
+        && prepared.image.height == fb_spec.height;
+    if !needs_post && matches_spec {
         let mut img = prepared.image.clone();
         img.generation = generation;
         return ComicViewportOutcome::Ready(ComicViewportFrame {
@@ -358,7 +398,8 @@ fn finish_single_prepared(
     let img = if !needs_post {
         pack_prepared_page_to_fb(&prepared, fb_spec, options.dark_mode, generation)
     } else {
-        let mut adjusted = pack_prepared_page_with_adjustments(&prepared, fb_spec, options, generation);
+        let mut adjusted =
+            pack_prepared_page_with_adjustments(&prepared, fb_spec, options, generation);
         adjusted.generation = generation;
         adjusted
     };
@@ -428,7 +469,7 @@ mod tests {
             3,
             true,
             spec,
-            ComicRenderOptions::default(),
+            ComicViewportOptions::default(),
             42,
             |idx| (idx == 0).then(|| Arc::clone(&p0)),
             |_| None,
@@ -465,7 +506,7 @@ mod tests {
             3,
             true,
             spec,
-            ComicRenderOptions::default(),
+            ComicViewportOptions::default(),
             10,
             |idx| (idx == 1).then(|| Arc::clone(&p1)),
             |_| None,
@@ -479,9 +520,12 @@ mod tests {
             3,
             true,
             spec,
-            ComicRenderOptions {
-                spread_gutter_px: 6,
-                ..ComicRenderOptions::default()
+            ComicViewportOptions {
+                render: ComicRenderOptions {
+                    spread_gutter_px: 6,
+                    ..ComicRenderOptions::default()
+                },
+                ..ComicViewportOptions::default()
             },
             11,
             |idx| match idx {
@@ -511,7 +555,7 @@ mod tests {
             2,
             false,
             spec,
-            ComicRenderOptions::default(),
+            ComicViewportOptions::default(),
             20,
             |_| None,
             |idx| match idx {

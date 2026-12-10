@@ -30,7 +30,7 @@ pub use controller::{
     ReflowableInkStore,
 };
 pub use kindle_comic_kit::engine::{
-    ComicViewportFrame, ComicViewportOutcome, compose_comic_viewport,
+    ComicViewportFrame, ComicViewportOptions, ComicViewportOutcome, compose_comic_viewport,
     compute_vertical_strip_height, pack_prepared_page_to_fb, split_wide_spread_pair_to_fb,
 };
 pub use kindle_comic_kit::render::{
