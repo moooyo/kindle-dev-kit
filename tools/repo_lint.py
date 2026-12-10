@@ -116,6 +116,10 @@ _RAW_APP_SHELL_CALL_RE = re.compile(
     r"(?<![A-Za-z0-9_:.])(?:kindle_eink_ui::(?:widgets::)?)?(bottom_nav|sleep_screen|popover_menu|toast)\s*\("
 )
 _LOCAL_CLAMP_CHIP_RE = re.compile(r"\bfn\s+clamp_chip_label\b")
+_DUPLICATED_COMIC_ENGINE_RE = re.compile(
+    r"\bfn\s+(try_render_double_spread|render_vertical_strip_window|render_vertical_slice)\b"
+)
+_DUPLICATED_TEXT_ENGINE_RE = re.compile(r"\bstruct\s+ArcMeasurer\b")
 _SHARED_FONT_STAGE_RE = re.compile(r"\b(?:NotoSansSC|NotoSerifSC)\b")
 _FONT_STAGE_VERB_RE = re.compile(r"\b(?:gunzip|gzip\s+-d|zcat|cp|install|unzip)\b")
 
@@ -499,6 +503,7 @@ def check_app(app_root: Path) -> list[str]:
     # 1. Zero Slint / forbidden legacy dependencies + 2. No unused clap in [dependencies].
     clap_declared_in: list[Path] = []
     uses_app_shell = False
+    uses_reader_kit = False
     for manifest in manifests:
         rel = manifest.relative_to(root)
         sections = _parse_simple_toml(manifest.read_text(encoding="utf-8"))
@@ -514,6 +519,8 @@ def check_app(app_root: Path) -> list[str]:
                 clap_declared_in.append(manifest)
             if _is_runtime_dep_section(sec_name) and "kindle-app-shell" in deps:
                 uses_app_shell = True
+            if _is_runtime_dep_section(sec_name) and "kindle-reader-kit" in deps:
+                uses_reader_kit = True
 
         # 7. Root release profile & hot-crate -O3 governance (when [profile.release] exists).
         if manifest == root / "Cargo.toml" and "profile.release" in sections:
@@ -628,6 +635,18 @@ def check_app(app_root: Path) -> list[str]:
                     "render_popover_overlay, render_toast_overlay, render_toast_overlay_at}`)"
                 )
                 break
+        if uses_reader_kit:
+            m_comic = _DUPLICATED_COMIC_ENGINE_RE.search(stripped)
+            if m_comic:
+                errors.append(
+                    f"{rel}: duplicated app-local comic viewport helper `{m_comic.group(1)}` detected "
+                    "(use `kindle_reader_kit::compose_comic_viewport`)"
+                )
+            if _DUPLICATED_TEXT_ENGINE_RE.search(stripped):
+                errors.append(
+                    f"{rel}: duplicated app-local `struct ArcMeasurer` detected "
+                    "(use `kindle_reader_kit::ArcGlyphMeasurer`)"
+                )
 
     # 6. No raw >2 MiB fonts staged into per-app release ZIPs in scripts/build-kindle.sh.
     build_script = root / "scripts" / "build-kindle.sh"

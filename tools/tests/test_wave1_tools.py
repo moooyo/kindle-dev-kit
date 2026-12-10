@@ -189,6 +189,39 @@ class Wave1ToolsTests(unittest.TestCase):
             )
             self.assertEqual(repo_lint.check_app(app), [])
 
+    def test_repo_lint_enforces_unified_reader_engine_guardrails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "reader-app"
+            (app / "src").mkdir(parents=True)
+            (app / "src" / "main.rs").write_text(
+                "struct ArcMeasurer;\n"
+                "fn try_render_double_spread() {}\n"
+                "fn main() { kindle_hot_pages::record(); }\n",
+                encoding="utf-8",
+            )
+            (app / "Cargo.toml").write_text(
+                '[package]\nname = "reader-app"\nversion = "0.1.0"\n'
+                '[dependencies]\n'
+                'kindle-reader-kit = { path = "../kdk/crates/kindle-reader-kit" }\n'
+                '[profile.release]\n'
+                'lto = "fat"\n'
+                'codegen-units = 1\n'
+                'panic = "abort"\n'
+                '[profile.release.package.kindle-reader-kit]\n'
+                'opt-level = 3\n',
+                encoding="utf-8",
+            )
+            errs = repo_lint.check_app(app)
+            joined = "\n".join(errs)
+            self.assertIn("try_render_double_spread", joined)
+            self.assertIn("ArcMeasurer", joined)
+
+            (app / "src" / "main.rs").write_text(
+                "fn main() { kindle_hot_pages::record(); }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(repo_lint.check_app(app), [])
+
     def test_sync_apps_reports_missing_repo_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             rows = sync_apps.audit_apps(

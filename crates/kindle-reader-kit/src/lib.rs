@@ -16,6 +16,7 @@
 
 pub mod control;
 pub mod controller;
+pub mod engine;
 pub mod scene;
 pub mod view;
 
@@ -29,9 +30,13 @@ pub use controller::{
     DisplaySettingsDelta, InkAnchor, NavigationRequest, ReaderController, ReaderEventResult,
     ReflowableInkStore,
 };
-pub use kindle_comic_kit::engine::{
-    ComicViewportFrame, ComicViewportOptions, ComicViewportOutcome, compose_comic_viewport,
-    compute_vertical_strip_height, pack_prepared_page_to_fb, split_wide_spread_pair_to_fb,
+pub use engine::{
+    ArcGlyphMeasurer, ComicViewportFrame, ComicViewportOptions, ComicViewportOutcome,
+    MAX_VERTICAL_STRIP_WINDOW_TILES, ReaderEngineViewport, TextPrelayoutCache,
+    build_annotation_page_key, build_comic_page_scene, build_text_page_scene,
+    compose_comic_viewport, compute_page_anchor_hash, compute_vertical_strip_height,
+    empty_text_page_scene, is_toc_tab_active, pack_prepared_page_to_fb, save_ink_if_dirty,
+    split_wide_spread_pair_to_fb,
 };
 pub use kindle_comic_kit::render::{
     ComicRenderOptions, pack_prepared_page_with_adjustments, pack_upright_buffer_to_fb,
@@ -704,5 +709,44 @@ mod tests {
 
         let r_zoom = ctrl.apply_action(ReaderAction::ResetComicZoom, None, now);
         assert!(r_zoom.comic_zoom_reset);
+    }
+
+    #[test]
+    fn unified_engine_helpers_preserve_zero_copy_arc_and_toc_guard() {
+        let now = Instant::now();
+        let mut ctrl = ReaderController::new(
+            "book-eng",
+            "Engine Book",
+            ControlProfile::Text(TextControlState::default()),
+            now,
+        );
+        assert!(!is_toc_tab_active(&ctrl));
+        let _ = ctrl.apply_action(ReaderAction::SelectTab(ReaderPanelTab::Toc), None, now);
+        assert!(is_toc_tab_active(&ctrl));
+
+        let page = Arc::new(kindle_text_layout::LaidOutPage {
+            page_index: 0,
+            lines: Vec::new(),
+            byte_start: 0,
+            byte_end: 0,
+            block_boxes: Vec::new(),
+        });
+        let source: Arc<str> = Arc::from("hello");
+        let scene = build_text_page_scene(
+            Arc::clone(&page),
+            Arc::clone(&source),
+            kindle_text_layout::LayoutConfig::default(),
+            FontFamily::Serif,
+            None,
+            None,
+        );
+        let PageScene::Composite(comp) = scene else {
+            panic!("expected composite scene");
+        };
+        assert!(Arc::ptr_eq(&comp.page, &page));
+        assert!(Arc::ptr_eq(&comp.source, &source));
+
+        let empty = empty_text_page_scene(FontFamily::Sans);
+        assert!(matches!(empty, PageScene::Composite(_)));
     }
 }

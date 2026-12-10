@@ -12,6 +12,7 @@
 
 pub mod annotations;
 pub mod chrome;
+pub mod engine;
 pub mod prelayout;
 pub mod session;
 
@@ -21,6 +22,10 @@ pub use annotations::{
 pub use chrome::{
     FontChoice, MAX_FONT_SIZE_PX, MAX_LINE_HEIGHT, MIN_FONT_SIZE_PX, MIN_LINE_HEIGHT,
     ReaderMargins, ReaderTypographyPrefs,
+};
+pub use engine::{
+    ArcGlyphMeasurer, TextPrelayoutCache, build_annotation_page_key, compute_page_anchor_hash,
+    save_ink_if_dirty,
 };
 pub use prelayout::{
     ChapterPrelayoutWorker, PrelayoutChapter, PrelayoutJob, PrelayoutKey, PrelayoutPriority,
