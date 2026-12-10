@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/kindle-app-shell",
     "crates/kindle-bench",
     "crates/kindle-book-kit",
     "crates/kindle-comic-kit",
