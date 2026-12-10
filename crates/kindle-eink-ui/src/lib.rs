@@ -14,7 +14,6 @@
 
 pub mod app_runner;
 pub mod arena;
-pub mod compositor;
 pub mod diff;
 pub mod display_list;
 pub mod focus;
@@ -36,9 +35,6 @@ pub mod widgets;
 
 pub use app_runner::{StandardCliArgs, parse_device_profile, parse_standard_args};
 pub use arena::{FrameArena, HitBox, NodeId, TextPagePayload, Ui};
-pub use compositor::{
-    CompositeReport, InkStrokeOverlay, LayerCompositor, LayerId, ModalBarrier, ModalMask,
-};
 pub use diff::{
     DamagePlan, DamageRegion, MAX_DAMAGE_RECTS, TILE_SIZE, TileDiffer, arbitrate_waveform,
     resolve_non_overlapping_regions,

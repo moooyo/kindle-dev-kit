@@ -1278,7 +1278,6 @@ where
     palm_rejection: PalmRejectionGate,
     ink_fast_path: Option<InkFastPath>,
     ink_refine_at: Option<(Instant, u64)>,
-    ink_clean_snapshot: Option<Vec<u8>>,
     first_screen_refine: Option<PendingFirstScreenRefine>,
     last_stylus_event: Option<StylusEvent>,
     pending_long_press: Option<PendingLongPress>,
@@ -1312,7 +1311,6 @@ where
             palm_rejection: PalmRejectionGate::default(),
             ink_fast_path: None,
             ink_refine_at: None,
-            ink_clean_snapshot: None,
             first_screen_refine: None,
             last_stylus_event: None,
             pending_long_press: None,
@@ -1413,12 +1411,6 @@ where
     #[inline]
     pub fn ink_fast_path_mut(&mut self) -> Option<&mut InkFastPath> {
         self.ink_fast_path.as_mut()
-    }
-
-    /// Supply or clear the clean page framebuffer snapshot used by
-    /// [`InkFastPath`] for rubber erasure and `GL16` anti-aliased refine passes.
-    pub fn set_ink_clean_snapshot(&mut self, snapshot: Option<Vec<u8>>) {
-        self.ink_clean_snapshot = snapshot;
     }
 
     /// Install an optional callback invoked on `SleepReq` when `allow_cover` is set.
@@ -1826,7 +1818,7 @@ where
         if ink_allowed && let Some(ink) = self.ink_fast_path.as_mut() {
             let flush_req = {
                 let mut surface = self.runtime.backend_mut().surface_mut();
-                ink.handle_stylus_event(&event, &mut surface, self.ink_clean_snapshot.as_deref())
+                ink.handle_stylus_event(&event, &mut surface, None)
             };
             if let Some(req) = flush_req {
                 let region = req.to_damage_region();
@@ -1920,7 +1912,7 @@ where
             if ink_allowed && let Some(ink) = self.ink_fast_path.as_mut() {
                 let refine_req = {
                     let mut surface = self.runtime.backend_mut().surface_mut();
-                    ink.poll_refine(due_ms, &mut surface, self.ink_clean_snapshot.as_deref())
+                    ink.poll_refine(due_ms, &mut surface, None)
                 };
                 if let Some(req) = refine_req {
                     let region = req.to_damage_region();
