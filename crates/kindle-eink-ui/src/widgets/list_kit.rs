@@ -568,7 +568,7 @@ pub fn chapter_row<A: Clone>(ui: &mut Ui<'_, A>, model: &ChapterRowModel<'_, A>)
                             ui.panel(
                                 LayoutStyle::fixed(40, row_h.saturating_sub(t.rule_width))
                                     .with_align(Align::Center)
-                                    .with_justify(Justify::Start),
+                                    .with_justify(Justify::Center),
                                 BoxStyle::default(),
                                 |ui| {
                                     ui.text(

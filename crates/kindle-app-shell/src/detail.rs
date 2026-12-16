@@ -132,11 +132,9 @@ pub fn render_work_detail_page<A: Clone>(
     } else {
         strings.detail.add_shelf.as_str()
     };
-    let shelf_variant = if model.in_shelf {
-        ButtonVariant::Active
-    } else {
-        ButtonVariant::Secondary
-    };
+    // Keep the Primary CTA (`Continue / Start Reading`) visually distinct as the
+    // sole solid-black button; the shelf toggle switches label at fixed width (P15).
+    let shelf_variant = ButtonVariant::Secondary;
     let mut right_actions = Vec::new();
     if let Some(on_more) = &model.on_open_more {
         right_actions.push(HeaderAction::Icon {

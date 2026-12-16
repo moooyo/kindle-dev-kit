@@ -86,14 +86,19 @@ pub fn render_cover_grid<A: Clone>(
                     item.subtitle_plain
                 };
                 let badge = if show_badge { item.badge } else { None };
-                cover_card(
-                    ui,
-                    item.title,
-                    subtitle,
-                    item.cover.clone(),
-                    badge,
-                    item.on_tap.clone(),
-                    item.on_long_press.clone(),
+                ui.vstack(
+                    LayoutStyle::fill_width().with_align(Align::Center),
+                    |ui| {
+                        cover_card(
+                            ui,
+                            item.title,
+                            subtitle,
+                            item.cover.clone(),
+                            badge,
+                            item.on_tap.clone(),
+                            item.on_long_press.clone(),
+                        );
+                    },
                 );
             }
         },
