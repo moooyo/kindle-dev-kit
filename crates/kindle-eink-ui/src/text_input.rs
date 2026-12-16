@@ -7,7 +7,7 @@ use kindle_ime::{Dictionary, ImeController, InputLanguage};
 
 use crate::arena::{NodeId, Ui};
 use crate::icons::IconId;
-use crate::types::{Align, BoxStyle, Edges, Gray, LayoutStyle, PressStyle, Size, TextStyle};
+use crate::types::{Align, BoxStyle, Edges, LayoutStyle, PressStyle, Size, TextStyle};
 use crate::widgets::{KeyboardAction, KeyboardOutcome, apply_keyboard_action, icon_button};
 
 /// Atomic text admission constraints enforced on every insert, replacement, or
@@ -456,8 +456,9 @@ fn next_char_boundary(s: &str, byte_idx: usize) -> usize {
     clamped + ch.len_utf8()
 }
 
-/// Crisp single-line monochrome E-ink text input widget with focus ring,
-/// cursor indicator, placeholder, optional leading icon, and optional clear button.
+/// Crisp single-line monochrome E-ink text input widget (A8) with focus ring,
+/// cursor indicator, placeholder, optional leading icon, focused character
+/// counter (`len/max`), and a fixed reserved clear-button slot (P15).
 pub fn text_input<A>(
     ui: &mut Ui<'_, A>,
     state: &TextInputState,
@@ -468,7 +469,7 @@ pub fn text_input<A>(
 ) -> NodeId {
     let t = *ui.theme();
     let (border_color, border_w) = if state.is_focused() {
-        (Gray::BLACK, t.control_border)
+        (t.palette.ink, t.control_border)
     } else {
         (t.palette.line, t.rule_width)
     };
@@ -489,6 +490,14 @@ pub fn text_input<A>(
         t.palette.muted
     } else {
         t.palette.ink
+    };
+    let counter_label = if state.is_focused() {
+        state.policy().max_scalars.map(|max_s| {
+            let cur_chars = state.scalar_len() + comp.chars().count();
+            format!("{cur_chars}/{max_s}")
+        })
+    } else {
+        None
     };
 
     ui.hstack(
@@ -517,16 +526,30 @@ pub fn text_input<A>(
                                 TextStyle::new(t.body_size, text_color).with_max_lines(1),
                                 LayoutStyle::fill_width(),
                             );
+                            if let Some(counter) = counter_label.as_deref() {
+                                ui.text(
+                                    counter,
+                                    TextStyle::new(t.meta_size, t.palette.muted).with_max_lines(1),
+                                );
+                            }
                         },
                     );
                 },
             );
             ui.on_touch(field, on_focus, PressStyle::InvertBinary);
 
-            if !state.is_empty()
-                && let Some(clear_action) = on_clear
-            {
-                icon_button(ui, IconId::Close, false, clear_action);
+            // Always reserve the clear button slot when `on_clear` is wired so
+            // typing never shifts or resizes the input box (P15 / A8).
+            if let Some(clear_action) = on_clear {
+                if !state.is_empty() || !comp.is_empty() {
+                    icon_button(ui, IconId::Close, false, clear_action);
+                } else {
+                    ui.panel(
+                        LayoutStyle::fixed(t.touch, t.touch),
+                        BoxStyle::default(),
+                        |_| {},
+                    );
+                }
             }
         },
     )
@@ -715,7 +738,8 @@ shujia\t书架\t1
                         1,
                         Some(2),
                     );
-                    touch_keyboard(ui, &ime, &dict, |_| 3);
+                    let kb_strings = crate::i18n::UiStrings::zh_cn_test_fixture().keyboard;
+                    touch_keyboard(ui, &ime, &dict, &kb_strings, "搜索", |_| 3);
                 },
             );
         }

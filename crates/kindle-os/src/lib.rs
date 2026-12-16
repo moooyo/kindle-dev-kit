@@ -6,6 +6,7 @@ pub mod frontlight;
 pub mod gestures;
 pub mod input_discovery;
 pub mod powerd_props;
+pub mod status;
 pub mod system;
 pub mod wake_guard;
 
@@ -26,6 +27,10 @@ pub use input_discovery::{
 pub use powerd_props::{
     BATTERY_MAX_PERCENT, POWERD_SERVICE, PROP_AMBER_LEVEL, PROP_BATT_LEVEL, PROP_FL_INTENSITY,
     PROP_TOUCH_SCREENSAVER_TIMEOUT, PowerdLipcTransport, PowerdPropError, PowerdProps,
+};
+pub use status::{
+    DEFAULT_STATUS_POLL_INTERVAL, SystemStatusProvider, SystemStatusSnapshot,
+    read_battery_from_sysfs, read_wifi_up_from_sysfs,
 };
 pub use system::{
     BoundedCommandOptions, CommandPool, ProcStatSummary, abort_own_outbound_tcp,

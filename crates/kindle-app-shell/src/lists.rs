@@ -6,7 +6,7 @@ use kindle_eink_ui::icons::IconId;
 use kindle_eink_ui::types::{
     Align, BoxStyle, Edges, Justify, LayoutStyle, PressStyle, Size, TextStyle,
 };
-use kindle_eink_ui::widgets::{action_button, icon_button, toggle_row};
+use kindle_eink_ui::widgets::{action_button, icon_button, switch_row};
 
 use crate::qr_card::QrActionButton;
 
@@ -121,12 +121,13 @@ pub fn render_managed_list<A: Clone>(ui: &mut Ui<'_, A>, items: &[ManagedListIte
     let t = *ui.theme();
     ui.vstack(LayoutStyle::fill().with_gap(t.gap_sm), |ui| {
         for item in items {
-            toggle_row(
+            switch_row(
                 ui,
                 item.title,
                 item.subtitle,
                 item.enabled,
-                item.on_toggle.clone(),
+                true,
+                Some(item.on_toggle.clone()),
             );
         }
     });

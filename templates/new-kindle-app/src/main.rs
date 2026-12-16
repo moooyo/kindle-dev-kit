@@ -26,10 +26,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kindle_eink_ui::{
-    Align, AppContext, BackgroundWorker, BoxStyle, Edges, EinkApp, EinkRuntime, Gesture,
-    HeadlessBackend, IconId, Justify, LayoutStyle, PreviewConfig, RefreshIntent, Rotation,
-    SharedFontBundle, TextStyle, ThemeMetrics, Ui, action_button, bottom_nav, frontlight_panel,
-    modal_backdrop, page_header, serve_preview, tab_strip, toast, toggle_row,
+    AppContext, BackgroundWorker, BoxStyle, Edges, EinkApp, EinkRuntime, Gesture, HeadlessBackend,
+    IconId, Justify, LayoutStyle, PreviewConfig, RefreshIntent, Rotation, SharedFontBundle,
+    TextStyle, ThemeMetrics, Ui, action_button, bottom_nav, cell_slider, modal_backdrop,
+    page_header, serve_preview, switch_row, tab_strip, toast,
 };
 #[cfg(target_os = "linux")]
 use kindle_eink_ui::{
@@ -141,7 +141,6 @@ enum StarterAction {
     ToggleFrontlightPanel,
     SetBrightness(u8),
     SetWarmth(u8),
-    SetFrontlightPreset(u8, u8),
     RunAsyncTask,
     AsyncTaskFinished(String),
     RecordStartupHotPages(PathBuf),
@@ -228,13 +227,6 @@ impl EinkApp for StarterApp {
             StarterAction::SetWarmth(level) => {
                 self.warmth = level;
                 ctx.set_frontlight(None, Some(level));
-                ctx.request_refresh(RefreshIntent::UiNormal);
-            }
-            StarterAction::SetFrontlightPreset(brightness, warmth) => {
-                self.brightness = brightness;
-                self.warmth = warmth;
-                ctx.set_frontlight(Some(brightness), Some(warmth));
-                self.show_toast(format!("Frontlight {brightness}/{warmth}"), ctx);
                 ctx.request_refresh(RefreshIntent::UiNormal);
             }
             StarterAction::RunAsyncTask => {
@@ -347,19 +339,21 @@ impl EinkApp for StarterApp {
                                 );
                             });
                         } else {
-                            toggle_row(
+                            switch_row(
                                 ui,
                                 "Dark Mode",
                                 Some("Toggle hardware EPDC night mode polarity"),
                                 self.dark_mode,
-                                StarterAction::ToggleDark,
+                                true,
+                                Some(StarterAction::ToggleDark),
                             );
-                            toggle_row(
+                            switch_row(
                                 ui,
                                 "Frontlight Panel",
-                                Some("Open discrete brightness and warmth presets"),
+                                Some("Adjust brightness and warmth levels"),
                                 self.show_frontlight,
-                                StarterAction::ToggleFrontlightPanel,
+                                true,
+                                Some(StarterAction::ToggleFrontlightPanel),
                             );
                         }
                     },
@@ -388,19 +382,26 @@ impl EinkApp for StarterApp {
 
             if self.show_frontlight {
                 modal_backdrop(ui, Some(StarterAction::ToggleFrontlightPanel), |ui| {
-                    ui.vstack(
+                    ui.panel(
                         LayoutStyle::fill_width()
                             .with_padding(Edges::all(t.margin))
-                            .with_align(Align::Center),
+                            .with_gap(t.gap_md),
+                        BoxStyle::bordered(
+                            Some(t.palette.paper),
+                            t.palette.accent_bg,
+                            t.popup_border,
+                        ),
                         |ui| {
-                            frontlight_panel(
+                            cell_slider(ui, self.brightness, true, StarterAction::SetBrightness);
+                            if self.supports_warmth {
+                                cell_slider(ui, self.warmth, true, StarterAction::SetWarmth);
+                            }
+                            action_button(
                                 ui,
-                                self.brightness,
-                                self.warmth,
-                                self.supports_warmth,
-                                StarterAction::SetBrightness,
-                                StarterAction::SetWarmth,
-                                StarterAction::SetFrontlightPreset,
+                                "Close",
+                                None,
+                                false,
+                                true,
                                 Some(StarterAction::ToggleFrontlightPanel),
                             );
                         },

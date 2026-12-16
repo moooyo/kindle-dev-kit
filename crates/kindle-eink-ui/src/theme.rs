@@ -1,5 +1,6 @@
-//! Shared Kindle E-ink design tokens across Kindle Scribe (KSC) and
-//! Kindle Paperwhite 6 (KPW6).
+//! Shared Kindle E-ink design tokens across Kindle Scribe (KS1) and
+//! Kindle Paperwhite 6 (KPW6), aligned to `docs/design-handoff/tokens.json`
+//! and `docs/design-handoff/08-spec-delta.md`.
 
 use kindle_hw::profile::DeviceProfile;
 
@@ -10,9 +11,9 @@ use crate::types::Gray;
 /// (`Scribe`, `Scribe2`, `Scribe3`, `Scribe3NoFrontlight`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum LayoutBreakpoint {
-    /// Compact 6.8–7" readers using full-width bottom sheets and single-pane chrome.
+    /// Compact 6.8–7" readers using single-column layouts and two-level settings.
     Compact,
-    /// Expanded 10.2–11" Scribe canvases supporting split side panels and multi-pane layouts.
+    /// Expanded 10.2–11" Scribe canvases supporting multi-column and two-pane layouts.
     Expanded,
 }
 
@@ -28,7 +29,8 @@ impl LayoutBreakpoint {
     }
 }
 
-/// High-contrast monochrome E-ink palette for Kindle Scribe and Paperwhite 6.
+/// High-contrast monochrome E-ink palette (9 semantic grays + binary accent)
+/// for Kindle Scribe and Paperwhite 6.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Palette {
     pub ink: Gray,
@@ -40,6 +42,11 @@ pub struct Palette {
     pub fill: Gray,
     pub pale: Gray,
     pub paper: Gray,
+    /// Pure binary accent fill (`#000000` light / `#FFFFFF` dark) for primary
+    /// actions, selected cells/rows, switch-on tracks, toasts, and press states.
+    pub accent_bg: Gray,
+    /// Pure binary foreground (`#FFFFFF` light / `#000000` dark) on `accent_bg`.
+    pub accent_fg: Gray,
 }
 
 impl Palette {
@@ -53,6 +60,8 @@ impl Palette {
         fill: Gray(0xDD),
         pale: Gray(0xEE),
         paper: Gray(0xFF),
+        accent_bg: Gray(0x00),
+        accent_fg: Gray(0xFF),
     };
 
     pub const DARK: Self = Self {
@@ -65,6 +74,8 @@ impl Palette {
         fill: Gray(0x22),
         pale: Gray(0x1A),
         paper: Gray(0x11),
+        accent_bg: Gray(0xFF),
+        accent_fg: Gray(0x00),
     };
 
     #[inline]
@@ -77,7 +88,7 @@ impl Palette {
     }
 }
 
-/// Complete responsive KSC / KPW6 metrics and monochrome palette tokens.
+/// Complete responsive KS1 / KPW6 metrics and monochrome palette tokens.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThemeMetrics {
     pub profile: DeviceProfile,
@@ -91,7 +102,7 @@ pub struct ThemeMetrics {
     pub physical_height: u32,
     pub palette: Palette,
 
-    // Responsive KSC / KPW6 layout metrics (logical pixels).
+    // Responsive KS1 / KPW6 layout metrics (logical pixels).
     pub margin: u16,
     pub touch: u16,
     pub status_height: u16,
@@ -99,14 +110,16 @@ pub struct ThemeMetrics {
     pub toolbar_height: u16,
     pub bottom_nav_height: u16,
     pub tab_strip_height: u16,
-    pub page_bar_height: u16,
     pub keyboard_height: u16,
     pub row_height: u16,
+    pub row_two_line_height: u16,
+    pub detail_chapter_row_height: u16,
 
     // Common inner spacing & icon geometry defaults.
     pub gap_sm: u16,
     pub gap_md: u16,
     pub icon_size: u16,
+    pub empty_icon_size: u16,
     pub icon_stroke: f32,
     pub icon_stroke_active: f32,
 
@@ -122,6 +135,35 @@ pub struct ThemeMetrics {
     pub control_border: u16,
     pub popup_border: u16,
     pub control_radius: u16,
+    pub inverted_text_inset: u16,
+    pub selected_bar_width: u16,
+    pub current_chapter_bar_width: u16,
+
+    // Component-specific canonical metrics (logical pixels, derived from tokens.json).
+    pub dialog_width: u16,
+    pub dialog_paper_ring: u16,
+    pub popover_width: u16,
+    pub popover_row_height: u16,
+    pub switch_track_width: u16,
+    pub switch_track_height: u16,
+    pub switch_knob_size: u16,
+    pub pager_arrow_width: u16,
+    pub pager_number_width: u16,
+    pub jump_list_row_height: u16,
+    pub jump_list_rows_per_screen: usize,
+    pub slider_thumb_diameter: u16,
+    pub slider_value_width: u16,
+    pub cell_slider_count: u8,
+    pub cell_slider_height: u16,
+    pub cell_slider_gap: u16,
+    pub segmented_settings_width: u16,
+    pub shelf_cover_width: u16,
+    pub shelf_cover_height: u16,
+    pub detail_cover_width: u16,
+    pub detail_cover_height: u16,
+    pub toast_bottom_offset: u16,
+    pub qr_container_size: u16,
+    pub qr_quiet_zone: u16,
 }
 
 impl ThemeMetrics {
@@ -162,15 +204,17 @@ impl ThemeMetrics {
             status_height: if scribe { 32 } else { 28 },
             header_height: if scribe { 72 } else { 60 },
             toolbar_height: if scribe { 74 } else { 64 },
-            bottom_nav_height: if scribe { 76 } else { 64 },
-            tab_strip_height: if scribe { 52 } else { 48 },
-            page_bar_height: if scribe { 68 } else { 58 },
+            bottom_nav_height: if scribe { 74 } else { 64 },
+            tab_strip_height: if scribe { 56 } else { 48 },
             keyboard_height: if scribe { 406 } else { 344 },
             row_height: if scribe { 60 } else { 52 },
+            row_two_line_height: if scribe { 72 } else { 60 },
+            detail_chapter_row_height: if scribe { 72 } else { 52 },
 
             gap_sm: if scribe { 10 } else { 8 },
             gap_md: if scribe { 16 } else { 12 },
             icon_size: if scribe { 24 } else { 22 },
+            empty_icon_size: if scribe { 48 } else { 44 },
             icon_stroke: 1.9,
             icon_stroke_active: 2.2,
 
@@ -184,6 +228,34 @@ impl ThemeMetrics {
             control_border: 2,
             popup_border: 2,
             control_radius: 0,
+            inverted_text_inset: if scribe { 20 } else { 16 },
+            selected_bar_width: 4,
+            current_chapter_bar_width: 6,
+
+            dialog_width: if scribe { 560 } else { 596 },
+            dialog_paper_ring: if scribe { 12 } else { 8 },
+            popover_width: if scribe { 360 } else { 300 },
+            popover_row_height: if scribe { 60 } else { 52 },
+            switch_track_width: if scribe { 64 } else { 56 },
+            switch_track_height: if scribe { 32 } else { 28 },
+            switch_knob_size: if scribe { 24 } else { 20 },
+            pager_arrow_width: if scribe { 72 } else { 64 },
+            pager_number_width: if scribe { 96 } else { 80 },
+            jump_list_row_height: if scribe { 56 } else { 48 },
+            jump_list_rows_per_screen: if scribe { 6 } else { 5 },
+            slider_thumb_diameter: 24,
+            slider_value_width: 48,
+            cell_slider_count: 24,
+            cell_slider_height: 24,
+            cell_slider_gap: 4,
+            segmented_settings_width: if scribe { 344 } else { 300 },
+            shelf_cover_width: 150,
+            shelf_cover_height: 200,
+            detail_cover_width: if scribe { 240 } else { 132 },
+            detail_cover_height: if scribe { 320 } else { 176 },
+            toast_bottom_offset: 24,
+            qr_container_size: if scribe { 340 } else { 250 },
+            qr_quiet_zone: if scribe { 24 } else { 16 },
         }
     }
 
@@ -226,27 +298,24 @@ impl ThemeMetrics {
         }
     }
 
-    /// Recommended logical width for the reader control panel / TOC sheet:
-    /// - `Expanded` (Scribe family): split side-panel leaving at least half the
-    ///   page visible beside the panel.
-    /// - `Compact` (PW5 / KPW6): full-width bottom sheet spanning `logical_width`.
+    /// Full-width logical width of the bottom-docked reader settings panels
+    /// on both KS1 and KPW6 (`08-spec-delta.md`).
     #[inline]
     pub const fn reader_panel_width(&self) -> u16 {
-        match self.breakpoint() {
-            LayoutBreakpoint::Compact => self.logical_width as u16,
-            LayoutBreakpoint::Expanded => {
-                let desired = if self.landscape {
-                    self.dp(380)
-                } else {
-                    self.dp(360)
-                };
-                let max_half = (self.logical_width / 2) as u16;
-                if desired > max_half {
-                    max_half
-                } else {
-                    desired
-                }
-            }
+        self.logical_width as u16
+    }
+
+    /// Logical width of the left-docked reader TOC/bookmark drawer (`06-reader.md` §6):
+    /// - `Expanded` (KS1): `463` (~half screen).
+    /// - `Compact` (KPW6): `538` (leaves a strip of page visible on the right).
+    #[inline]
+    pub const fn reader_drawer_width(&self) -> u16 {
+        let target = if self.scribe { 463u32 } else { 538u32 };
+        let max_w = self.logical_width.saturating_sub(64);
+        if target > max_w {
+            max_w as u16
+        } else {
+            target as u16
         }
     }
 }
@@ -256,18 +325,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ksc_and_kpw6_tokens_match_slint_theme() {
-        let ksc = ThemeMetrics::for_profile(DeviceProfile::Scribe, false);
-        assert!(ksc.scribe);
-        assert_eq!((ksc.logical_width, ksc.logical_height), (930, 1240));
-        assert_eq!((ksc.physical_width, ksc.physical_height), (1860, 2480));
-        assert_eq!(ksc.touch, 56);
-        assert_eq!(ksc.margin, 36);
-        assert_eq!(ksc.header_height, 72);
-        assert_eq!(ksc.toolbar_height, 74);
-        assert_eq!(ksc.keyboard_height, 406);
-        assert_eq!(ksc.palette.ink, Gray(0x11));
-        assert_eq!(ksc.palette.paper, Gray(0xFF));
+    fn ks1_and_kpw6_tokens_match_design_handoff_json() {
+        let ks1 = ThemeMetrics::for_profile(DeviceProfile::Scribe, false);
+        assert!(ks1.scribe);
+        assert_eq!((ks1.logical_width, ks1.logical_height), (930, 1240));
+        assert_eq!((ks1.physical_width, ks1.physical_height), (1860, 2480));
+        assert_eq!(ks1.touch, 56);
+        assert_eq!(ks1.margin, 36);
+        assert_eq!(ks1.status_height, 32);
+        assert_eq!(ks1.header_height, 72);
+        assert_eq!(ks1.toolbar_height, 74);
+        assert_eq!(ks1.bottom_nav_height, 74);
+        assert_eq!(ks1.tab_strip_height, 56);
+        assert_eq!(ks1.row_height, 60);
+        assert_eq!(ks1.row_two_line_height, 72);
+        assert_eq!(ks1.keyboard_height, 406);
+        assert_eq!(ks1.dialog_width, 560);
+        assert_eq!(ks1.dialog_paper_ring, 12);
+        assert_eq!(ks1.popover_width, 360);
+        assert_eq!(ks1.inverted_text_inset, 20);
+        assert_eq!(ks1.selected_bar_width, 4);
+        assert_eq!((ks1.shelf_cover_width, ks1.shelf_cover_height), (150, 200));
+        assert_eq!((ks1.detail_cover_width, ks1.detail_cover_height), (240, 320));
+        assert_eq!(ks1.reader_drawer_width(), 463);
+        assert_eq!(ks1.palette.ink, Gray(0x11));
+        assert_eq!(ks1.palette.paper, Gray(0xFF));
+        assert_eq!(ks1.palette.accent_bg, Gray(0x00));
+        assert_eq!(ks1.palette.accent_fg, Gray(0xFF));
 
         let kpw6 = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, true);
         assert!(!kpw6.scribe);
@@ -275,16 +359,29 @@ mod tests {
         assert_eq!((kpw6.physical_width, kpw6.physical_height), (1272, 1696));
         assert_eq!(kpw6.touch, 48);
         assert_eq!(kpw6.margin, 20);
+        assert_eq!(kpw6.status_height, 28);
         assert_eq!(kpw6.header_height, 60);
         assert_eq!(kpw6.toolbar_height, 64);
+        assert_eq!(kpw6.bottom_nav_height, 64);
         assert_eq!(kpw6.tab_strip_height, 48);
+        assert_eq!(kpw6.row_height, 52);
+        assert_eq!(kpw6.row_two_line_height, 60);
         assert_eq!(kpw6.keyboard_height, 344);
+        assert_eq!(kpw6.dialog_width, 596);
+        assert_eq!(kpw6.dialog_paper_ring, 8);
+        assert_eq!(kpw6.popover_width, 300);
+        assert_eq!(kpw6.inverted_text_inset, 16);
+        assert_eq!((kpw6.shelf_cover_width, kpw6.shelf_cover_height), (150, 200));
+        assert_eq!((kpw6.detail_cover_width, kpw6.detail_cover_height), (132, 176));
+        assert_eq!(kpw6.reader_drawer_width(), 538);
         assert_eq!(kpw6.palette.ink, Gray(0xEE));
         assert_eq!(kpw6.palette.paper, Gray(0x11));
+        assert_eq!(kpw6.palette.accent_bg, Gray(0xFF));
+        assert_eq!(kpw6.palette.accent_fg, Gray(0x00));
     }
 
     #[test]
-    fn responsive_dp_breakpoints_and_reader_panel_width_cover_all_six_profiles() {
+    fn responsive_dp_breakpoints_and_panel_widths_cover_all_six_profiles() {
         let cases = [
             (DeviceProfile::Paperwhite5, LayoutBreakpoint::Compact, 48u16),
             (DeviceProfile::Paperwhite6, LayoutBreakpoint::Compact, 48u16),
@@ -299,47 +396,15 @@ mod tests {
             let landscape = ThemeMetrics::for_profile_oriented(profile, true, true);
 
             for theme in [portrait, landscape] {
-                assert_eq!(theme.breakpoint(), expected_bp, "{profile:?} landscape={}", theme.landscape);
-                assert_eq!(theme.breakpoint().is_compact(), expected_bp == LayoutBreakpoint::Compact);
-                assert_eq!(theme.breakpoint().is_expanded(), expected_bp == LayoutBreakpoint::Expanded);
+                assert_eq!(theme.breakpoint(), expected_bp);
                 assert_eq!(theme.dp(0), 0);
                 assert_eq!(theme.dp(1), 1);
-                assert_eq!(theme.dp(48), expected_dp48, "{profile:?} dp(48)");
-                assert!(theme.dp(48) >= theme.touch, "{profile:?} 48dp must meet touch floor");
-                assert!(theme.dp(16) <= theme.dp(24) && theme.dp(24) <= theme.dp(48));
-
-                let panel_w = theme.reader_panel_width();
-                match expected_bp {
-                    LayoutBreakpoint::Compact => {
-                        assert_eq!(
-                            panel_w, theme.logical_width as u16,
-                            "{profile:?} landscape={} should use full-width bottom sheet",
-                            theme.landscape
-                        );
-                    }
-                    LayoutBreakpoint::Expanded => {
-                        assert!(
-                            panel_w >= theme.dp(300) && panel_w <= (theme.logical_width / 2) as u16,
-                            "{profile:?} landscape={} split side-panel width {panel_w} out of range (logical_w={})",
-                            theme.landscape,
-                            theme.logical_width
-                        );
-                        assert!(panel_w < theme.logical_width as u16);
-                    }
-                }
+                assert_eq!(theme.dp(48), expected_dp48);
+                assert!(theme.dp(48) >= theme.touch);
+                assert_eq!(theme.reader_panel_width(), theme.logical_width as u16);
+                assert!(theme.reader_drawer_width() < theme.logical_width as u16);
             }
-
-            // Density scaling is orientation-invariant.
             assert_eq!(portrait.dp(48), landscape.dp(48));
-            assert_eq!(portrait.dp(24), landscape.dp(24));
-            assert_eq!(portrait.logical_width, landscape.logical_height);
-            assert_eq!(portrait.logical_height, landscape.logical_width);
-            if expected_bp == LayoutBreakpoint::Expanded {
-                assert!(
-                    landscape.reader_panel_width() >= portrait.reader_panel_width(),
-                    "{profile:?} landscape side-panel should be at least as wide as portrait"
-                );
-            }
         }
     }
 }

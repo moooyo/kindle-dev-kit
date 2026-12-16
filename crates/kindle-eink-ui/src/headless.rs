@@ -544,7 +544,7 @@ mod tests {
         Align, BoxStyle, Gray, GrayImageRef, ImageFit, Justify, LayoutStyle, PressStyle,
         RefreshIntent, Size, SurfaceClass,
     };
-    use crate::widgets::{reader_header, reader_toolbar};
+    use crate::widgets::{bottom_nav, page_header};
 
     struct ReaderChromeApp {
         page: GrayImageRef,
@@ -585,23 +585,20 @@ mod tests {
                     ui.vstack(
                         LayoutStyle::fill().with_justify(Justify::SpaceBetween),
                         |ui| {
-                            reader_header(
+                            page_header(
                                 ui,
                                 "Chapter 1",
-                                Some("Page 12 of 40"),
-                                ReaderAction::Back,
-                                Some((self.bookmarked, ReaderAction::Bookmark)),
-                                None,
+                                Some((IconId::Back, ReaderAction::Back)),
+                                Some((IconId::Bookmark, ReaderAction::Bookmark)),
                             );
                             ui.spacer(Size::Fixed(1), Size::Flex(1));
-                            reader_toolbar(
+                            bottom_nav(
                                 ui,
                                 &[
-                                    (IconId::Toc, "TOC", false, ReaderAction::Toc),
-                                    (IconId::Settings, "Aa", false, ReaderAction::Settings),
+                                    (IconId::Toc, "TOC", ReaderAction::Toc),
+                                    (IconId::Settings, "Aa", ReaderAction::Settings),
                                 ],
-                                0.3,
-                                "30%",
+                                0,
                             );
                         },
                     );

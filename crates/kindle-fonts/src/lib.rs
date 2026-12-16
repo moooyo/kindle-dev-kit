@@ -22,10 +22,15 @@ use std::{
 
 pub mod bootstrap;
 pub mod build_support;
+pub mod catalog;
 pub mod otf;
 pub mod shared_store;
 
 pub use bootstrap::{FontBootstrap, FontFaceRole, FontFaceSpec};
+pub use catalog::{
+    DiscoveredFont, FontSourceKind, MIN_DISCOVERABLE_FONT_BYTES, discover_fonts_in_dir,
+    discover_kindle_fonts, strip_content_hash_suffix,
+};
 pub use otf::{OtfError, extract_otf_cmap_ranges, repack_otf_for_fast_startup, sfnt_table_checksum};
 pub use shared_store::{
     ASSETS_SUBDIR, DEFAULT_MIN_FREE_BYTES, DEFAULT_SHARED_ROOT, FONTS_SUBDIR,

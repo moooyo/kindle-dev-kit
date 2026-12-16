@@ -16,7 +16,7 @@ pub struct SleepCoverModel<'a> {
 
 /// Render the full-screen standby sleep cover (artwork or `Power` icon fallback).
 pub fn render_sleep_cover<A>(ui: &mut Ui<'_, A>, model: SleepCoverModel<'_>) {
-    sleep_screen(ui, model.title, model.subtitle, model.cover);
+    sleep_screen(ui, model.title, model.subtitle, None, model.cover);
 }
 
 /// Data model for a centered sharp-bordered modal confirmation dialog (`560 / 460`).
@@ -41,7 +41,7 @@ pub fn render_confirm_dialog<A>(ui: &mut Ui<'_, A>, model: ConfirmDialogModel<'_
             ui,
             model.title,
             model.body,
-            (model.confirm_label, model.on_confirm),
+            Some((model.confirm_label, model.on_confirm)),
             cancel,
         );
     });

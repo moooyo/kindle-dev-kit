@@ -113,6 +113,7 @@ pub struct FrameArena<A> {
     pub(crate) images: Vec<GrayImageRef>,
     pub(crate) text_pages: Vec<TextPagePayload>,
     pub(crate) touch_bindings: Vec<TouchBinding<A>>,
+    pub(crate) long_press_bindings: Vec<(NodeId, A, usize)>,
     pub(crate) modal_barrier_nodes: Vec<(NodeId, usize)>,
     pub(crate) resolved_modal_barriers: Vec<(RectI32, usize)>,
     pub(crate) measured: Vec<(i32, i32)>,
@@ -120,6 +121,7 @@ pub struct FrameArena<A> {
     pub(crate) clip_rects: Vec<RectI32>,
     pub(crate) layout_scratch: LayoutScratch,
     pub hit_boxes: Vec<HitBox<A>>,
+    pub long_press_hit_boxes: Vec<HitBox<A>>,
 }
 
 impl<A> Default for FrameArena<A> {
@@ -137,6 +139,7 @@ impl<A> FrameArena<A> {
             images: Vec::with_capacity(16),
             text_pages: Vec::with_capacity(2),
             touch_bindings: Vec::with_capacity(32),
+            long_press_bindings: Vec::with_capacity(16),
             modal_barrier_nodes: Vec::with_capacity(4),
             resolved_modal_barriers: Vec::with_capacity(4),
             measured: Vec::with_capacity(128),
@@ -144,6 +147,7 @@ impl<A> FrameArena<A> {
             clip_rects: Vec::with_capacity(128),
             layout_scratch: LayoutScratch::new(),
             hit_boxes: Vec::with_capacity(32),
+            long_press_hit_boxes: Vec::with_capacity(16),
         }
     }
 
@@ -155,6 +159,7 @@ impl<A> FrameArena<A> {
         self.images.clear();
         self.text_pages.clear();
         self.touch_bindings.clear();
+        self.long_press_bindings.clear();
         self.modal_barrier_nodes.clear();
         self.resolved_modal_barriers.clear();
         self.measured.clear();
@@ -162,6 +167,7 @@ impl<A> FrameArena<A> {
         self.clip_rects.clear();
         self.layout_scratch.clear();
         self.hit_boxes.clear();
+        self.long_press_hit_boxes.clear();
     }
 
     #[inline]
@@ -575,5 +581,14 @@ impl<'a, A> Ui<'a, A> {
             action,
             press_style,
         });
+    }
+
+    /// Attach a long-press action to `node` (e.g. long-pressing a shelf cover
+    /// card to open book/comic detail while tap opens the reader directly).
+    pub fn on_long_press(&mut self, node: NodeId, action: A) {
+        let watermark = self.arena.touch_bindings.len();
+        self.arena
+            .long_press_bindings
+            .push((node, action, watermark));
     }
 }

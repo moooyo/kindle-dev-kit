@@ -1,6 +1,8 @@
 # Kindle Suite UI/UX Design Specification (KS1 & KPW6)
 
-This document is the complete UI/UX design handoff specification for the four independent Kindle E-ink applications powered by `kindle-dev-kit`:
+> **Superseded (2026-12-17):** The authoritative UI/UX source of truth is now [`docs/design-handoff/README.md`](design-handoff/README.md) (see [`docs/design-handoff/08-spec-delta.md`](design-handoff/08-spec-delta.md) for every token, widget, shell, and reader delta against this original brief, and [`docs/design-handoff/i18n-zh-CN.json`](design-handoff/i18n-zh-CN.json) for the canonical App-injected `suite.*` string keys).
+
+This document is the original UI/UX design brief for the four independent Kindle E-ink applications powered by `kindle-dev-kit`:
 
 - **WeRead (`weread`)**: Chinese e-book reader with cloud highlights, thoughts, reading statistics, and local EPUB import.
 - **Legado (`legado-kindle`)**: Multi-source web novel & local book reader with source management, text purification, and Wi-Fi transfer.

@@ -19,6 +19,7 @@ pub mod display_list;
 pub mod focus;
 pub mod font;
 pub mod headless;
+pub mod i18n;
 pub mod icons;
 pub mod input;
 pub mod kindle_loop;
@@ -54,6 +55,7 @@ pub use font::{MmapFont, SkrifaFace};
 pub use headless::{
     HeadlessBackend, RecordedFrame, encode_gray8_png, encode_rgb8_png, waveform_heatmap_colors,
 };
+pub use i18n::{KeyboardStrings, ListKitStrings, UiStrings, format_template};
 pub use icons::{IconId, draw_icon};
 pub use input::{
     DRAG_SLOP_PX, Gesture, GestureOutcome, GestureRecognizer, LONG_PRESS_MS, MAX_SWIPE_MS,
@@ -72,7 +74,7 @@ pub use kindle_loop::{
 };
 pub use layout::{
     LayoutScratch, compute_layout, compute_layout_with_scratch, hit_node_id, hit_test,
-    is_blocked_by_modal,
+    hit_test_long_press, is_blocked_by_modal,
 };
 pub use preview::{
     PreviewConfig, PreviewResponse, PreviewSession, serve_preview, serve_preview_with_actions,
@@ -104,11 +106,15 @@ pub use types::{
     TextAlign, TextSpanStyle, TextStyle, render_qr_image_gray8,
 };
 pub use widgets::{
-    CatalogEntry, DEFAULT_FRONTLIGHT_PRESETS, FrontlightPreset, KeyboardAction, KeyboardOutcome,
-    PopoverItem, VirtualListWindow, action_button, apply_keyboard_action, bottom_nav,
-    catalog_shell, cover_card, empty_state, filter_chip, frontlight_panel, icon_button,
-    modal_backdrop, modal_dialog, page_bar, page_bar_with_labels, page_header, popover_menu,
-    radio_row, reader_header,
-    reader_toolbar, refresh_policy_panel, segmented_control, sleep_screen, slider, tab_strip,
-    toast, toggle_row, touch_keyboard, virtual_list, virtual_list_range, waiting_indicator,
+    ButtonVariant, ChapterRowModel, ChapterTrailing, EpisodeCellModel, FilterOverflowPlan,
+    HeaderAction, JumpPageEntry, KeyboardAction, KeyboardOutcome, ModalOptionItem, PopoverItem,
+    SegmentMode, SelectionBarModel, VirtualListWindow, action_button, action_button_styled,
+    apply_keyboard_action, bar_button, bookmark_row, bottom_nav, cell_slider, chapter_row,
+    continuous_slider, cover_card, download_progress_bar, empty_state, empty_state_with_actions,
+    episode_cell, filter_tab_strip, icon_button, icon_button_opt, inline_switch, jump_list,
+    keyword_tag, list_toolbar, modal_backdrop, modal_dialog, modal_option_dialog, page_header,
+    page_header_multi, pager, plan_filter_tabs, popover_menu, section_header, segmented_control,
+    segmented_control_with_mode, selection_bar, sleep_screen, square_switch, status_bar,
+    switch_row, tab_strip, tab_strip_styled, toast, toast_overlay, touch_keyboard, virtual_list,
+    virtual_list_range, waiting_indicator,
 };

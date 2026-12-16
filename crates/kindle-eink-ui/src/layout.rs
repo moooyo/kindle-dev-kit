@@ -6,7 +6,7 @@
 use crate::arena::{FrameArena, HitBox, NodeId, NodeKind};
 use crate::font::FontRegistry;
 use crate::theme::ThemeMetrics;
-use crate::types::{Align, Justify, RectI32, Size};
+use crate::types::{Align, Justify, PressStyle, RectI32, Size};
 
 /// Reusable scratch buffers eliminating per-node heap `Vec` allocations during
 /// [`compute_layout`] Measure and Arrange recursion.
@@ -71,6 +71,7 @@ pub fn compute_layout_with_scratch<A: Clone>(
     arena.clip_rects.resize(n, RectI32::ZERO);
     arena.resolved_modal_barriers.clear();
     arena.hit_boxes.clear();
+    arena.long_press_hit_boxes.clear();
     scratch.clear();
     scratch.measured_avail_w.resize(n, -1);
 
@@ -169,6 +170,52 @@ pub fn compute_layout_with_scratch<A: Clone>(
             .resolved_modal_barriers
             .push((b_rect, arena.hit_boxes.len()));
         next_barrier += 1;
+    }
+
+    // Resolve long-press bindings with the same modal-occlusion rules.
+    arena
+        .long_press_hit_boxes
+        .reserve(arena.long_press_bindings.len());
+    for (node, action, watermark) in &arena.long_press_bindings {
+        let visual_rect = arena.rect(*node);
+        let node_clip = arena
+            .clip_rects
+            .get(node.0 as usize)
+            .copied()
+            .unwrap_or(viewport);
+        let visible_rect = visual_rect.intersect(node_clip);
+        if visible_rect.is_empty() {
+            continue;
+        }
+        let clamp_bounds = if node_clip.w >= min_touch && node_clip.h >= min_touch {
+            node_clip
+        } else {
+            viewport
+        };
+        let touch_rect = visible_rect.expand_to_min_clamped(min_touch, min_touch, clamp_bounds);
+        if has_barriers {
+            let occluded = arena.modal_barrier_nodes.iter().any(|&(b_node, b_watermark)| {
+                if *watermark >= b_watermark {
+                    return false;
+                }
+                let b_rect = arena
+                    .rects
+                    .get(b_node.0 as usize)
+                    .copied()
+                    .unwrap_or(RectI32::ZERO);
+                !b_rect.is_empty() && b_rect.intersect(touch_rect) == touch_rect
+            });
+            if occluded {
+                continue;
+            }
+        }
+        arena.long_press_hit_boxes.push(HitBox {
+            node: *node,
+            action: action.clone(),
+            press_style: PressStyle::None,
+            visual_rect: visible_rect,
+            touch_rect,
+        });
     }
 }
 
@@ -898,6 +945,16 @@ pub fn hit_test<A>(arena: &FrameArena<A>, x: i32, y: i32) -> Option<(usize, &Hit
         .map(|(rel_idx, hb)| (min_idx + rel_idx, hb))
 }
 
+/// Find the topmost long-press hit box containing logical point `(x, y)`.
+pub fn hit_test_long_press<A>(arena: &FrameArena<A>, x: i32, y: i32) -> Option<(usize, &HitBox<A>)> {
+    arena
+        .long_press_hit_boxes
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, hb)| hb.touch_rect.contains(x, y))
+}
+
 /// Return `true` iff logical point `(x, y)` lies within an active modal
 /// event-capture barrier (preventing background gesture/swipe fallthrough).
 #[inline]
@@ -976,13 +1033,13 @@ mod tests {
                         ui.spacer(Size::Flex(1), Size::Fixed(200));
                     }
                 });
-                footer = ui.spacer(Size::Flex(1), Size::Fixed(theme.page_bar_height));
+                footer = ui.spacer(Size::Flex(1), Size::Fixed(theme.toolbar_height));
             });
         }
         compute_layout(&mut arena, 930, 1240, &theme, &fonts);
         assert_eq!(arena.rect(header), RectI32::new(0, 0, 930, 72));
-        assert_eq!(arena.rect(body), RectI32::new(0, 72, 930, 1240 - 72 - 68));
-        assert_eq!(arena.rect(footer), RectI32::new(0, 1240 - 68, 930, 68));
+        assert_eq!(arena.rect(body), RectI32::new(0, 72, 930, 1240 - 72 - 74));
+        assert_eq!(arena.rect(footer), RectI32::new(0, 1240 - 74, 930, 74));
     }
 
     #[test]

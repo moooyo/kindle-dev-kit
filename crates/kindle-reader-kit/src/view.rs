@@ -12,9 +12,9 @@ use kindle_eink_ui::types::{
     Align, BoxStyle, Edges, ImageFit, Justify, LayoutStyle, PressStyle, Size, TextAlign, TextStyle,
 };
 use kindle_eink_ui::widgets::{
-    action_button, empty_state, filter_chip, icon_button, segmented_control, slider, toggle_row,
+    action_button, cell_slider, continuous_slider, empty_state, icon_button, inline_switch,
+    segmented_control, switch_row,
 };
-use kindle_hw::frontlight::FRONTLIGHT_MAX_LEVEL;
 use kindle_hw::refresh_policy::RefreshPreset;
 use kindle_imaging::SpatialDither;
 
@@ -530,15 +530,17 @@ fn render_bottom_bar<A, F>(
                             },
                         );
                     } else {
+                        let pct_lbl = format!("{pct}%");
                         ui.panel(LayoutStyle::fill_width(), BoxStyle::default(), |ui| {
-                            slider(
+                            continuous_slider(
                                 ui,
-                                &page_summary,
                                 i32::from(pct),
                                 0,
                                 100,
                                 5,
-                                Some(&format!("{pct}%")),
+                                &pct_lbl,
+                                false,
+                                true,
                                 |val| {
                                     map_action(ReaderAction::ScrubToPercent(
                                         val.clamp(0, 100) as u8
@@ -839,51 +841,24 @@ fn render_display_tab<A, F>(
         TextStyle::new(t.heading_size, t.palette.ink).with_bold(true),
     );
 
-    toggle_row(
+    switch_row(
         ui,
         "Dark Mode",
         None,
         d.dark_mode,
-        map_action(ReaderAction::ToggleDarkMode),
+        true,
+        Some(map_action(ReaderAction::ToggleDarkMode)),
     );
 
-    slider(
-        ui,
-        "Frontlight",
-        i32::from(d.frontlight_brightness),
-        0,
-        i32::from(FRONTLIGHT_MAX_LEVEL),
-        2,
-        Some(&format!(
-            "{}/{}",
-            d.frontlight_brightness, FRONTLIGHT_MAX_LEVEL
-        )),
-        |val| {
-            map_action(ReaderAction::SetFrontlightBrightness(
-                val.clamp(0, i32::from(FRONTLIGHT_MAX_LEVEL)) as u8,
-            ))
-        },
-    );
+    cell_slider(ui, d.frontlight_brightness, true, |val| {
+        map_action(ReaderAction::SetFrontlightBrightness(val))
+    });
 
     // KPW6 and Scribe (with frontlight) both support hardware warmth.
     if d.supports_warmth {
-        slider(
-            ui,
-            "Warmth",
-            i32::from(d.frontlight_warmth),
-            0,
-            i32::from(FRONTLIGHT_MAX_LEVEL),
-            2,
-            Some(&format!(
-                "{}/{}",
-                d.frontlight_warmth, FRONTLIGHT_MAX_LEVEL
-            )),
-            |val| {
-                map_action(ReaderAction::SetFrontlightWarmth(
-                    val.clamp(0, i32::from(FRONTLIGHT_MAX_LEVEL)) as u8,
-                ))
-            },
-        );
+        cell_slider(ui, d.frontlight_warmth, true, |val| {
+            map_action(ReaderAction::SetFrontlightWarmth(val))
+        });
     }
 
     let refresh_idx = match d.refresh_preset {
@@ -1051,25 +1026,27 @@ fn render_text_settings_tab<A, F>(
             .with_justify(Justify::SpaceBetween)
             .with_gap(t.gap_sm),
         |ui| {
-            filter_chip(
+            inline_switch(
                 ui,
                 "Justify",
                 txt.alignment == TextAlignment::Justify,
-                map_action(ReaderAction::SetTextAlignment(
+                true,
+                Some(map_action(ReaderAction::SetTextAlignment(
                     if txt.alignment == TextAlignment::Justify {
                         TextAlignment::Left
                     } else {
                         TextAlignment::Justify
                     },
-                )),
+                ))),
             );
-            filter_chip(
+            inline_switch(
                 ui,
                 "CJK Squeeze",
                 txt.cjk_squeeze,
-                map_action(ReaderAction::ToggleCjkSqueeze),
+                true,
+                Some(map_action(ReaderAction::ToggleCjkSqueeze)),
             );
-            filter_chip(
+            inline_switch(
                 ui,
                 if txt.orientation == TextOrientation::Vertical {
                     "Vertical"
@@ -1077,20 +1054,22 @@ fn render_text_settings_tab<A, F>(
                     "Horiz"
                 },
                 txt.orientation == TextOrientation::Vertical,
-                map_action(ReaderAction::SetTextOrientation(
+                true,
+                Some(map_action(ReaderAction::SetTextOrientation(
                     if txt.orientation == TextOrientation::Vertical {
                         TextOrientation::Horizontal
                     } else {
                         TextOrientation::Vertical
                     },
-                )),
+                ))),
             );
             if t.scribe {
-                filter_chip(
+                inline_switch(
                     ui,
                     "EMR Ink",
                     txt.emr_ink_enabled,
-                    map_action(ReaderAction::ToggleEmrInk),
+                    true,
+                    Some(map_action(ReaderAction::ToggleEmrInk)),
                 );
             }
         },
@@ -1217,14 +1196,16 @@ fn render_comic_settings_tab<A, F>(
         dither_idx,
     );
 
-    slider(
+    let contrast_lbl = format!("{:+}", comic.contrast);
+    continuous_slider(
         ui,
-        "Contrast",
         comic.contrast,
         -60,
         60,
         10,
-        Some(&format!("{:+}", comic.contrast)),
+        &contrast_lbl,
+        false,
+        true,
         |val| map_action(ReaderAction::SetComicContrast(val)),
     );
 
@@ -1234,19 +1215,21 @@ fn render_comic_settings_tab<A, F>(
             .with_justify(Justify::SpaceBetween)
             .with_gap(t.gap_sm),
         |ui| {
-            filter_chip(
+            inline_switch(
                 ui,
                 "Smart Crop",
                 comic.smart_crop,
-                map_action(ReaderAction::ToggleSmartCrop),
+                true,
+                Some(map_action(ReaderAction::ToggleSmartCrop)),
             );
-            filter_chip(
+            inline_switch(
                 ui,
                 &format!("Sharpen {:.1}", comic.sharpen),
                 comic.sharpen > 0.05,
-                map_action(ReaderAction::SetComicSharpenPercent(
+                true,
+                Some(map_action(ReaderAction::SetComicSharpenPercent(
                     if comic.sharpen > 0.05 { 0 } else { 80 },
-                )),
+                ))),
             );
             action_button(
                 ui,
@@ -1285,12 +1268,13 @@ fn render_extensions_tab<A, F>(
 
     let max_rows = if t.scribe { 6 } else if t.landscape { 3 } else { 4 };
     for slot in controller.panel.extensions.iter().take(max_rows) {
-        toggle_row(
+        switch_row(
             ui,
             &slot.label,
             None,
             slot.active,
-            map_action(ReaderAction::Extension(slot.id.clone())),
+            true,
+            Some(map_action(ReaderAction::Extension(slot.id.clone()))),
         );
     }
 }

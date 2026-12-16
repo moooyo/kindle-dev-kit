@@ -5,7 +5,7 @@ use kindle_eink_ui::arena::Ui;
 use kindle_eink_ui::icons::IconId;
 use kindle_eink_ui::types::{Align, BoxStyle, Edges, Justify, LayoutStyle, PressStyle};
 use kindle_eink_ui::widgets::{
-    bottom_nav, empty_state, page_bar_with_labels, page_header, toast, waiting_indicator,
+    bottom_nav, empty_state, page_header, pager, toast, waiting_indicator,
 };
 
 /// Top page header configuration for [`render_shell_frame`].
@@ -102,7 +102,7 @@ pub fn render_waiting_overlay<A>(ui: &mut Ui<'_, A>, title: &str, detail: Option
             .with_align(Align::Center)
             .with_justify(Justify::Center),
         |ui| {
-            waiting_indicator(ui, title, detail);
+            waiting_indicator(ui, title, detail, None);
         },
     );
 }
@@ -141,13 +141,14 @@ pub fn render_shell_frame<A: Clone>(
             ui.vstack(LayoutStyle::fill(), body);
 
             if let Some(bar) = page_bar {
-                page_bar_with_labels(
+                let _ = (bar.prev_label, bar.next_label);
+                pager(
                     ui,
                     bar.current_page,
                     bar.total_pages,
-                    bar.prev_label,
-                    bar.next_label,
+                    false,
                     bar.on_prev,
+                    None,
                     bar.on_next,
                 );
             }

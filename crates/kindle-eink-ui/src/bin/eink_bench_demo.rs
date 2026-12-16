@@ -34,6 +34,7 @@ use kindle_eink_ui::arena::Ui;
 use kindle_eink_ui::diff::{DamagePlan, DamageRegion};
 use kindle_eink_ui::font::FontRegistry;
 use kindle_eink_ui::headless::HeadlessBackend;
+use kindle_eink_ui::i18n::KeyboardStrings;
 use kindle_eink_ui::icons::IconId;
 use kindle_eink_ui::runtime::{AppContext, DisplayBackend, EinkApp, EinkRuntime};
 use kindle_eink_ui::surface::{PhysicalSurface, Rotation, SurfaceGeometry};
@@ -44,9 +45,9 @@ use kindle_eink_ui::types::{
     RefreshIntent, Size, SurfaceClass,
 };
 use kindle_eink_ui::widgets::{
-    CatalogEntry, KeyboardAction, PopoverItem, bottom_nav, catalog_shell, cover_card, filter_chip,
-    frontlight_panel, page_bar, page_header, popover_menu, reader_header, reader_toolbar,
-    refresh_policy_panel, sleep_screen, touch_keyboard,
+    ChapterRowModel, ChapterTrailing, KeyboardAction, PopoverItem, action_button, bottom_nav,
+    cell_slider, chapter_row, cover_card, page_header, pager, popover_menu, segmented_control,
+    sleep_screen, tab_strip, touch_keyboard,
 };
 use kindle_hw::profile::DeviceProfile;
 use kindle_hw::refresh::SwipeDirection;
@@ -96,6 +97,7 @@ enum SearchTarget {
     Library,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DemoAction {
     OpenBook(usize),
@@ -343,19 +345,21 @@ impl EinkApp for DemoApp {
                         Some((IconId::Search, DemoAction::OpenSearch)),
                     );
                     if self.suite == SuiteMode::Full {
-                        ui.hstack(
-                            LayoutStyle::fill_width()
-                                .with_padding(Edges::vh(t.gap_sm, t.margin))
-                                .with_gap(t.gap_sm),
-                            |ui| {
-                                filter_chip(ui, "Unread", self.unread_only, DemoAction::ToggleFilter(0));
-                                filter_chip(
-                                    ui,
-                                    "Downloaded",
-                                    self.downloaded_only,
-                                    DemoAction::ToggleFilter(1),
-                                );
-                            },
+                        let active_filter = if self.unread_only {
+                            1
+                        } else if self.downloaded_only {
+                            2
+                        } else {
+                            0
+                        };
+                        tab_strip(
+                            ui,
+                            &[
+                                ("All", DemoAction::BackToShelf),
+                                ("Unread", DemoAction::ToggleFilter(0)),
+                                ("Downloaded", DemoAction::ToggleFilter(1)),
+                            ],
+                            active_filter,
                         );
                     }
                     ui.grid(
@@ -382,6 +386,7 @@ impl EinkApp for DemoApp {
                                     cover,
                                     Some(&prog),
                                     DemoAction::OpenBook(idx),
+                                    None,
                                 );
                             }
                         },
@@ -398,11 +403,19 @@ impl EinkApp for DemoApp {
                             0,
                         );
                     } else {
-                        page_bar(ui, 1, 3, None, Some(DemoAction::Noop));
+                        pager(ui, 1, 3, false, None, None, Some(DemoAction::Noop));
                     }
                 });
             }
             Screen::Search => {
+                let kb_strings = KeyboardStrings {
+                    mode_zh: "中".to_owned(),
+                    mode_en: "EN".to_owned(),
+                    mode_num: "123".to_owned(),
+                    mode_abc: "ABC".to_owned(),
+                    space_pinyin: "拼音".to_owned(),
+                    space_en: "Space".to_owned(),
+                };
                 ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
                     page_header(
                         ui,
@@ -425,15 +438,21 @@ impl EinkApp for DemoApp {
                                 Some(DemoAction::ClearSearch),
                             );
                             ui.spacer(Size::Fixed(1), Size::Flex(1));
-                            touch_keyboard(ui, &self.ime, &self.dict, DemoAction::ImeKey);
+                            touch_keyboard(
+                                ui,
+                                &self.ime,
+                                &self.dict,
+                                &kb_strings,
+                                "Search",
+                                DemoAction::ImeKey,
+                            );
                         },
                     );
                 });
             }
             Screen::Reader => {
                 let book_title = format!("Book #{}: Native E-Ink", self.selected_book + 1);
-                let page_label = format!("{} / {}", self.page_index + 1, self.total_pages);
-                let ratio = (self.page_index + 1) as f32 / (self.total_pages as f32);
+                let _page_label = format!("{} / {}", self.page_index + 1, self.total_pages);
 
                 ui.zstack(LayoutStyle::fill(), |ui| {
                     if self.suite == SuiteMode::Full {
@@ -469,31 +488,21 @@ impl EinkApp for DemoApp {
                         ui.vstack(
                             LayoutStyle::fill().with_justify(Justify::SpaceBetween),
                             |ui| {
-                                reader_header(
+                                page_header(
                                     ui,
                                     &book_title,
-                                    Some(&page_label),
-                                    DemoAction::BackToShelf,
-                                    Some((self.bookmarked, DemoAction::ToggleBookmark)),
-                                    Some(DemoAction::OpenPopover),
+                                    Some((IconId::Back, DemoAction::BackToShelf)),
+                                    Some((IconId::Bookmark, DemoAction::ToggleBookmark)),
                                 );
                                 ui.spacer(Size::Fixed(1), Size::Flex(1));
-                                reader_toolbar(
+                                bottom_nav(
                                     ui,
                                     &[
-                                        (IconId::Toc, "TOC", false, DemoAction::OpenCatalog),
-                                        (IconId::Prev, "Prev", false, DemoAction::PrevPage),
-                                        (IconId::Next, "Next", false, DemoAction::NextPage),
-                                        (IconId::Light, "Light", false, DemoAction::OpenFrontlight),
-                                        (
-                                            IconId::Settings,
-                                            "Refresh",
-                                            false,
-                                            DemoAction::OpenRefreshPolicy,
-                                        ),
+                                        (IconId::Toc, "TOC", DemoAction::OpenCatalog),
+                                        (IconId::Light, "Display", DemoAction::OpenFrontlight),
+                                        (IconId::Sliders, "Text", DemoAction::OpenRefreshPolicy),
                                     ],
-                                    ratio,
-                                    &page_label,
+                                    0,
                                 );
                             },
                         );
@@ -502,86 +511,107 @@ impl EinkApp for DemoApp {
             }
             Screen::Frontlight => {
                 ui.panel(
-                    LayoutStyle::fill().with_justify(Justify::End),
-                    BoxStyle::solid(t.palette.pale),
+                    LayoutStyle::fill()
+                        .with_padding(Edges::all(t.margin))
+                        .with_gap(t.gap_md)
+                        .with_justify(Justify::End),
+                    BoxStyle::solid(t.palette.paper),
                     |ui| {
-                        frontlight_panel(
+                        cell_slider(ui, self.brightness, true, DemoAction::SetBrightness);
+                        cell_slider(ui, self.warmth, true, DemoAction::SetWarmth);
+                        action_button(
                             ui,
-                            self.brightness,
-                            self.warmth,
+                            "Close",
+                            None,
+                            false,
                             true,
-                            DemoAction::SetBrightness,
-                            DemoAction::SetWarmth,
-                            DemoAction::SetLightPreset,
                             Some(DemoAction::OpenBook(self.selected_book)),
                         );
                     },
                 );
             }
             Screen::RefreshPolicy => {
+                let preset_idx = match self.refresh_preset {
+                    RefreshPreset::HighQuality => 0,
+                    RefreshPreset::Normal => 1,
+                    RefreshPreset::Fast => 2,
+                    RefreshPreset::KindleSwipe => 3,
+                };
                 ui.panel(
-                    LayoutStyle::fill().with_justify(Justify::End),
-                    BoxStyle::solid(t.palette.pale),
+                    LayoutStyle::fill()
+                        .with_padding(Edges::all(t.margin))
+                        .with_gap(t.gap_md)
+                        .with_justify(Justify::End),
+                    BoxStyle::solid(t.palette.paper),
                     |ui| {
-                        refresh_policy_panel(
+                        segmented_control(
                             ui,
-                            self.refresh_preset,
-                            self.full_every,
-                            DemoAction::SetRefreshPreset,
-                            DemoAction::SetFullEvery,
+                            &[
+                                ("Quality", DemoAction::SetRefreshPreset(RefreshPreset::HighQuality)),
+                                ("Balanced", DemoAction::SetRefreshPreset(RefreshPreset::Normal)),
+                                ("Fast", DemoAction::SetRefreshPreset(RefreshPreset::Fast)),
+                                ("Kindle", DemoAction::SetRefreshPreset(RefreshPreset::KindleSwipe)),
+                            ],
+                            preset_idx,
+                        );
+                        action_button(
+                            ui,
+                            "Full Refresh",
+                            Some(IconId::Refresh),
+                            true,
+                            true,
                             Some(DemoAction::ManualCleanFlash),
-                            Some(DemoAction::OpenBook(self.selected_book)),
                         );
                     },
                 );
             }
             Screen::Catalog => {
-                catalog_shell(
-                    ui,
-                    "Table of Contents",
-                    &[
-                        CatalogEntry {
-                            title: "Chapter 1: Silent Spring",
-                            meta: Some("p. 1"),
-                            current: self.current_chapter == 0,
-                            action: DemoAction::SelectChapter(0),
+                ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
+                    page_header(
+                        ui,
+                        "Table of Contents",
+                        Some((IconId::Back, DemoAction::OpenBook(self.selected_book))),
+                        None,
+                    );
+                    let rows = [
+                        ("1", "Chapter 1: Silent Spring", "p. 1"),
+                        ("2", "Chapter 2: Three-Body", "p. 28"),
+                        ("3", "Chapter 3: The Shooter", "p. 64"),
+                        ("4", "Chapter 4: Red Coast", "p. 102"),
+                    ];
+                    ui.vstack(
+                        LayoutStyle::fill().with_padding(Edges::vh(0, t.margin)),
+                        |ui| {
+                            for (idx, (num, title, meta)) in rows.iter().enumerate() {
+                                chapter_row(
+                                    ui,
+                                    &ChapterRowModel {
+                                        index_label: num,
+                                        title,
+                                        sub_line: None,
+                                        is_current: self.current_chapter == idx,
+                                        is_read: idx < self.current_chapter,
+                                        has_bookmark: false,
+                                        trailing: ChapterTrailing::Text(meta),
+                                        batch_selected: None,
+                                        enabled: true,
+                                        on_tap: Some(DemoAction::SelectChapter(idx)),
+                                    },
+                                );
+                            }
+                            pager(ui, 1, 4, false, None, None, Some(DemoAction::Noop));
                         },
-                        CatalogEntry {
-                            title: "Chapter 2: Three-Body",
-                            meta: Some("p. 28"),
-                            current: self.current_chapter == 1,
-                            action: DemoAction::SelectChapter(1),
-                        },
-                        CatalogEntry {
-                            title: "Chapter 3: The Shooter",
-                            meta: Some("p. 64"),
-                            current: self.current_chapter == 2,
-                            action: DemoAction::SelectChapter(2),
-                        },
-                        CatalogEntry {
-                            title: "Chapter 4: Red Coast",
-                            meta: Some("p. 102"),
-                            current: self.current_chapter == 3,
-                            action: DemoAction::SelectChapter(3),
-                        },
-                    ],
-                    1,
-                    4,
-                    DemoAction::OpenBook(self.selected_book),
-                    None,
-                    Some(DemoAction::Noop),
-                );
+                    );
+                });
             }
             Screen::Popover => {
                 ui.zstack(LayoutStyle::fill(), |ui| {
                     ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
-                        reader_header(
+                        page_header(
                             ui,
                             "Reader View",
-                            Some("1 / 4"),
-                            DemoAction::BackToShelf,
-                            Some((self.bookmarked, DemoAction::ToggleBookmark)),
-                            Some(DemoAction::OpenPopover),
+                            Some((IconId::Back, DemoAction::BackToShelf)),
+                            Some((IconId::More, DemoAction::OpenPopover)),
                         );
                     });
                     ui.vstack(
@@ -599,7 +629,7 @@ impl EinkApp for DemoApp {
                                         .with_icon(IconId::Refresh),
                                     PopoverItem::new("Table of Contents", DemoAction::OpenCatalog)
                                         .with_icon(IconId::Toc)
-                                        .with_checked(true),
+                                        .with_selected(true),
                                     PopoverItem::new("Sleep Cover", DemoAction::EnterSleep)
                                         .with_icon(IconId::Power),
                                 ],
@@ -612,7 +642,8 @@ impl EinkApp for DemoApp {
                 sleep_screen(
                     ui,
                     "Three-Body Problem",
-                    Some("Sleeping - Press power button to resume"),
+                    Some("Sleeping"),
+                    Some("Press power button to resume"),
                     self.covers.first().cloned(),
                 );
             }

@@ -16,7 +16,7 @@ use crate::diff::{DamagePlan, DamageRegion, TileDiffer, rects_overlap};
 use crate::display_list::DisplayList;
 use crate::font::FontRegistry;
 use crate::input::{Gesture, GestureRecognizer, TouchEvent};
-use crate::layout::{compute_layout, hit_test, is_blocked_by_modal};
+use crate::layout::{compute_layout, hit_test, hit_test_long_press, is_blocked_by_modal};
 use crate::surface::{PhysicalSurface, Rotation, SurfaceGeometry};
 use crate::theme::ThemeMetrics;
 use crate::types::{PressStyle, RefreshIntent, SurfaceClass};
@@ -825,7 +825,10 @@ impl<App: EinkApp, B: DisplayBackend> EinkRuntime<App, B> {
                 }
             }
             Gesture::LongPress { x, y } => {
-                if !is_blocked_by_modal(&self.arena, x, y) {
+                if let Some((_, hb)) = hit_test_long_press(&self.arena, x, y) {
+                    let action = hb.action.clone();
+                    self.app.update(action, &mut ctx);
+                } else if !is_blocked_by_modal(&self.arena, x, y) {
                     self.app.on_gesture(gesture, &mut ctx);
                 }
             }

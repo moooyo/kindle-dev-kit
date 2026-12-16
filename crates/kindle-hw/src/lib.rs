@@ -9,7 +9,7 @@ pub use kindle_epdc::{
 };
 pub use kindle_ipc::{kipc_wire, supervisor_protocol, supervisor_sock, wake_pipe};
 pub use kindle_os::{
-    child_pool, frontlight, gestures, input_discovery, powerd_props, system, wake_guard,
+    child_pool, frontlight, gestures, input_discovery, powerd_props, status, system, wake_guard,
 };
 pub use kindle_storage::{
     archive_guard, disk_cache, memory_governor, sqlite_pragma, storage_io, weighted_lru,
@@ -71,6 +71,10 @@ pub use kindle_storage::storage_io::{MAX_RECORD_BYTES, PrivateRecordDir};
 pub use kindle_os::powerd_props::{
     BATTERY_MAX_PERCENT, POWERD_SERVICE, PROP_AMBER_LEVEL, PROP_BATT_LEVEL, PROP_FL_INTENSITY,
     PROP_TOUCH_SCREENSAVER_TIMEOUT, PowerdLipcTransport, PowerdPropError, PowerdProps,
+};
+pub use kindle_os::status::{
+    DEFAULT_STATUS_POLL_INTERVAL, SystemStatusProvider, SystemStatusSnapshot,
+    read_battery_from_sysfs, read_wifi_up_from_sysfs,
 };
 pub use kindle_epdc::profile::DeviceProfile;
 pub use kindle_epdc::refresh::{

@@ -687,6 +687,51 @@ def check_app(app_root: Path) -> list[str]:
     return errors
 
 
+_CJK_CHAR_RE = re.compile(r"[一-鿿]")
+
+
+def check_design_handoff_i18n(root: Path) -> list[str]:
+    """Validate canonical docs/design-handoff/i18n-zh-CN.json and enforce D1=C
+    (zero hardcoded CJK UI strings in production kindle-eink-ui widget modules)."""
+    errors: list[str] = []
+    catalog_path = root / "docs" / "design-handoff" / "i18n-zh-CN.json"
+    if catalog_path.is_file():
+        import json
+
+        try:
+            data = json.loads(catalog_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            errors.append(f"docs/design-handoff/i18n-zh-CN.json: invalid JSON ({exc})")
+        else:
+            if not isinstance(data, dict) or not data:
+                errors.append("docs/design-handoff/i18n-zh-CN.json: must be a non-empty JSON object")
+            else:
+                for key, val in data.items():
+                    if not isinstance(key, str) or not key.startswith("suite."):
+                        errors.append(
+                            f"docs/design-handoff/i18n-zh-CN.json: key {key!r} must start with 'suite.'"
+                        )
+                    if not isinstance(val, str) or not val.strip():
+                        errors.append(
+                            f"docs/design-handoff/i18n-zh-CN.json: key {key!r} must map to a non-empty string"
+                        )
+
+    widgets_dir = root / "crates" / "kindle-eink-ui" / "src" / "widgets"
+    if widgets_dir.is_dir():
+        for rs in sorted(widgets_dir.glob("*.rs")):
+            if rs.name == "tests.rs":
+                continue
+            for lineno, line in enumerate(rs.read_text(encoding="utf-8").splitlines(), start=1):
+                stripped = line.lstrip()
+                if stripped.startswith("//"):
+                    continue
+                if _CJK_CHAR_RE.search(line):
+                    errors.append(
+                        f"{rs.relative_to(root)}:{lineno}: hardcoded CJK character in production widget code (violates D1=C App-injected i18n)"
+                    )
+    return errors
+
+
 def run_all_checks(root: Path, *, check_doc_links: bool = True) -> list[str]:
     errors: list[str] = []
     errors.extend(check_crate_dependency_budgets(root))
@@ -695,6 +740,7 @@ def run_all_checks(root: Path, *, check_doc_links: bool = True) -> list[str]:
     errors.extend(check_template_build_profiles(root))
     errors.extend(check_required_notices(root))
     errors.extend(check_posix_shell_scripts(root))
+    errors.extend(check_design_handoff_i18n(root))
     if check_doc_links:
         errors.extend(check_project_markdown_links(root))
     return errors

@@ -417,7 +417,7 @@ fn golden_production_scenes_ksc_and_kpw6_light_dark_0_180_invariants() {
                             ui,
                             "Confirm Action",
                             "Delete cached chapter data? User highlights are preserved.",
-                            ("Delete", 2u8),
+                            Some(("Delete", 2u8)),
                             Some(("Cancel", 1u8)),
                         );
                     });

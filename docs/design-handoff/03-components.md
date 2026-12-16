@@ -1,0 +1,194 @@
+# 03 · Components
+
+All components exist for both devices. Sizes are `KS1 / KPW6`. Each section names the reference artboards (`screens/…png`, `prototype/…dc.html`) and the closest existing widget in `kindle-dev-kit`. "Change" notes are summarized again in `08-spec-delta.md`.
+
+Common rules for every control: square corners (P4); press = whole hit area inverted (P3); selected = inverted (+ bold for fixed-width controls), never a checkmark (P14); size fixed by the longest state (P15); hit area ≥ 56 / 48 (P7); disabled = `paper` + `line` frame + `disabled` text.
+
+---
+
+## A. Primitives — `C1-Primitives-KS1` / `-KPW6` / `-KS1-Dark`
+
+### A1 Action button · `widgets::action_button`
+- Height = touch (56 / 48). **Fixed width set by the longest label of all its states**, not by the current label.
+- Primary: `accent_bg` fill, bold `accent_fg` text. Secondary: `paper` + 2px `ink` frame.
+- "Active" (toggled) secondary button, e.g. 加入书架 → 已在书架, inverts like a selection. Width, weight and icon slot stay the same; keep the two labels the same length.
+- Disabled: `paper`, `line` frame, `disabled` text. Pressed: inverted.
+
+### A2 Icon button · `widgets::icon_button`
+- 56×56 / 48×48 square hit area, icon 24 / 22 centered, stroke 1.9. Active = stroke 2.2 or filled variant (bookmark). Pressed = inverted square.
+
+### A3 Segmented control · `widgets::segmented_control`
+- Height = touch, 2–5 segments of equal width, outer 2px `ink` frame, 1px `ink` dividers.
+- Selected segment: `accent_bg` fill + bold `accent_fg`. No checkmark.
+- Disabled (whole control): `paper`, `line` frame and dividers, `disabled` text. If the setting is fixed to one value, show **one** segment with that value in disabled style (e.g. 全刷间隔 = 「每页全刷」 under 画质).
+- A segment must not be narrower than two CJK characters plus padding. If it doesn't fit, split the row (reader panels) rather than shrink.
+- Settings rows use a fixed width: **344 / 300**, right-aligned.
+
+### A4 Switch (square) · replaces the ON/OFF pill in `widgets::toggle_row`
+- Track **64×32 / 56×28**, 2px frame, padding 2, square knob **24 / 20**.
+- Off: `paper` track, `ink` frame, `muted` knob on the **left**.
+- On: `accent_bg` track and frame, `accent_fg` knob on the **right**.
+- Disabled: `paper` track, `line` frame, `line` knob. The row title turns `disabled`.
+- Used only inside a row. The **whole row is the hit area**, label left and switch right. Never add 开/关 text. Pressed = the whole row inverted, with the text inset ≥ 20 / 16 (P16).
+- Reader panels use an inline variant: label text + switch, side by side in one row (e.g. 外观 → 深色模式 [■]).
+
+### A5 Keyword tag · `widgets::filter_chip` (restyle)
+- Height = touch, 2px `ink` frame, horizontal padding 16. Used for **search history and hot searches** only. Tap = run that search. **No selected state.**
+- List filtering does not use chips; it uses underline tabs (C2).
+
+### A6 Slider (continuous) · `widgets::slider` (rework)
+- Row: `−` button (touch square, bold) · track · `+` button · value (right, fixed width 48, can be text, e.g. 标准).
+- Track: 1px `line` rule; the filled part is a 4px `ink` bar. Thumb: **24 round**, `paper` fill with a 2px `ink` border, and solid `ink` while dragging. **The only round element in the system.**
+- Tap anywhere on the track to jump to that value; press and drag to scrub; `−` / `+` move one step.
+- Used for: 字号 (14–48, step 2), 行距 (1.2–2.4, step 0.1), 对比 (comic), and the comic chapter page scrubber.
+
+### A7 Cell slider · new widget
+- 24 cells, cell height 24, gap 4. Lit cells are solid `ink`, unlit cells `paper` with an `ink` frame.
+- Row layout: name · `−` · 24 cells · `+` · value (current number). The same component appears in the reader 显示 panel and in the settings 显示与刷新 group.
+- Tap a cell to set that level (1–24); drag across cells to scrub; `−` goes down to 0 (off). Range 0–24, step 1.
+- Used for **前光** and **色温** only. Hide the 色温 row on devices without warm LEDs. Hide both rows on devices without a frontlight.
+
+### A8 Text input · `widgets` text field (`text_input.rs`)
+- Height = touch; placeholder `muted`.
+- Focused: 2px `ink` frame, caret, a counter (e.g. `2/30`) and a clear `×` button (56 / 48 square).
+- **The clear slot is always reserved**, so the text area width doesn't change when text appears.
+
+### A9 Progress bar
+- Track 8 high, 1px `line` frame, `pale` track, `ink` fill, with a label (`42%`, 已完成, 已暂停, 排队中). Used in download lists only. Never as a standalone "reading progress" row: reading progress is part of a subtitle (`沈一舟 · 39%`).
+
+---
+
+## B. Navigation & shell — `C2-Navigation-*`
+
+### B1 Status bar · `kindle-app-shell::chrome`
+32 / 28 high. `HH:MM` on the left (never seconds). Wi-Fi icon and battery icon + `82%` on the right. Text at `meta` size, **bold**; horizontal padding = page margin. Present on every page and every reader menu state. Hidden only in pure immersive reading (P23).
+
+### B2 Page header · `widgets::page_header`
+72 / 60 high, bottom border 2px `ink`. Bold `title` single line with ellipsis. Optional left icon (back) and right icon buttons, flush with the page margin. Examples: 书架 (`search`, `more`), 设置 (`power`), ← 搜索结果.
+
+### B3 Bottom nav · `widgets::bottom_nav`
+- 74 / 64 high, top border 2px `accent_bg`, **4 or 5 equal items** (icon + `meta` label).
+- Current item: bold label + 4px `accent_bg` bar on the top edge. **No pressed state.** Switching happens on tap.
+- Fixed order: 书架 is always first and 设置 always last. App tabs go in between (`04-app-framework.md`).
+- On settings level 2 (KPW6), tapping the current 设置 item returns to level 1.
+
+### B4 Tab strip / underline tabs · `widgets::tab_strip`
+- Equal-width or fixed-width text tabs, bottom border 1px `ink` (on the shelf, 1px `weak_line`). Selected = bold + 4px `accent_bg` underline. **No pressed state.**
+- Used for: shelf filters, detail/catalog filters (全部 / 未读 / 已缓存 / 书签), search scope, reader drawer (目录 / 书签).
+- Filter tabs have a **fixed width per tab**, set by the longest label (e.g. 已缓存) so bold text doesn't shift neighbours.
+- If tabs don't fit in one line (shelf), the strip ends with 「更多…」, which opens a popover list of the rest (selected = inverted row). Never scroll horizontally. When a hidden filter is selected it is swapped into the strip, so only one item ever shows as selected.
+
+---
+
+## C. List kit — `C5-ListKit-KS1` / `-KPW6`
+
+Shared by detail pages, the catalog page and reader panels.
+
+### C1 Section header / selection bar (L1)
+- Normal: title + count (目录 · 共 24 章); on the right, text buttons (排序, 选择), no frames.
+- Batch mode replaces the **whole** header row: `×` in the back slot, 「已选 N 章」 at the same size and weight as the title. On the right: 本页全选 and 删除 N as text buttons, and **缓存 N** as the only primary (filled) button.
+- With 0 selected, only 本页全选 shows. If everything selected is cached, 缓存 is hidden. If nothing selected is cached, 删除 is hidden (P17).
+
+### C2 List toolbar (L2)
+- Left: fixed-width underline filter tabs (width = longest, 已缓存). Right: sort text button (icon `sort` + 正序 / 倒序), same style as L1 buttons.
+- Paging never goes in the toolbar. When the 书签 filter is on, the list is not sortable, so the sort button is **hidden**. Bookmarks keep creation order.
+
+### C3 Pager (L3) · replaces `widgets::page_bar`
+- `‹  n / N  ›` centered **under the last row of the list**. No frame, no bar, no top border.
+- Arrow hit areas 72×56 / 64×48. The page number is a fixed-width slot (96 / 80) with tabular digits.
+- The first/last page disables the matching arrow (disabled style, same place). With only 1 page the pager is **hidden**.
+- Tapping the number opens the jump list. While it is open, the number is inverted.
+
+### C4 Jump list (L4)
+- Opens **upward** from the page number. One row per page, rows 56 / 48: left 「第 N 页」, right that page's range (e.g. 第 145–168 章). The current page row is inverted.
+- 6 / 5 rows per screen. More pages page in groups with `‹ g / G ›` at the bottom of the list (no scrolling).
+- Ranges are computed from the **actual items on that page** under the current sort (in 倒序, 第 1 页 shows the highest chapters). For bookmarks the range is a count (`N 条`).
+- Tap a row to jump and close. Tap outside to close.
+
+### C5 Bar button (L5)
+- Text button = icon + text, no frame. The hit area is the full row height. Pressed = the whole block inverted.
+- Primary action = filled `accent_bg`, bold, **at most one per bar**.
+- Bar actions with no target are **hidden**. Panel/settings controls and pager arrows use **disabled** instead. All states keep the same width.
+
+### C6 Chapter row (L6)
+- Columns: index · title (+ sub-line) · status · trailing action.
+- Current chapter: 6px `accent_bg` bar on the left + bold title. Read: title in `secondary`. Has a bookmark: small filled bookmark after the title.
+- Trailing status column on every row: download icon / progress % / 已缓存 / lock + price (e.g. 30 币). Text right edges align with the download icon's right edge.
+- The sub-line only shows reading state (已读 / 读到 40% / 未读).
+- Batch mode: a square box replaces the index (the one allowed box, see P14). Cached rows can't be selected (disabled style).
+- Two-line rows: KS1 detail/catalog. Single-line: reader panel and KPW6.
+
+### C7 Episode cell (L7, comics)
+- The cell shows only 「第 N 话」 on one line. Free and purchased episodes are not marked. Prices appear only in the unlock dialog.
+- Top-right: lock (not unlocked) or bookmark. Bottom-right: downloaded mark. While downloading: a 4px progress bar along the bottom. Current: 6px left bar + bold. Read: `secondary` text.
+- Batch: a selected cell is fully inverted; a cell that can't be selected is disabled.
+
+### C8 Bookmark row (L8)
+- Bookmark icon · excerpt (1 line) · chapter + page (第十章 · 第 2 页) · trailing `trash` button.
+- Two-line in the catalog 书签 filter; single-line in the reader drawer.
+
+---
+
+## D. Display & input — `C4-Overlays-*` (crops of real pages)
+
+### D1 Frontlight & refresh rows
+The same row set is used in the reader 显示 panel (`06-reader.md`) and in settings → 显示与刷新 (`05-pages.md`), and both bind to the **same values**:
+- 前光: cell slider 0–24. 色温: cell slider 0–24. Each takes its own row (KS1 too).
+- 刷新 / 刷新策略: segmented **画质 · 均衡 · 快速 · Kindle**.
+  Mapping to `kindle-epdc::RefreshPreset`: 画质 = `HighQuality`, 均衡 = `Normal`, 快速 = `Fast`, Kindle = `KindleSwipe`.
+- 全刷 / 全刷间隔: segmented **关闭 · 3 页 · 6 页 · 10 页 · 20 页**. Editable only under 均衡 and Kindle. Under 画质 it is fixed to a single disabled segment 「每页全刷」. Under 快速 the whole control is disabled with no segment selected (the stored interval is kept for when the user switches back).
+- 立即全刷 (full refresh now) is a framed button **in the reader panel only**, next to 刷新.
+- Settings only: the sub-line under 刷新策略 follows the selection. 画质「每页全刷，残影最少」· 均衡「按间隔全刷，速度与画质平衡」· 快速「局刷优先，翻页最快」· Kindle「跟随 Kindle 系统设置」.
+
+### D2 Touch keyboard · `kindle-ime` + `widgets::touch_keyboard`
+- 406 / 344 high, `paper` base. Letter keys have a 2px dark-gray frame. Function keys (⇧ ⌫ 123 中/英) have a 2px `ink` frame and bold labels, **no gray fill**. The action key is `accent_bg` with `accent_fg` text, and its label depends on context: 搜索 / 完成 / 确定.
+- Row 1: raw pinyin (`yu'ye`). Row 2: candidates, with candidate paging `‹ ›` and collapse `×` grouped on the right.
+- 123 layout: digits row, symbols row (`- / : ; ( ) ¥ @ " "`), punctuation row (`。，、？！…` + ⌫), bottom row ABC · 中/英 · space(拼音) · action. With no pinyin typed, the candidate row shows common punctuation.
+- Dark version: `S-KS1-D5-Keyboard`.
+
+---
+
+## E. Overlays — `KS1-P5-Overlays` / `KPW6-P5-Overlays`
+
+No shadows, no backdrop dimming animation, 2px `accent_bg` frames, all rows/buttons ≥ touch.
+
+### E1 Modal dialog · `widgets::modal_dialog`
+- Centered, width **560 / 596**. 2px frame plus an outer **paper ring of 12 / 8** that separates it from content behind it.
+- Bold `heading` title, body ≤ 6 lines. Buttons right-aligned, with the primary one on the right (取消 | **清除**).
+- Tapping outside = cancel.
+- Used for confirmations (清除缓存 / 退出登录 / 退出应用), 点击翻页热区 (with diagrams), 换源, 简介 (full synopsis), 解锁 (comics).
+- List-style dialogs (热区 presets, 换源 sources, unlock options) use **inverted rows** for the selected option: a full-width row, with the text kept ≥ 20 / 16 from the edge. No radio boxes.
+
+### E2 Popover menu · `widgets::popover_menu`
+- Width **360 / 300**, attached to the lower edge of its anchor. The anchor shows as pressed (inverted) while open. Rows 60 / 52, label left and optional value right (刷新目录 · 2 小时前). Disabled rows use gray text.
+- Single-select groups (sort): the selected row is fully inverted. No check icon.
+
+### E3 Toast · `chrome::render_toast_overlay`
+- `accent_bg` box with `accent_fg` text (`caption`), auto-dismiss after **1.8 s**, not tappable.
+- Horizontally centered. Its bottom edge sits **24 px above the lowest bar or pager on screen**: bottom nav, reader bottom bar, list pager. When a reader panel is open, it sits 24 px above the panel's top edge; when the comic chapter strip is showing, above the strip. A toast never covers a control.
+
+### E4 Waiting bar · `widgets::waiting_indicator`
+- Static 2px **dashed** frame + static icon + title (正在加载目录) + detail (书海阁 · 已用 3 秒) + optional 取消 after a timeout. No animation.
+
+### E5 Empty state · `widgets::empty_state`
+- Icon (48 / 44, `muted`) + bold title + description (≤ 4 lines) + 1–2 actions. No illustrations. Example: 没有找到“雨夜书摊” / 换个关键词，或切换书源再试 / [切换书源] [清空关键词]. Shelf: 书架还是空的 / 搜索一本书加入书架，或导入本地 EPUB / TXT / [去搜索]. Comic: 去「发现」追一部漫画，或导入本地 CBZ / ZIP / [去发现].
+
+---
+
+## F. Settings kit — `C6-SettingsKit-KS1` / `-KPW6`
+
+The settings page is a **frame + rows**. Apps declare the groups and rows (`04-app-framework.md`). The kit only provides these row types. `kindle-app-shell::settings::SettingsRow` needs to be reshaped to exactly this set.
+
+Every row: title on the left (+ at most one gray `meta` sub-line), **exactly one control on the right**. Row height 72 / 60 with a sub-line, 60 / 52 without. 1px `weak_line` separators. Do not use cards, avatars, framed buttons, dashed slots or gray info blocks in settings.
+
+| Row | Look | Behaviour |
+|---|---|---|
+| **Switch** `T` | title (+sub) · square switch | Whole row toggles. Disabled: switch + title in disabled style (e.g. 默认跨页切半 when not applicable) |
+| **Value, read-only** `V` | title · value in `ink` | Not tappable (版本, 设备, 下载位置) |
+| **Value, run now** `V+act` | title (+sub) · value in `secondary`, **no ›** | Runs on tap, confirms with a toast (立即同步 → 「已同步」) |
+| **Value, opens** `V+chev` | title · value in `secondary` + `›` | Opens a dialog or sub-page (书源管理 › , 点击翻页热区 ›) |
+| **Value, dangerous** | same as "opens" | Always goes through a confirmation dialog (退出登录, 清除缓存). Never red text or a framed button |
+| **Slider** `S` | title · cell slider (− cells + value) | One slider per row (前光, 色温) |
+| **Segmented** `G` | title + sub-line that follows the selection · fixed-width segmented (344 / 300) | 2–5 options. Disabled whole / fixed single value as in A3 |
+
+After an action has nothing left to act on, the row becomes read-only. Example: once the cache is cleared, 清除缓存 shows 「无缓存」 as a read-only value with no `›`.

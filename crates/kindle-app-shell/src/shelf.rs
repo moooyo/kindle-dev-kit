@@ -5,7 +5,7 @@ use kindle_eink_ui::theme::ThemeMetrics;
 use kindle_eink_ui::types::{
     Align, BoxStyle, Edges, GrayImageRef, Justify, LayoutStyle, PressStyle, Size, TextStyle,
 };
-use kindle_eink_ui::widgets::{cover_card, filter_chip};
+use kindle_eink_ui::widgets::{ButtonVariant, action_button_styled, cover_card};
 
 /// One book/comic card inside [`render_cover_grid`].
 #[derive(Clone)]
@@ -59,6 +59,7 @@ pub fn render_cover_grid<A: Clone>(
                     item.cover.clone(),
                     item.meta,
                     item.action.clone(),
+                    None,
                 );
             }
         },
@@ -158,7 +159,19 @@ pub fn render_filter_chip_bar<A: Clone>(
                             .with_gap(t.gap_sm),
                         |ui| {
                             for (label, selected, action) in chips {
-                                filter_chip(ui, label, *selected, action.clone());
+                                action_button_styled(
+                                    ui,
+                                    label,
+                                    None,
+                                    if *selected {
+                                        ButtonVariant::Active
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
+                                    true,
+                                    None,
+                                    Some(action.clone()),
+                                );
                             }
                         },
                     );

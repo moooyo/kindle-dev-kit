@@ -282,7 +282,7 @@ impl EinkApp for ShellTestApp {
             }
             ShellScene::Popover => {
                 let items = [
-                    PopoverItem::new("Recent", ShellTestAction::Tab(0)).with_checked(true),
+                    PopoverItem::new("Recent", ShellTestAction::Tab(0)).with_selected(true),
                     PopoverItem::new("Title", ShellTestAction::Tab(1)),
                 ];
                 render_popover_overlay(

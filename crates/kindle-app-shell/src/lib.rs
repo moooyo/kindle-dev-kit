@@ -37,10 +37,7 @@ pub use search::{
     SearchBarModel, clamp_chip_label, render_keyword_chips, render_search_bar,
     render_search_results,
 };
-pub use settings::{
-    FrontlightPreset, SettingsRow, SettingsSection, frontlight_panel, refresh_policy_panel,
-    render_settings_sections,
-};
+pub use settings::{SettingsRow, SettingsSection, render_settings_sections};
 pub use shelf::{
     ShelfCardItem, ShelfListItem, render_cover_grid, render_filter_chip_bar, render_shelf_list,
     shelf_grid_dims,

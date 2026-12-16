@@ -4,10 +4,10 @@
 
 use kindle_eink_ui::arena::Ui;
 use kindle_eink_ui::icons::IconId;
-use kindle_eink_ui::types::{Align, BoxStyle, Edges, Justify, LayoutStyle, Size, TextStyle};
-use kindle_eink_ui::widgets::{action_button, radio_row, slider, toggle_row};
-
-pub use kindle_eink_ui::widgets::{FrontlightPreset, frontlight_panel, refresh_policy_panel};
+use kindle_eink_ui::types::{
+    Align, BoxStyle, Edges, Justify, LayoutStyle, PressStyle, Size, SurfaceClass, TextStyle,
+};
+use kindle_eink_ui::widgets::{action_button, continuous_slider, switch_row};
 
 /// One declarative row inside a [`SettingsSection`].
 #[derive(Clone)]
@@ -81,7 +81,7 @@ pub fn render_settings_sections<A: Clone>(
                             checked,
                             on_toggle,
                         } => {
-                            toggle_row(ui, label, *description, *checked, on_toggle.clone());
+                            switch_row(ui, label, *description, *checked, true, Some(on_toggle.clone()));
                         }
                         SettingsRow::Radio {
                             label,
@@ -89,7 +89,41 @@ pub fn render_settings_sections<A: Clone>(
                             selected,
                             on_select,
                         } => {
-                            radio_row(ui, label, *description, *selected, on_select.clone());
+                            let (bg, fg, sub_fg) = if *selected {
+                                (t.palette.accent_bg, t.palette.accent_fg, t.palette.accent_fg)
+                            } else {
+                                (t.palette.paper, t.palette.ink, t.palette.muted)
+                            };
+                            let has_desc = description.is_some_and(|d| !d.is_empty());
+                            let row_h = if has_desc { t.row_two_line_height } else { t.row_height }.max(t.touch);
+                            let row = ui.panel(
+                                LayoutStyle::fill_width()
+                                    .with_height(Size::Fixed(row_h))
+                                    .with_padding(Edges::vh(0, t.inverted_text_inset)),
+                                BoxStyle::solid(bg).with_surface_class(SurfaceClass::Binary),
+                                |ui| {
+                                    ui.vstack(
+                                        LayoutStyle::fill().with_justify(Justify::Center).with_gap(2),
+                                        |ui| {
+                                            ui.text(
+                                                label,
+                                                TextStyle::new(t.body_size, fg)
+                                                    .with_bold(*selected)
+                                                    .with_max_lines(1),
+                                            );
+                                            if let Some(desc) = description
+                                                && !desc.is_empty()
+                                            {
+                                                ui.text(
+                                                    desc,
+                                                    TextStyle::new(t.meta_size, sub_fg).with_max_lines(1),
+                                                );
+                                            }
+                                        },
+                                    );
+                                },
+                            );
+                            ui.on_touch(row, on_select.clone(), PressStyle::InvertBinary);
                         }
                         SettingsRow::Action {
                             label,
@@ -192,7 +226,32 @@ pub fn render_settings_sections<A: Clone>(
                             value_text,
                             on_change,
                         } => {
-                            slider(ui, label, *value, *min, *max, *step, *value_text, *on_change);
+                            let val_owned = value_text
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| value.to_string());
+                            ui.hstack(
+                                LayoutStyle::fill_width()
+                                    .with_height(Size::Fixed(t.touch))
+                                    .with_align(Align::Center)
+                                    .with_gap(t.gap_md),
+                                |ui| {
+                                    ui.text(
+                                        label,
+                                        TextStyle::new(t.body_size, t.palette.ink).with_max_lines(1),
+                                    );
+                                    continuous_slider(
+                                        ui,
+                                        *value,
+                                        *min,
+                                        *max,
+                                        *step,
+                                        &val_owned,
+                                        false,
+                                        true,
+                                        *on_change,
+                                    );
+                                },
+                            );
                         }
                     }
                 }

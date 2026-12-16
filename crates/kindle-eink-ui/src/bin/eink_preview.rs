@@ -160,7 +160,7 @@ impl EinkApp for PreviewShowcaseApp {
                         ui,
                         "Modal Barrier Demo",
                         "Taps and swipes outside this card are captured by the modal barrier and never leak to rows behind it.",
-                        ("OK", DemoAction::CloseModal),
+                        Some(("OK", DemoAction::CloseModal)),
                         Some(("Dark Mode", DemoAction::ToggleDark)),
                     );
                 });
