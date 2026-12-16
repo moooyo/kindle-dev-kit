@@ -338,58 +338,62 @@ fn render_content_layer<A>(
                 };
 
             let footer_pct = format!("{}%", controller.progress_percent());
-            ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
-                ui.vstack(LayoutStyle::fill(), |ui| {
-                    ui.panel(
-                        LayoutStyle::fill().with_padding(Edges::new(
-                            margins.top,
-                            margins.right,
-                            if show_immersive_footer {
-                                margins.bottom.saturating_sub(24)
-                            } else {
-                                margins.bottom
-                            },
-                            margins.left,
-                        )),
-                        BoxStyle::solid(t.palette.paper),
+            // Keep the paper fill and `rich_text_page_with_ink` geometry strictly
+            // invariant between immersive reading and chrome-open states so the
+            // 64x64 tile differ only marks the top/bottom chrome bands (< 25%)
+            // when toggling reader menus.
+            ui.zstack(LayoutStyle::fill(), |ui| {
+                ui.panel(
+                    LayoutStyle::fill().with_padding(Edges::new(
+                        margins.top,
+                        margins.right,
+                        margins.bottom,
+                        margins.left,
+                    )),
+                    BoxStyle::solid(t.palette.paper),
+                    |ui| {
+                        ui.rich_text_page_with_ink(
+                            Arc::clone(&comp.source),
+                            Arc::clone(&comp.page),
+                            comp.layout_config,
+                            comp.font,
+                            t.palette.ink,
+                            Some(t.palette.paper),
+                            Arc::clone(&comp.spans),
+                            Arc::clone(&comp.inline_images),
+                            ink_overlays,
+                            LayoutStyle::fill(),
+                        );
+                    },
+                );
+                if show_immersive_footer {
+                    ui.vstack(
+                        LayoutStyle::fill().with_justify(Justify::End),
                         |ui| {
-                            ui.rich_text_page_with_ink(
-                                Arc::clone(&comp.source),
-                                Arc::clone(&comp.page),
-                                comp.layout_config,
-                                comp.font,
-                                t.palette.ink,
-                                Some(t.palette.paper),
-                                Arc::clone(&comp.spans),
-                                Arc::clone(&comp.inline_images),
-                                ink_overlays,
-                                LayoutStyle::fill(),
+                            ui.hstack(
+                                LayoutStyle::fill_width()
+                                    .with_height(Size::Fixed(24))
+                                    .with_padding(Edges::vh(0, margins.left))
+                                    .with_align(Align::Center)
+                                    .with_justify(Justify::SpaceBetween),
+                                |ui| {
+                                    ui.text_with_layout(
+                                        controller.chapter_title(),
+                                        TextStyle::new(t.meta_size, t.palette.muted)
+                                            .with_max_lines(1),
+                                        LayoutStyle::fill_width(),
+                                    );
+                                    ui.text(
+                                        &footer_pct,
+                                        TextStyle::new(t.meta_size, t.palette.muted)
+                                            .with_align(TextAlign::Right)
+                                            .with_max_lines(1),
+                                    );
+                                },
                             );
                         },
                     );
-                    if show_immersive_footer {
-                        ui.hstack(
-                            LayoutStyle::fill_width()
-                                .with_height(Size::Fixed(24))
-                                .with_padding(Edges::vh(0, margins.left))
-                                .with_align(Align::Center)
-                                .with_justify(Justify::SpaceBetween),
-                            |ui| {
-                                ui.text_with_layout(
-                                    controller.chapter_title(),
-                                    TextStyle::new(t.meta_size, t.palette.muted).with_max_lines(1),
-                                    LayoutStyle::fill_width(),
-                                );
-                                ui.text(
-                                    &footer_pct,
-                                    TextStyle::new(t.meta_size, t.palette.muted)
-                                        .with_align(TextAlign::Right)
-                                        .with_max_lines(1),
-                                );
-                            },
-                        );
-                    }
-                });
+                }
             })
         }
     }
