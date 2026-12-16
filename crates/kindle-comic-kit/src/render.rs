@@ -33,6 +33,30 @@ pub fn shared_decode_buffer_pool() -> &'static PixelBufferPool {
     POOL.get_or_init(|| PixelBufferPool::new(8, 32 * 1024 * 1024, 64 * 1024))
 }
 
+/// Kindle Suite comic viewport fit preset (`06-reader.md` §4.3: 整页 / 适宽 / 铺满).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ComicFitMode {
+    /// Whole page visible without cropping (`FitMode::Contain`).
+    #[default]
+    WholePage,
+    /// Fill portrait screen width (`FitMode::FitWidth`).
+    FitWidth,
+    /// Fill entire viewport trimming excess margins (`FitMode::Cover`).
+    Cover,
+}
+
+impl ComicFitMode {
+    /// Convert to [`kindle_imaging::FitMode`].
+    #[inline]
+    pub const fn to_imaging_fit_mode(self) -> FitMode {
+        match self {
+            Self::WholePage => FitMode::Contain,
+            Self::FitWidth => FitMode::FitWidth,
+            Self::Cover => FitMode::Cover,
+        }
+    }
+}
+
 /// Visual adjustment options shared by all comic rendering modes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ComicRenderOptions {

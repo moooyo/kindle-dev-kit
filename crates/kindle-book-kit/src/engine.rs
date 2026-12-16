@@ -49,6 +49,64 @@ pub fn compute_page_anchor_hash(source: &str, page: &LaidOutPage) -> u64 {
     }
 }
 
+/// Deterministic layout signature tying Scribe EMR stylus strokes to the exact
+/// typography layout they were drawn on (`06-reader.md` §9).
+///
+/// When the user changes font, size, line height, margins, or writing
+/// orientation, the signature changes so old strokes hide automatically and
+/// reappear untouched when the original layout is restored.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub struct InkLayoutSignature {
+    pub font_hash: u64,
+    pub font_size_px: u16,
+    pub line_height_tenths: u16,
+    pub margin_left: u16,
+    pub margin_top: u16,
+    pub vertical: bool,
+    pub rotated_180: bool,
+}
+
+impl InkLayoutSignature {
+    /// Compute a stable 64-bit FNV-1a layout hash.
+    pub fn hash64(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= u64::from(b);
+                *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut h, &self.font_hash.to_le_bytes());
+        mix(&mut h, &self.font_size_px.to_le_bytes());
+        mix(&mut h, &self.line_height_tenths.to_le_bytes());
+        mix(&mut h, &self.margin_left.to_le_bytes());
+        mix(&mut h, &self.margin_top.to_le_bytes());
+        mix(&mut h, &[u8::from(self.vertical), u8::from(self.rotated_180)]);
+        h
+    }
+}
+
+/// Build a layout-bound [`AnnotationPageKey`] that isolates EMR strokes per
+/// `(book_id, chapter_index, page_text_anchor, InkLayoutSignature)` (`06-reader.md` §9).
+pub fn build_layout_bound_annotation_key(
+    book_id: &str,
+    chapter_index: usize,
+    source: &str,
+    page: &LaidOutPage,
+    layout: InkLayoutSignature,
+) -> Option<AnnotationPageKey> {
+    if book_id.is_empty() {
+        return None;
+    }
+    let text_anchor = compute_page_anchor_hash(source, page);
+    let combined = text_anchor ^ layout.hash64().rotate_left(17);
+    Some(AnnotationPageKey::new(
+        book_id.to_owned(),
+        chapter_index,
+        combined,
+    ))
+}
+
 /// Build a deterministic [`AnnotationPageKey`] binding Scribe EMR ink strokes
 /// to `(book_id, chapter_index, page_anchor_hash)`.
 ///

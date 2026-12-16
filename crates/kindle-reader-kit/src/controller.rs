@@ -17,7 +17,8 @@ use kindle_hw::refresh::SwipeDirection;
 use kindle_hw::refresh_policy::{RefreshPolicyConfig, RefreshPreset};
 
 use crate::control::{
-    BookmarkEntry, ControlProfile, ReaderAction, ReaderControlPanel, ReaderMode, ReaderPanelTab,
+    BookmarkEntry, ControlProfile, ReaderAction, ReaderControlPanel, ReaderDrawerState, ReaderMode,
+    ReaderPanelTab,
 };
 use crate::scene::{ImageLightboxState, PageScene, ReflowableInkStroke};
 
@@ -295,7 +296,17 @@ impl ReaderController {
         self.chrome_visible = visible;
         if !visible {
             self.panel.active_tab = ReaderPanelTab::None;
+            self.panel.drawer = ReaderDrawerState::Closed;
+            self.panel.drawer_jump_open = false;
+            self.panel.font_picker_open = false;
+            self.panel.comic_return_page = None;
         }
+    }
+
+    /// True when any reader menu chrome (bars, bottom panel, or left drawer) is open.
+    #[inline]
+    pub const fn is_any_menu_open(&self) -> bool {
+        self.chrome_visible || self.panel.drawer.is_open()
     }
 
     pub const fn tap_zone_preset(&self) -> TapZonePreset {
@@ -534,6 +545,11 @@ impl ReaderController {
                 res.navigation = Some(NavigationRequest::ExitReader);
                 res.refresh_intent = RefreshIntent::UiNormal;
             }
+            ReaderAction::OpenInBookSearch => {
+                self.set_chrome_visible(false);
+                res.extension_triggered = Some("in_book_search".to_owned());
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
             ReaderAction::PrevPage => {
                 self.set_chrome_visible(false);
                 if self.page_index > 0 {
@@ -611,6 +627,24 @@ impl ReaderController {
                 res.navigation = Some(NavigationRequest::ScrubToPercent(clamped));
                 res.refresh_intent = RefreshIntent::UiNormal;
             }
+            ReaderAction::ScrubComicPage(target_page) => {
+                let target = target_page.min(self.page_count.saturating_sub(1));
+                if target != self.page_index {
+                    if self.panel.comic_return_page.is_none() {
+                        self.panel.comic_return_page = Some(self.page_index);
+                    }
+                    self.page_index = target;
+                    res.flush_due = self.record_turn(now);
+                }
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::ReturnFromComicJump => {
+                if let Some(prev) = self.panel.comic_return_page.take() {
+                    self.page_index = prev.min(self.page_count.saturating_sub(1));
+                    res.flush_due = self.record_turn(now);
+                }
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
             ReaderAction::SelectChapter(idx) => {
                 self.set_chrome_visible(false);
                 res.flush_due = self
@@ -623,16 +657,78 @@ impl ReaderController {
                 });
                 res.refresh_intent = RefreshIntent::PageTurn { swipe: None };
             }
+            ReaderAction::OpenDrawer(tab) => {
+                self.chrome_visible = true;
+                self.panel.active_tab = ReaderPanelTab::None;
+                self.panel.font_picker_open = false;
+                self.panel.drawer_jump_open = false;
+                self.panel.drawer = ReaderDrawerState::Open(tab);
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::CloseDrawer => {
+                self.panel.drawer = ReaderDrawerState::Closed;
+                self.panel.drawer_jump_open = false;
+                self.chrome_visible = false;
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::ToggleTocSort => {
+                self.panel.toc_ascending = !self.panel.toc_ascending;
+                self.panel.toc_page = 0;
+                self.panel.drawer_jump_open = false;
+                res.refresh_intent = RefreshIntent::FastUi;
+            }
             ReaderAction::TocPageStep(delta) => {
                 if delta < 0 {
                     self.panel.toc_page = self.panel.toc_page.saturating_sub((-delta) as usize);
                 } else {
                     self.panel.toc_page = self.panel.toc_page.saturating_add(delta as usize);
                 }
+                self.panel.drawer_jump_open = false;
+                res.refresh_intent = RefreshIntent::FastUi;
+            }
+            ReaderAction::TocJumpToPage(page_1based) => {
+                self.panel.toc_page = page_1based.saturating_sub(1);
+                self.panel.drawer_jump_open = false;
+                res.refresh_intent = RefreshIntent::FastUi;
+            }
+            ReaderAction::BookmarksPageStep(delta) => {
+                if delta < 0 {
+                    self.panel.bookmarks_page =
+                        self.panel.bookmarks_page.saturating_sub((-delta) as usize);
+                } else {
+                    self.panel.bookmarks_page =
+                        self.panel.bookmarks_page.saturating_add(delta as usize);
+                }
+                self.panel.drawer_jump_open = false;
+                res.refresh_intent = RefreshIntent::FastUi;
+            }
+            ReaderAction::BookmarksJumpToPage(page_1based) => {
+                self.panel.bookmarks_page = page_1based.saturating_sub(1);
+                self.panel.drawer_jump_open = false;
+                res.refresh_intent = RefreshIntent::FastUi;
+            }
+            ReaderAction::ToggleDrawerJump => {
+                self.panel.drawer_jump_open = !self.panel.drawer_jump_open;
+                self.panel.drawer_jump_group_page = 1;
+                res.refresh_intent = RefreshIntent::FastUi;
+            }
+            ReaderAction::DrawerJumpGroupStep(delta) => {
+                if delta < 0 {
+                    self.panel.drawer_jump_group_page = self
+                        .panel
+                        .drawer_jump_group_page
+                        .saturating_sub((-delta) as usize)
+                        .max(1);
+                } else {
+                    self.panel.drawer_jump_group_page = self
+                        .panel
+                        .drawer_jump_group_page
+                        .saturating_add(delta as usize);
+                }
                 res.refresh_intent = RefreshIntent::FastUi;
             }
             ReaderAction::ToggleChrome => {
-                self.set_chrome_visible(!self.chrome_visible);
+                self.set_chrome_visible(!self.is_any_menu_open());
                 res.refresh_intent = RefreshIntent::UiNormal;
             }
             ReaderAction::CloseChrome => {
@@ -641,6 +737,8 @@ impl ReaderController {
             }
             ReaderAction::SelectTab(tab) => {
                 self.chrome_visible = true;
+                self.panel.drawer = ReaderDrawerState::Closed;
+                self.panel.font_picker_open = false;
                 self.panel.active_tab = if self.panel.active_tab == tab {
                     ReaderPanelTab::None
                 } else {
@@ -654,16 +752,13 @@ impl ReaderController {
                 }) {
                     self.bookmarks.remove(pos);
                 } else {
-                    let label = if self.chapter_title.is_empty() {
-                        format!("Ch {} · P{}", self.chapter_index + 1, self.page_index + 1)
-                    } else {
-                        format!("{} · P{}", self.chapter_title, self.page_index + 1)
-                    };
+                    let loc = format!("{} · {}", self.chapter_title, self.page_index + 1);
                     self.bookmarks.push(BookmarkEntry {
                         chapter_index: self.chapter_index,
                         page_index: self.page_index,
                         byte_offset: self.byte_offset,
-                        label,
+                        label: self.chapter_title.clone(),
+                        location_meta: loc,
                     });
                 }
                 res.refresh_intent = RefreshIntent::UiNormal;
@@ -693,11 +788,6 @@ impl ReaderController {
                 self.panel.display.set_warmth(level);
                 res.refresh_intent = RefreshIntent::FastUi;
             }
-            ReaderAction::SetFrontlightPreset(b, w) => {
-                self.panel.display.set_brightness(b);
-                self.panel.display.set_warmth(w);
-                res.refresh_intent = RefreshIntent::UiNormal;
-            }
             ReaderAction::SetRefreshPreset(preset) => {
                 self.panel.display.refresh_preset = preset;
                 res.refresh_intent = RefreshIntent::UiNormal;
@@ -710,8 +800,8 @@ impl ReaderController {
                 self.set_chrome_visible(false);
                 res.refresh_intent = RefreshIntent::CleanFlash;
             }
-            ReaderAction::RotateClockwise => {
-                self.panel.display.rotate_clockwise();
+            ReaderAction::ToggleRotate180 => {
+                self.panel.display.toggle_portrait_180();
                 res.layout_invalidated = true;
                 res.refresh_intent = RefreshIntent::CleanFlash;
             }
@@ -726,6 +816,37 @@ impl ReaderController {
                     res.layout_invalidated = true;
                     res.refresh_intent = RefreshIntent::UiNormal;
                 }
+            }
+            ReaderAction::ToggleFontPicker => {
+                self.panel.font_picker_open = !self.panel.font_picker_open;
+                self.panel.font_picker_page = 0;
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::FontPickerPageStep(delta) => {
+                if delta < 0 {
+                    self.panel.font_picker_page = self
+                        .panel
+                        .font_picker_page
+                        .saturating_sub((-delta) as usize);
+                } else {
+                    self.panel.font_picker_page = self
+                        .panel
+                        .font_picker_page
+                        .saturating_add(delta as usize);
+                }
+                res.refresh_intent = RefreshIntent::FastUi;
+            }
+            ReaderAction::SelectDiscoveredFont(font_id) => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.font_choice = kindle_book_kit::FontChoice::Custom(font_id);
+                    self.panel.font_picker_open = false;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::ImportFont => {
+                res.extension_triggered = Some("import_font".to_owned());
+                res.refresh_intent = RefreshIntent::UiNormal;
             }
             ReaderAction::StepFontSize(delta) => {
                 if let ControlProfile::Text(txt) = &mut self.panel.profile {
@@ -744,6 +865,13 @@ impl ReaderController {
             ReaderAction::StepLineHeight(tenths) => {
                 if let ControlProfile::Text(txt) = &mut self.panel.profile {
                     txt.step_line_height(tenths);
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::SetLineHeightTenths(tenths) => {
+                if let ControlProfile::Text(txt) = &mut self.panel.profile {
+                    txt.set_line_height(f32::from(tenths) / 10.0);
                     res.layout_invalidated = true;
                     res.refresh_intent = RefreshIntent::UiNormal;
                 }
@@ -803,9 +931,23 @@ impl ReaderController {
                     res.refresh_intent = RefreshIntent::UiNormal;
                 }
             }
+            ReaderAction::SetComicFit(fit_mode) => {
+                if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                    comic.fit_mode = fit_mode;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
             ReaderAction::ToggleSmartCrop => {
                 if let ControlProfile::Comic(comic) = &mut self.panel.profile {
                     comic.smart_crop = !comic.smart_crop;
+                    res.layout_invalidated = true;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::ToggleComicSplitWide => {
+                if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                    comic.split_wide = !comic.split_wide;
                     res.layout_invalidated = true;
                     res.refresh_intent = RefreshIntent::UiNormal;
                 }
@@ -908,10 +1050,7 @@ impl ReaderController {
                 self.ink_store.clear_anchor(&anchor);
                 res.refresh_intent = RefreshIntent::UiNormal;
             }
-            ReaderAction::Extension(id) => {
-                if let Some(slot) = self.panel.extensions.iter_mut().find(|s| s.id == id) {
-                    slot.active = !slot.active;
-                }
+            ReaderAction::AppAction(id) => {
                 res.extension_triggered = Some(id);
                 res.refresh_intent = RefreshIntent::UiNormal;
             }

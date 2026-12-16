@@ -6,7 +6,7 @@ use kindle_eink_ui::icons::IconId;
 use kindle_eink_ui::types::{
     Align, BoxStyle, Edges, Justify, LayoutStyle, PressStyle, Size, TextStyle,
 };
-use kindle_eink_ui::widgets::{action_button, icon_button, switch_row};
+use kindle_eink_ui::widgets::{action_button, download_progress_bar, icon_button, switch_row};
 
 use crate::qr_card::QrActionButton;
 
@@ -55,25 +55,11 @@ pub fn render_transfer_queue<A: Clone>(ui: &mut Ui<'_, A>, items: &[TransferQueu
                                 );
                                 if let Some(pct) = item.progress_pct {
                                     let clamped = pct.min(100);
-                                    let bar_w: u16 = if t.scribe { 360 } else { 220 };
-                                    let fill_w =
-                                        ((u32::from(bar_w) * u32::from(clamped)) / 100) as u16;
-                                    ui.panel(
-                                        LayoutStyle::fixed(bar_w, 8),
-                                        BoxStyle::bordered(
-                                            Some(t.palette.pale),
-                                            t.palette.line,
-                                            1,
-                                        ),
-                                        |ui| {
-                                            if fill_w > 0 {
-                                                ui.panel(
-                                                    LayoutStyle::fixed(fill_w, 6),
-                                                    BoxStyle::solid(t.palette.ink),
-                                                    |_| {},
-                                                );
-                                            }
-                                        },
+                                    let pct_lbl = format!("{clamped}%");
+                                    download_progress_bar(
+                                        ui,
+                                        f32::from(clamped) / 100.0,
+                                        &pct_lbl,
                                     );
                                 }
                             });

@@ -716,18 +716,30 @@ def check_design_handoff_i18n(root: Path) -> list[str]:
                             f"docs/design-handoff/i18n-zh-CN.json: key {key!r} must map to a non-empty string"
                         )
 
-    widgets_dir = root / "crates" / "kindle-eink-ui" / "src" / "widgets"
-    if widgets_dir.is_dir():
-        for rs in sorted(widgets_dir.glob("*.rs")):
+    # Enforce D1=C: zero hardcoded CJK characters in production UI kit crates
+    # (`kindle-eink-ui/src/widgets/`, `kindle-app-shell/src/`, `kindle-reader-kit/src/`).
+    ui_prod_dirs = [
+        root / "crates" / "kindle-eink-ui" / "src" / "widgets",
+        root / "crates" / "kindle-app-shell" / "src",
+        root / "crates" / "kindle-reader-kit" / "src",
+    ]
+    for prod_dir in ui_prod_dirs:
+        if not prod_dir.is_dir():
+            continue
+        for rs in sorted(prod_dir.glob("*.rs")):
             if rs.name == "tests.rs":
                 continue
+            in_cfg_test = False
             for lineno, line in enumerate(rs.read_text(encoding="utf-8").splitlines(), start=1):
                 stripped = line.lstrip()
-                if stripped.startswith("//"):
+                if stripped.startswith("#[cfg(test)]"):
+                    in_cfg_test = True
+                    continue
+                if in_cfg_test or stripped.startswith("//"):
                     continue
                 if _CJK_CHAR_RE.search(line):
                     errors.append(
-                        f"{rs.relative_to(root)}:{lineno}: hardcoded CJK character in production widget code (violates D1=C App-injected i18n)"
+                        f"{rs.relative_to(root)}:{lineno}: hardcoded CJK character in production kit UI code (violates D1=C App-injected i18n)"
                     )
     return errors
 

@@ -8,16 +8,17 @@ use kindle_eink_ui::types::{FontFamily, GrayImageRef, InlineImageSlot, RichTextS
 use kindle_text_layout::{LaidOutPage, LayoutConfig};
 
 pub use kindle_book_kit::engine::{
-    ArcGlyphMeasurer, TextPrelayoutCache, build_annotation_page_key, compute_page_anchor_hash,
-    save_ink_if_dirty,
+    ArcGlyphMeasurer, InkLayoutSignature, TextPrelayoutCache, build_annotation_page_key,
+    build_layout_bound_annotation_key, compute_page_anchor_hash, save_ink_if_dirty,
 };
+pub use kindle_book_kit::search::{InBookSearchHit, search_chapter_text, search_chapters};
 pub use kindle_comic_kit::engine::{
     ComicViewportFrame, ComicViewportOptions, ComicViewportOutcome,
     MAX_VERTICAL_STRIP_WINDOW_TILES, compose_comic_viewport, compute_vertical_strip_height,
     pack_prepared_page_to_fb, split_wide_spread_pair_to_fb,
 };
 
-use crate::control::ReaderPanelTab;
+use crate::control::ReaderDrawerTab;
 use crate::controller::ReaderController;
 use crate::scene::{CompositePageScene, PageScene};
 
@@ -31,11 +32,11 @@ pub enum ReaderEngineViewport {
     Comic(ComicViewportOutcome),
 }
 
-/// Returns `true` only when the TOC tab is actively visible, allowing host apps
-/// to skip O(chapters) `Vec<TocItem>` allocations on every clean page turn.
+/// Returns `true` only when the left TOC drawer is actively open, allowing host
+/// apps to skip O(chapters) `Vec<TocItem>` allocations on every clean page turn.
 #[inline]
 pub fn is_toc_tab_active(controller: &ReaderController) -> bool {
-    controller.chrome_visible() && controller.panel.active_tab == ReaderPanelTab::Toc
+    controller.panel.drawer.active_tab() == Some(ReaderDrawerTab::Toc)
 }
 
 /// Build a zero-copy [`PageScene::Composite`] sharing `Arc<LaidOutPage>` and

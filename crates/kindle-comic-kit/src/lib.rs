@@ -30,10 +30,10 @@ pub use prefetch::{
     PrefetchPipelineConfig, PrefetchPriority, PreparedComicPage, SCRIBE_RAM_BUDGET_BYTES,
 };
 pub use render::{
-    ComicRenderOptions, pack_prepared_page_with_adjustments, pack_upright_buffer_to_fb,
-    render_double_spread_to_fb, render_panel_box_to_fb, render_vertical_strip_to_fb,
-    render_zoomed_page_to_fb, shared_decode_buffer_pool, split_wide_spread_to_fb,
-    upright_canvas_size,
+    ComicFitMode, ComicRenderOptions, pack_prepared_page_with_adjustments,
+    pack_upright_buffer_to_fb, render_double_spread_to_fb, render_panel_box_to_fb,
+    render_vertical_strip_to_fb, render_zoomed_page_to_fb, shared_decode_buffer_pool,
+    split_wide_spread_to_fb, upright_canvas_size,
 };
 pub use thumbs::{
     CoverThumbConfig, CoverThumbStore, DEFAULT_THUMB_DISK_BUDGET_BYTES,

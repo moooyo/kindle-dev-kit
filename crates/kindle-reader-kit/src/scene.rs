@@ -141,6 +141,57 @@ impl CompositePageScene {
                 && y < slot.rect.y + slot.rect.h
         })
     }
+
+    /// Hit-test a logical tap `(x, y)` against [`Self::spans`] rendered on this
+    /// page (e.g. tapping a `dashed_underline` WeRead community thought sentence
+    /// during immersive reading to open its detail modal).
+    ///
+    /// `content_origin_x` / `content_origin_y` are the logical top-left margins
+    /// where `page.lines` begin. When `only_dashed_underline` is `true`, only
+    /// spans with `style.dashed_underline == true` are considered.
+    pub fn hit_rich_span(
+        &self,
+        x: i32,
+        y: i32,
+        content_origin_x: i32,
+        content_origin_y: i32,
+        only_dashed_underline: bool,
+    ) -> Option<(usize, &RichTextSpan)> {
+        if self.spans.is_empty() || self.page.lines.is_empty() {
+            return None;
+        }
+        let local_x = (x - content_origin_x) as f32;
+        let local_y = (y - content_origin_y) as f32;
+        if local_x < 0.0 || local_y < 0.0 {
+            return None;
+        }
+        let line_h = (self.layout_config.font_size * self.layout_config.line_height_multiplier)
+            .max(self.layout_config.font_size);
+
+        let hit_line = self.page.lines.iter().find(|line| {
+            local_y >= line.y - 2.0
+                && local_y <= line.y + line_h + 2.0
+                && local_x >= line.indent - 4.0
+                && local_x <= line.indent + line.width + line.hanging_width + 4.0
+        })?;
+
+        let line_bytes = hit_line.byte_end.saturating_sub(hit_line.byte_start);
+        if line_bytes == 0 || hit_line.width <= 0.0 {
+            return None;
+        }
+        let frac = ((local_x - hit_line.indent) / hit_line.width).clamp(0.0, 1.0);
+        let approx_byte =
+            hit_line.byte_start + ((line_bytes as f32) * frac).round() as usize;
+
+        self.spans.iter().enumerate().find(|(_, span)| {
+            if only_dashed_underline && !span.style.dashed_underline {
+                return false;
+            }
+            let overlaps_line =
+                span.byte_start < hit_line.byte_end && span.byte_end > hit_line.byte_start;
+            overlaps_line && approx_byte >= span.byte_start && approx_byte <= span.byte_end
+        })
+    }
 }
 
 /// Unified rendering intermediate shared across all Kindle text and comic apps.

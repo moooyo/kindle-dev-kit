@@ -1,20 +1,27 @@
-//! Unified declarative reader control panel (`ReaderControlPanel`),
-//! `ControlProfile` (`Text` vs `Comic`), extension slots, and unified
-//! `ReaderAction` command enum shared by all 4 Kindle reader apps.
+//! Unified Kindle Suite reader configuration, declarative control state
+//! (`Text` vs `Comic`), App tab slot grammar (`04-app-framework.md` /
+//! `06-reader.md`), and semantic [`ReaderAction`] enum.
+//!
+//! Replaces legacy `ReaderExtensionSlot` / `SlotPlacement` /
+//! `ReaderPanelTab::Extensions` with [`ReaderAppConfig`] (`search`, `script`,
+//! `0..=2` [`ReaderAppTab`]s built strictly from the 4 [`PanelRow`] variants).
 
 use kindle_book_kit::{
     FontChoice, MAX_FONT_SIZE_PX, MAX_LINE_HEIGHT, MIN_FONT_SIZE_PX, MIN_LINE_HEIGHT,
     ReaderMargins, ReaderTypographyPrefs,
 };
-use kindle_comic_kit::{MAX_ZOOM, MIN_ZOOM, ReadingMode};
+use kindle_comic_kit::{ComicFitMode, MAX_ZOOM, MIN_ZOOM, ReadingMode};
+use kindle_eink_ui::icons::IconId;
 use kindle_eink_ui::surface::Rotation;
 use kindle_hw::frontlight::FRONTLIGHT_MAX_LEVEL;
 use kindle_hw::gestures::ReadingDirection;
 use kindle_hw::refresh_policy::RefreshPreset;
 use kindle_imaging::SpatialDither;
 
-/// High-level reader modality controlling which declarative settings profile is
-/// active inside [`ReaderControlPanel`].
+/// Discrete full-refresh page intervals matching Settings -> Display & Refresh.
+pub const READER_FULL_REFRESH_INTERVALS: [u32; 5] = [0, 3, 6, 10, 20];
+
+/// High-level reader modality controlling which settings profile is active.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ReaderMode {
     #[default]
@@ -38,7 +45,8 @@ pub enum TextOrientation {
     Vertical,
 }
 
-/// On-device Simplified/Traditional Chinese text conversion preference.
+/// On-device Simplified/Traditional Chinese text conversion preference
+/// (rendered only when `ReaderAppConfig.script == true`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ChineseScript {
     #[default]
@@ -78,7 +86,6 @@ impl Default for TextControlState {
 }
 
 impl TextControlState {
-    /// Device-calibrated defaults for KSC (`>= 760px` logical width) or KPW6.
     pub fn for_viewport(logical_width: u32) -> Self {
         let scribe = logical_width >= 760;
         Self {
@@ -89,8 +96,6 @@ impl TextControlState {
         }
     }
 
-    /// Profile-calibrated defaults (orientation-invariant so KPW6 landscape
-    /// never enables Scribe EMR ink or wide margins).
     pub fn for_profile(profile: kindle_hw::profile::DeviceProfile) -> Self {
         let scribe = profile.is_scribe();
         Self {
@@ -103,7 +108,8 @@ impl TextControlState {
 
     pub fn set_font_size(&mut self, px: f32) {
         if px.is_finite() {
-            self.font_size_px = px.clamp(MIN_FONT_SIZE_PX, MAX_FONT_SIZE_PX);
+            // Design handoff: 14..=48, step 2.
+            self.font_size_px = px.clamp(MIN_FONT_SIZE_PX.min(14.0), MAX_FONT_SIZE_PX.max(48.0));
         }
     }
 
@@ -113,11 +119,9 @@ impl TextControlState {
 
     pub fn set_line_height(&mut self, mult: f32) {
         if mult.is_finite() {
+            let rounded = (mult * 10.0).round() / 10.0;
             self.line_height_multiplier =
-                (mult * 10.0).round() / 10.0;
-            self.line_height_multiplier = self
-                .line_height_multiplier
-                .clamp(MIN_LINE_HEIGHT, MAX_LINE_HEIGHT);
+                rounded.clamp(MIN_LINE_HEIGHT.min(1.2), MAX_LINE_HEIGHT.max(2.4));
         }
     }
 
@@ -125,7 +129,6 @@ impl TextControlState {
         self.set_line_height(self.line_height_multiplier + f32::from(tenths) * 0.1);
     }
 
-    /// Project into [`kindle_book_kit::ReaderTypographyPrefs`] for layout & pre-layout.
     pub fn to_typography_prefs(&self, dark_mode: bool) -> ReaderTypographyPrefs {
         ReaderTypographyPrefs {
             font_choice: self.font_choice.clone(),
@@ -144,23 +147,24 @@ impl TextControlState {
     }
 }
 
-/// Comic page presentation mode for [`ControlProfile::Comic`].
+/// Portrait-only comic page presentation mode (`06-reader.md` §4.3: 单页 / 条漫 / 分格).
+///
+/// Double-spread layout is intentionally removed for portrait-only devices (P1);
+/// wide two-page spreads are handled by [`ComicControlState::split_wide`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ComicLayoutMode {
     #[default]
     Single,
-    DoubleSpread,
     VerticalStrip,
     PanelSplit,
 }
 
-/// Comic reading direction.
+/// Comic horizontal reading direction (`06-reader.md` §4.3: 右 → 左 / 左 → 右).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ComicDirection {
     #[default]
     Rtl,
     Ltr,
-    Vertical,
 }
 
 /// Declarative comic/manga settings for [`ControlProfile::Comic`].
@@ -168,7 +172,11 @@ pub enum ComicDirection {
 pub struct ComicControlState {
     pub layout_mode: ComicLayoutMode,
     pub direction: ComicDirection,
+    pub fit_mode: ComicFitMode,
     pub smart_crop: bool,
+    /// Split wide landscape spreads into two portrait halves in reading order
+    /// (disabled when `layout_mode == ComicLayoutMode::VerticalStrip`).
+    pub split_wide: bool,
     /// Linear contrast adjustment in `-100..=100` (`0` = neutral).
     pub contrast: i32,
     /// Gamma tone curve (`0.5..=2.0`, `1.0` = neutral).
@@ -185,17 +193,24 @@ impl Default for ComicControlState {
         Self {
             layout_mode: ComicLayoutMode::Single,
             direction: ComicDirection::Rtl,
+            fit_mode: ComicFitMode::WholePage,
             smart_crop: true,
+            split_wide: false,
             contrast: 0,
             gamma: 1.0,
             sharpen: 0.4,
-            dither: SpatialDither::BlueNoise,
+            dither: SpatialDither::Bayer8,
             zoom: MIN_ZOOM,
         }
     }
 }
 
 impl ComicControlState {
+    #[inline]
+    pub const fn is_strip_mode(&self) -> bool {
+        matches!(self.layout_mode, ComicLayoutMode::VerticalStrip)
+    }
+
     pub fn set_contrast(&mut self, value: i32) {
         self.contrast = value.clamp(-100, 100);
     }
@@ -218,31 +233,24 @@ impl ComicControlState {
         }
     }
 
-    /// Map into [`kindle_comic_kit::ReadingMode`].
     pub const fn to_comic_reading_mode(&self) -> ReadingMode {
         match self.layout_mode {
-            ComicLayoutMode::DoubleSpread => ReadingMode::DoubleSpread,
             ComicLayoutMode::VerticalStrip => ReadingMode::VerticalStrip,
             ComicLayoutMode::PanelSplit => ReadingMode::PanelSplit,
             ComicLayoutMode::Single => match self.direction {
                 ComicDirection::Rtl => ReadingMode::RightToLeft,
                 ComicDirection::Ltr => ReadingMode::LeftToRight,
-                ComicDirection::Vertical => ReadingMode::VerticalStrip,
             },
         }
     }
 
-    /// Map into [`kindle_hw::gestures::ReadingDirection`] for unified tap/swipe routing.
     pub const fn to_hw_reading_direction(&self) -> ReadingDirection {
-        if matches!(self.layout_mode, ComicLayoutMode::VerticalStrip)
-            || matches!(self.direction, ComicDirection::Vertical)
-        {
+        if matches!(self.layout_mode, ComicLayoutMode::VerticalStrip) {
             ReadingDirection::Vertical
         } else {
             match self.direction {
                 ComicDirection::Rtl => ReadingDirection::RightToLeft,
                 ComicDirection::Ltr => ReadingDirection::LeftToRight,
-                ComicDirection::Vertical => ReadingDirection::Vertical,
             }
         }
     }
@@ -265,70 +273,189 @@ impl ControlProfile {
     }
 }
 
-/// Where an app-specific [`ReaderExtensionSlot`] should appear in reader chrome.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
-pub enum SlotPlacement {
-    /// Compact quick-action pill inside the top chrome bar (and also listed in Extensions).
-    TopBar,
-    /// Action entry inside the Extensions panel tab.
-    #[default]
-    Panel,
-}
-
-/// App-specific business hook injected declaratively into the shared reader
-/// chrome (e.g. `ChangeSource`, `Purify`, `Thoughts`, `Unlock`, `SourceSettings`,
-/// `Download`).
+/// Action button inside [`PanelRow::Actions`] (carries explicit `enabled` state
+/// so controls with no target render disabled rather than shifting width, P15/P17).
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ReaderExtensionSlot {
-    pub id: String,
+pub struct PanelActionButton {
     pub label: String,
-    pub active: bool,
-    pub placement: SlotPlacement,
+    pub action_id: String,
+    pub enabled: bool,
 }
 
-impl ReaderExtensionSlot {
-    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+impl PanelActionButton {
+    pub fn new(label: impl Into<String>, action_id: impl Into<String>) -> Self {
         Self {
-            id: id.into(),
             label: label.into(),
-            active: false,
-            placement: SlotPlacement::Panel,
+            action_id: action_id.into(),
+            enabled: true,
         }
     }
 
-    pub const fn with_active(mut self, active: bool) -> Self {
-        self.active = active;
-        self
-    }
-
-    pub const fn with_placement(mut self, placement: SlotPlacement) -> Self {
-        self.placement = placement;
+    pub const fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
         self
     }
 }
 
-/// Active tab docked inside the unified [`ReaderControlPanel`].
+/// Strictly the 4 allowed row types inside an App reader tab panel
+/// (`04-app-framework.md` & `06-reader.md` §4.4).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PanelRow {
+    /// Label · flexible value text · optional fixed-min-width framed button.
+    Value {
+        label: String,
+        value: String,
+        button: Option<PanelActionButton>,
+    },
+    /// Label · inline text + square switch.
+    Switch {
+        label: String,
+        text: String,
+        on: bool,
+        enabled: bool,
+        action_id: String,
+    },
+    /// Label · `1..=3` equal-width framed buttons filling the row.
+    Actions {
+        label: String,
+        buttons: Vec<PanelActionButton>,
+    },
+    /// Label · `2..=5` segmented options filling the row.
+    Segmented {
+        label: String,
+        options: Vec<String>,
+        selected: usize,
+        action_ids: Vec<String>,
+    },
+}
+
+/// One App-declared reader bottom tab (`0..=2` per app, appended after the 3
+/// fixed kit tabs `目录 · 显示 · 文字/漫画` -> `3..=5` total tabs).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReaderAppTab {
+    pub id: String,
+    pub label: String,
+    pub icon: IconId,
+    pub rows: Vec<PanelRow>,
+}
+
+/// Declarative per-app reader capabilities & App tabs (`04-app-framework.md`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ReaderAppConfig {
+    /// Show the in-book `Search` icon button in the reader top bar (WeRead / Legado).
+    pub search: bool,
+    /// Show the `简繁` row inside the Text panel (Legado only).
+    pub script: bool,
+    /// `0..=2` App tabs appended after the 3 kit tabs (`3..=5` total).
+    pub tabs: Vec<ReaderAppTab>,
+}
+
+impl ReaderAppConfig {
+    /// Validate P21 / `04-app-framework.md` invariants on App tabs and row bounds.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.tabs.len() > 2 {
+            return Err("ReaderAppConfig supports at most 2 App tabs (5 total with kit tabs)");
+        }
+        for tab in &self.tabs {
+            if tab.label.trim().is_empty() {
+                return Err("ReaderAppTab label must not be empty");
+            }
+            for row in &tab.rows {
+                match row {
+                    PanelRow::Actions { buttons, .. } if !(1..=3).contains(&buttons.len()) => {
+                        return Err("PanelRow::Actions requires 1..=3 buttons");
+                    }
+                    PanelRow::Segmented {
+                        options,
+                        action_ids,
+                        ..
+                    } if !(2..=5).contains(&options.len()) || options.len() != action_ids.len() => {
+                        return Err("PanelRow::Segmented requires 2..=5 matching options/actions");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Active bottom settings panel tab (TOC / Bookmarks moved to the left drawer,
+/// `06-reader.md` §11).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum ReaderPanelTab {
     #[default]
     None,
-    Toc,
-    Bookmarks,
     Display,
     ModeSettings,
-    Extensions,
+    /// App-declared tab index `0..=1` inside `ReaderAppConfig.tabs`.
+    App(usize),
 }
 
-/// Shared hardware display, frontlight, refresh, and rotation state across all
-/// Kindle readers.
+/// Active tab inside the left-docked reader drawer (`06-reader.md` §6).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ReaderDrawerTab {
+    Toc,
+    Bookmarks,
+    /// Reusable custom drawer content (e.g. WeRead "本章想法" list).
+    Custom,
+}
+
+/// Visibility and active tab of the left-docked reader drawer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum ReaderDrawerState {
+    #[default]
+    Closed,
+    Open(ReaderDrawerTab),
+}
+
+impl ReaderDrawerState {
+    #[inline]
+    pub const fn is_open(self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+
+    #[inline]
+    pub const fn active_tab(self) -> Option<ReaderDrawerTab> {
+        match self {
+            Self::Closed => None,
+            Self::Open(tab) => Some(tab),
+        }
+    }
+}
+
+/// Font source tag displayed in the in-panel font picker grid (`06-reader.md` §4.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum ReaderFontSource {
+    BuiltIn,
+    System,
+    Downloaded,
+    Imported,
+}
+
+/// One selectable font cell inside the Text panel's `更多字体` grid picker.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReaderFontEntry {
+    pub id: String,
+    pub display_name: String,
+    pub source: ReaderFontSource,
+}
+
+/// Shared hardware display, frontlight, refresh, and portrait-flip state
+/// bound to the same values as Settings -> Display & Refresh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DisplaySettings {
     pub dark_mode: bool,
     pub frontlight_brightness: u8,
     pub frontlight_warmth: u8,
+    /// `false` on devices without frontlight (e.g. `Scribe3NoFrontlight`) hides
+    /// both Frontlight and Warmth rows.
+    pub supports_frontlight: bool,
+    /// `false` on devices without warm LEDs hides the Warmth row only.
     pub supports_warmth: bool,
     pub refresh_preset: RefreshPreset,
     pub full_refresh_every: u32,
+    /// Portrait-only `0° / 180°` flip state (KS1 only, P1).
     pub rotation: Rotation,
 }
 
@@ -336,8 +463,9 @@ impl Default for DisplaySettings {
     fn default() -> Self {
         Self {
             dark_mode: false,
-            frontlight_brightness: 10,
+            frontlight_brightness: 12,
             frontlight_warmth: 4,
+            supports_frontlight: true,
             supports_warmth: true,
             refresh_preset: RefreshPreset::Normal,
             full_refresh_every: 6,
@@ -355,31 +483,29 @@ impl DisplaySettings {
         self.frontlight_warmth = level.min(FRONTLIGHT_MAX_LEVEL);
     }
 
-    pub fn rotate_clockwise(&mut self) {
+    /// Portrait-only 0° <-> 180° toggle (P1: never rotates to 90°/270°).
+    pub fn toggle_portrait_180(&mut self) {
         self.rotation = match self.rotation {
-            Rotation::Deg0 => Rotation::Deg90,
-            Rotation::Deg90 => Rotation::Deg180,
-            Rotation::Deg180 => Rotation::Deg270,
-            Rotation::Deg270 => Rotation::Deg0,
+            Rotation::Deg180 => Rotation::Deg0,
+            _ => Rotation::Deg180,
         };
     }
 
-    pub const fn rotation_label(&self) -> &'static str {
-        match self.rotation {
-            Rotation::Deg0 => "0 deg",
-            Rotation::Deg90 => "90 deg",
-            Rotation::Deg180 => "180 deg",
-            Rotation::Deg270 => "270 deg",
-        }
+    #[inline]
+    pub const fn is_rotated_180(&self) -> bool {
+        matches!(self.rotation, Rotation::Deg180)
     }
 }
 
-/// Single Table-of-Contents row rendered by the shared TOC tab.
+/// Single Table-of-Contents row rendered by the left drawer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TocItem {
     pub chapter_index: usize,
     pub title: String,
     pub meta: Option<String>,
+    pub is_read: bool,
+    pub has_bookmark: bool,
+    pub is_locked: bool,
 }
 
 impl TocItem {
@@ -388,6 +514,9 @@ impl TocItem {
             chapter_index,
             title: title.into(),
             meta: None,
+            is_read: false,
+            has_bookmark: false,
+            is_locked: false,
         }
     }
 
@@ -397,38 +526,57 @@ impl TocItem {
     }
 }
 
-/// Saved bookmark entry rendered by the shared Bookmarks tab.
+/// Saved bookmark entry rendered by the left drawer Bookmarks tab.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BookmarkEntry {
     pub chapter_index: usize,
     pub page_index: usize,
     pub byte_offset: usize,
     pub label: String,
+    pub location_meta: String,
 }
 
-/// Declarative state model for the unified reader control panel.
+/// Declarative state model for the unified reader chrome, panels, and drawer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReaderControlPanel {
     pub active_tab: ReaderPanelTab,
+    pub drawer: ReaderDrawerState,
     pub profile: ControlProfile,
     pub display: DisplaySettings,
-    pub extensions: Vec<ReaderExtensionSlot>,
+    pub app_config: ReaderAppConfig,
+    pub toc_ascending: bool,
     pub toc_page: usize,
+    pub bookmarks_page: usize,
+    pub drawer_jump_open: bool,
+    pub drawer_jump_group_page: usize,
+    pub font_picker_open: bool,
+    pub font_picker_page: usize,
+    /// Stored pre-jump page index so the comic chapter strip turns `上一话`
+    /// into `返回` after scrubbing (`06-reader.md` §5).
+    pub comic_return_page: Option<usize>,
 }
 
 impl ReaderControlPanel {
     pub fn new(profile: ControlProfile) -> Self {
         Self {
             active_tab: ReaderPanelTab::None,
+            drawer: ReaderDrawerState::Closed,
             profile,
             display: DisplaySettings::default(),
-            extensions: Vec::new(),
+            app_config: ReaderAppConfig::default(),
+            toc_ascending: true,
             toc_page: 0,
+            bookmarks_page: 0,
+            drawer_jump_open: false,
+            drawer_jump_group_page: 1,
+            font_picker_open: false,
+            font_picker_page: 0,
+            comic_return_page: None,
         }
     }
 
-    pub fn with_extensions(mut self, extensions: Vec<ReaderExtensionSlot>) -> Self {
-        self.extensions = extensions;
+    pub fn with_app_config(mut self, app_config: ReaderAppConfig) -> Self {
+        self.app_config = app_config;
         self
     }
 
@@ -444,18 +592,29 @@ impl ReaderControlPanel {
 pub enum ReaderAction {
     // Navigation & progress scrubbing
     Back,
+    OpenInBookSearch,
     PrevPage,
     NextPage,
     PrevChapter,
     NextChapter,
     ScrubToPercent(u8),
+    ScrubComicPage(usize),
+    ReturnFromComicJump,
     SelectChapter(usize),
-    TocPageStep(i32),
 
-    // Chrome & tabs
+    // Chrome, bottom tabs & left drawer
     ToggleChrome,
     CloseChrome,
     SelectTab(ReaderPanelTab),
+    OpenDrawer(ReaderDrawerTab),
+    CloseDrawer,
+    ToggleTocSort,
+    TocPageStep(i32),
+    TocJumpToPage(usize),
+    BookmarksPageStep(i32),
+    BookmarksJumpToPage(usize),
+    ToggleDrawerJump,
+    DrawerJumpGroupStep(i32),
 
     // Bookmarks
     ToggleBookmark,
@@ -466,18 +625,22 @@ pub enum ReaderAction {
     ToggleDarkMode,
     SetFrontlightBrightness(u8),
     SetFrontlightWarmth(u8),
-    SetFrontlightPreset(u8, u8),
     SetRefreshPreset(RefreshPreset),
     SetFullRefreshEvery(u32),
     TriggerFullRefresh,
-    RotateClockwise,
+    ToggleRotate180,
     SetRotation(Rotation),
 
-    // Text ControlProfile mutations
+    // Text ControlProfile mutations & font picker
     SetFontChoice(FontChoice),
+    ToggleFontPicker,
+    FontPickerPageStep(i32),
+    SelectDiscoveredFont(String),
+    ImportFont,
     StepFontSize(i8),
     SetFontSize(u16),
     StepLineHeight(i8),
+    SetLineHeightTenths(u16),
     SetMargins(ReaderMargins),
     SetTextAlignment(TextAlignment),
     ToggleCjkSqueeze,
@@ -488,7 +651,9 @@ pub enum ReaderAction {
     // Comic ControlProfile mutations
     SetComicLayout(ComicLayoutMode),
     SetComicDirection(ComicDirection),
+    SetComicFit(ComicFitMode),
     ToggleSmartCrop,
+    ToggleComicSplitWide,
     SetComicContrast(i32),
     SetComicGammaPercent(u16),
     SetComicSharpenPercent(u16),
@@ -503,10 +668,10 @@ pub enum ReaderAction {
     LightboxResetZoom,
     CloseLightbox,
 
-    // Reflowable EMR ink actions
+    // EMR ink actions
     UndoInkStroke,
     ClearPageInk,
 
-    // App-specific extension slot dispatch
-    Extension(String),
+    // App-specific tab row action dispatch
+    AppAction(String),
 }

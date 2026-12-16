@@ -1,536 +1,618 @@
-//! Dual-device (KS1 & KPW6, Light & Dark) rendering and interaction tests for
-//! `kindle-app-shell` Phase 1 components.
+//! Dual-device (KS1 930x1240 + KPW6 636x848, Light + Dark) Headless acceptance
+//! tests for Step 2 `kindle-app-shell` frame pages & invariants (P1–P25, D1=C).
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 use kindle_app_shell::{
-    AccountSummaryCard, ConfirmDialogModel, DetailChapterItem, DetailHeroModel, ManagedListItem,
-    PopoverOverlayModel, QrActionButton, QrActionCardModel, SearchBarModel, SettingsRow,
-    SettingsSection, ShelfCardItem, ShelfListItem, ShellHeader, ShellNavTab, ShellPageBar,
-    SleepCoverModel, SnippetJumpItem, TransferQueueItem, clamp_chip_label, qr_box_side,
-    render_account_summary_card, render_chapter_list, render_confirm_dialog, render_cover_grid,
-    render_empty_block, render_episode_grid, render_filter_chip_bar, render_keyword_chips,
-    render_managed_list, render_popover_overlay, render_qr_action_card, render_search_bar,
-    render_search_results, render_settings_sections, render_shell_frame, render_shelf_list,
-    render_sleep_cover, render_snippet_list, render_toast_overlay_at, render_transfer_queue,
-    render_waiting_overlay, render_work_detail_hero, shelf_grid_dims,
+    AppFrameConfig, AppKind, AppNavSlot, CatalogPageModel, ConfirmDialogModel,
+    DetailCatalogContent, FrameConfigError, QrActionButton, QrActionCardModel, SearchBodyState,
+    SearchPageModel, SearchResultItem, SettingsPageModel, SharedSettingsState, ShelfCardItem,
+    ShelfMoreMenuModel, ShelfPageModel, ShelfSort, ShellHeader, ShellStrings, SleepCoverModel,
+    WorkDetailModel, build_shared_settings_groups, render_catalog_page, render_confirm_dialog,
+    render_qr_action_card, render_search_page, render_settings_page, render_shelf_page,
+    render_shell_frame, render_sleep_cover, render_tap_zone_dialog, render_work_detail_page,
+    shelf_grid_dims, shelf_items_per_page,
 };
+use kindle_eink_ui::arena::Ui;
+use kindle_eink_ui::font::FontRegistry;
+use kindle_eink_ui::headless::HeadlessBackend;
 use kindle_eink_ui::icons::IconId;
-use kindle_eink_ui::text_input::TextInputState;
-use kindle_eink_ui::types::{Gray, GrayImageRef, PressStyle, RefreshIntent, SurfaceClass};
-use kindle_eink_ui::widgets::PopoverItem;
-use kindle_eink_ui::{
-    AppContext, EinkApp, EinkRuntime, HeadlessBackend, Rotation, ThemeMetrics, Ui,
+use kindle_eink_ui::runtime::{AppContext, EinkApp, EinkRuntime};
+use kindle_eink_ui::surface::Rotation;
+use kindle_eink_ui::text_input::{AdmissionPolicy, TextInputState};
+use kindle_eink_ui::theme::ThemeMetrics;
+use kindle_eink_ui::types::{Gray, GrayImageRef, RefreshIntent, SurfaceClass, render_qr_image_gray8};
+use kindle_eink_ui::widgets::{
+    ChapterRowModel, ChapterTrailing, EpisodeCellModel, JumpPageEntry, PopoverItem,
 };
+use kindle_hw::gestures::TapZonePreset;
 use kindle_hw::profile::DeviceProfile;
+use kindle_hw::refresh_policy::RefreshPreset;
+use kindle_hw::status::SystemStatusSnapshot;
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum ShellTestAction {
-    Tab(usize),
-    Prev,
-    Next,
-    ToggleDark,
-    SelectRadio(usize),
-    SetStep(i32),
-    Confirm,
-    Cancel,
-    RefreshQr,
-    ClearCache,
-}
-
-#[derive(Clone, Copy)]
-enum ShellScene {
-    ShellWithSettings,
-    QrAuth { custom_slot: bool },
-    AccountCard,
-    ConfirmDialog,
-    Popover,
-    SleepCover,
-    WaitingAndEmpty,
-    ShelfGridAndFilters,
-    ShelfList,
-    DetailChaptersAndEpisodes,
-    SearchAndChips,
-    TransferManagedAndSnippets,
-}
-
-struct ShellTestApp {
-    scene: ShellScene,
-    dark: bool,
-    step_val: i32,
-    qr: GrayImageRef,
-}
-
-impl ShellTestApp {
-    fn new(scene: ShellScene, dark: bool) -> Self {
-        // 64x64 synthetic binary QR pattern (black quiet inner square on white).
-        let mut px = vec![0xFFu8; 64 * 64];
-        for y in 16..48 {
-            for x in 16..48 {
-                px[y * 64 + x] = 0x00;
+fn parse_flat_json(raw: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let parse_str = |bytes: &[u8], pos: &mut usize| -> Option<String> {
+        while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if *pos >= bytes.len() || bytes[*pos] != b'"' {
+            return None;
+        }
+        *pos += 1;
+        let mut out = String::new();
+        while *pos < bytes.len() {
+            let b = bytes[*pos];
+            if b == b'"' {
+                *pos += 1;
+                return Some(out);
+            }
+            if b == b'\\' {
+                *pos += 1;
+                out.push(bytes[*pos] as char);
+                *pos += 1;
+            } else {
+                let s = std::str::from_utf8(&bytes[*pos..]).ok()?;
+                let ch = s.chars().next()?;
+                out.push(ch);
+                *pos += ch.len_utf8();
             }
         }
+        None
+    };
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] != b'"' {
+            i += 1;
+        }
+        let Some(k) = parse_str(bytes, &mut i) else {
+            break;
+        };
+        while i < bytes.len() && bytes[i] != b':' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        i += 1;
+        let Some(v) = parse_str(bytes, &mut i) else {
+            break;
+        };
+        map.insert(k, v);
+    }
+    map
+}
+
+fn load_zh_cn_strings() -> ShellStrings {
+    let map = parse_flat_json(include_str!("../../../docs/design-handoff/i18n-zh-CN.json"));
+    ShellStrings::from_lookup(|k| map.get(k).cloned())
+        .expect("canonical docs/design-handoff/i18n-zh-CN.json must cover all ShellStrings keys")
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+enum TestAct {
+    Nav(usize),
+    Noop,
+    SetU8(u8),
+    SetIdx(usize),
+    SetSort(ShelfSort),
+    SetZone(TapZonePreset),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Scene {
+    ShelfGrid,
+    ShelfMoreMenu,
+    ShelfEmpty,
+    SettingsLevel1,
+    SettingsGroupDisplay,
+    TapZoneDialog,
+    SearchResults,
+    BookDetail,
+    ComicDetail,
+    Kpw6Catalog,
+    SleepCover,
+    DarkQrCard,
+    ExitConfirm,
+}
+
+struct ShellHarness {
+    scene: Scene,
+    strings: ShellStrings,
+    status: SystemStatusSnapshot,
+    qr: GrayImageRef,
+    input: TextInputState,
+    frame_cfg: AppFrameConfig<TestAct>,
+}
+
+impl ShellHarness {
+    fn new(scene: Scene) -> Self {
+        let strings = load_zh_cn_strings();
+        let status = SystemStatusSnapshot {
+            time_hhmm: "14:20".to_owned(),
+            battery_percent: Some(82),
+            charging: false,
+            wifi_connected: true,
+        };
+        let modules = vec![true; 21 * 21];
+        let qr = render_qr_image_gray8(&modules, 21, 168, 2, 1).expect("qr image");
+        let mut input = TextInputState::new(&strings.search.placeholder)
+            .with_policy(AdmissionPolicy::search_query(64, 30))
+            .with_text("雨夜")
+            .unwrap();
+        input.set_focused(true);
+        let frame_cfg = AppFrameConfig {
+            kind: AppKind::Text,
+            app_nav_tabs: vec![
+                AppNavSlot {
+                    label: "书城".to_owned(),
+                    icon: IconId::Grid,
+                    action: TestAct::Nav(1),
+                },
+                AppNavSlot {
+                    label: "笔记".to_owned(),
+                    icon: IconId::List,
+                    action: TestAct::Nav(2),
+                },
+            ],
+            use_tap_zones: true,
+            logout_body: Some("本机书架和阅读进度会保留。".to_owned()),
+            version: "1.0.0".to_owned(),
+        };
         Self {
             scene,
-            dark,
-            step_val: 12,
-            qr: GrayImageRef::new(Arc::from(px), 64, 64, 1, SurfaceClass::Binary),
+            strings,
+            status,
+            qr,
+            input,
+            frame_cfg,
         }
     }
 }
 
-impl EinkApp for ShellTestApp {
-    type Action = ShellTestAction;
+impl EinkApp for ShellHarness {
+    type Action = TestAct;
 
-    fn update(&mut self, action: ShellTestAction, _ctx: &mut AppContext<ShellTestAction>) {
-        match action {
-            ShellTestAction::ToggleDark => self.dark = !self.dark,
-            ShellTestAction::SetStep(v) => self.step_val = v,
-            _ => {}
-        }
-    }
+    fn update(&mut self, _action: TestAct, _ctx: &mut AppContext<TestAct>) {}
 
-    fn view(&self, ui: &mut Ui<'_, ShellTestAction>) {
-        let tabs = [
-            ShellNavTab {
-                icon: IconId::Book,
-                label: "Shelf",
-                action: ShellTestAction::Tab(0),
-            },
-            ShellNavTab {
-                icon: IconId::Search,
-                label: "Browse",
-                action: ShellTestAction::Tab(1),
-            },
-            ShellNavTab {
-                icon: IconId::Download,
-                label: "Downloads",
-                action: ShellTestAction::Tab(2),
-            },
-            ShellNavTab {
-                icon: IconId::Settings,
-                label: "Settings",
-                action: ShellTestAction::Tab(3),
-            },
-        ];
+    fn view(&self, ui: &mut Ui<'_, TestAct>) {
+        let t = *ui.theme();
+        let nav_tabs = self
+            .frame_cfg
+            .build_nav_tabs(TestAct::Nav(0), TestAct::Nav(3), &self.strings);
 
         match self.scene {
-            ShellScene::ShellWithSettings => {
-                render_shell_frame(
-                    ui,
-                    Some(ShellHeader {
-                        title: "Settings",
-                        left: Some((IconId::Back, ShellTestAction::Cancel)),
-                        right: Some((IconId::Refresh, ShellTestAction::RefreshQr)),
-                    }),
-                    Some((&tabs, 3)),
-                    Some(ShellPageBar {
-                        current_page: 0,
-                        total_pages: 3,
-                        prev_label: "Prev",
-                        next_label: "Next",
-                        on_prev: Some(ShellTestAction::Prev),
-                        on_next: Some(ShellTestAction::Next),
-                    }),
-                    Some("Saved"),
-                    |ui| {
-                        let rows_display = [
-                            SettingsRow::Toggle {
-                                label: "Dark Mode",
-                                description: Some("Invert surface polarity"),
-                                checked: self.dark,
-                                on_toggle: ShellTestAction::ToggleDark,
-                            },
-                            SettingsRow::Radio {
-                                label: "Balanced Refresh",
-                                description: Some("GL16 turns with periodic clean"),
-                                selected: true,
-                                on_select: ShellTestAction::SelectRadio(1),
-                            },
-                            SettingsRow::Slider {
-                                label: "Frontlight",
-                                value: self.step_val,
-                                min: 0,
-                                max: 24,
-                                step: 1,
-                                value_text: None,
-                                on_change: ShellTestAction::SetStep,
-                            },
-                        ];
-                        let rows_storage = [
-                            SettingsRow::Action {
-                                label: "Local Cache",
-                                description: Some("12.4 MB used"),
-                                button_label: "Clear",
-                                icon: Some(IconId::Trash),
-                                primary: false,
-                                enabled: true,
-                                on_tap: Some(ShellTestAction::ClearCache),
-                            },
-                            SettingsRow::Info {
-                                label: "Version",
-                                value: "0.2.0",
-                            },
-                        ];
-                        let sections = [
-                            SettingsSection {
-                                title: Some("Display"),
-                                rows: &rows_display,
-                            },
-                            SettingsSection {
-                                title: Some("Storage"),
-                                rows: &rows_storage,
-                            },
-                        ];
-                        render_settings_sections(ui, &sections);
-                    },
-                );
-            }
-            ShellScene::QrAuth { custom_slot } => {
-                render_shell_frame(
-                    ui,
-                    Some(ShellHeader {
-                        title: "Sign In",
-                        left: Some((IconId::Back, ShellTestAction::Cancel)),
-                        right: Some((IconId::Refresh, ShellTestAction::RefreshQr)),
-                    }),
-                    None,
-                    None,
-                    None,
-                    |ui| {
-                        let btns = [QrActionButton {
-                            label: "Refresh QR",
-                            icon: Some(IconId::Refresh),
-                            primary: true,
-                            enabled: true,
-                            action: Some(ShellTestAction::RefreshQr),
-                        }];
-                        let model = QrActionCardModel {
-                            heading: "Scan QR Code",
-                            qr_image: Some(self.qr.clone()),
-                            placeholder_icon: IconId::Lock,
-                            status: "Waiting for confirmation",
-                            substatus: Some("LAN / Cloud"),
-                            compact_inline: false,
-                            buttons: &btns,
-                        };
-                        if custom_slot {
-                            let mut otp_slot = |ui: &mut Ui<'_, ShellTestAction>| {
-                                render_waiting_overlay(ui, "OTP Slot", Some("1234"));
-                            };
-                            render_qr_action_card(ui, model, Some(&mut otp_slot));
-                        } else {
-                            render_qr_action_card(ui, model, None);
-                        }
-                    },
-                );
-            }
-            ShellScene::AccountCard => {
-                render_shell_frame(
-                    ui,
-                    Some(ShellHeader {
-                        title: "Account",
-                        left: None,
-                        right: None,
-                    }),
-                    Some((&tabs, 3)),
-                    None,
-                    None,
-                    |ui| {
-                        let btns = [
-                            QrActionButton {
-                                label: "Refresh QR",
-                                icon: Some(IconId::Refresh),
-                                primary: true,
-                                enabled: true,
-                                action: Some(ShellTestAction::RefreshQr),
-                            },
-                            QrActionButton {
-                                label: "Sleep Cover",
-                                icon: Some(IconId::Power),
-                                primary: false,
-                                enabled: true,
-                                action: Some(ShellTestAction::Cancel),
-                            },
-                        ];
-                        render_account_summary_card(
-                            ui,
-                            AccountSummaryCard {
-                                name: "Reader Account",
-                                status: "Signed in",
-                                meta: Some("Scribe · 4.2 MB · 120 coins"),
-                                qr_image: Some(self.qr.clone()),
-                                buttons: &btns,
-                            },
-                        );
-                    },
-                );
-            }
-            ShellScene::ConfirmDialog => {
-                render_confirm_dialog(
-                    ui,
-                    ConfirmDialogModel {
-                        title: "Clear Cache?",
-                        body: "Cached covers and chapters will be removed.",
-                        cancel_label: Some("Cancel"),
-                        confirm_label: "Clear",
-                        on_cancel: Some(ShellTestAction::Cancel),
-                        on_confirm: ShellTestAction::Confirm,
-                        on_backdrop: ShellTestAction::Cancel,
-                    },
-                );
-            }
-            ShellScene::Popover => {
-                let items = [
-                    PopoverItem::new("Recent", ShellTestAction::Tab(0)).with_selected(true),
-                    PopoverItem::new("Title", ShellTestAction::Tab(1)),
+            Scene::ShelfGrid | Scene::ShelfMoreMenu | Scene::ShelfEmpty => {
+                let filters = [
+                    ("全部", TestAct::Noop),
+                    ("在读", TestAct::Noop),
+                    ("未读", TestAct::Noop),
+                    ("已读完", TestAct::Noop),
+                    ("本地", TestAct::Noop),
                 ];
-                render_popover_overlay(
-                    ui,
-                    PopoverOverlayModel {
-                        title: Some("Sort"),
-                        items: &items,
-                        on_dismiss: ShellTestAction::Cancel,
-                        anchor_top: None,
-                        anchor_right: None,
+                let cards = if matches!(self.scene, Scene::ShelfEmpty) {
+                    Vec::new()
+                } else {
+                    (0..shelf_items_per_page(&t))
+                        .map(|i| ShelfCardItem {
+                            title: "雨夜旧书店",
+                            subtitle_with_progress: Some("沈一舟 · 39%"),
+                            subtitle_plain: Some("沈一舟"),
+                            badge: if i == 0 { Some("本地") } else { None },
+                            cover: None,
+                            on_tap: TestAct::Noop,
+                            on_long_press: Some(TestAct::Noop),
+                        })
+                        .collect()
+                };
+                let manage = [PopoverItem::new("导入本地书籍", TestAct::Noop)
+                    .with_icon(IconId::Plus)
+                    .with_trailing_value("EPUB / TXT")];
+                let more_menu = matches!(self.scene, Scene::ShelfMoreMenu).then(|| {
+                    ShelfMoreMenuModel {
+                        active_sort: ShelfSort::Recent,
+                        on_select_sort: TestAct::SetSort,
+                        show_progress: true,
+                        on_toggle_progress: TestAct::Noop,
+                        show_badge: true,
+                        on_toggle_badge: TestAct::Noop,
+                        manage_actions: &manage,
+                        on_dismiss: TestAct::Noop,
+                    }
+                });
+                let jumps = [
+                    JumpPageEntry {
+                        page: 1,
+                        range_label: "第 1–15 本",
+                        on_select: TestAct::Noop,
                     },
+                    JumpPageEntry {
+                        page: 2,
+                        range_label: "第 16–20 本",
+                        on_select: TestAct::Noop,
+                    },
+                ];
+                render_shelf_page(
+                    ui,
+                    &ShelfPageModel {
+                        kind: AppKind::Text,
+                        status: &self.status,
+                        nav_tabs: &nav_tabs,
+                        on_open_search: TestAct::Noop,
+                        on_toggle_more_menu: TestAct::Noop,
+                        filters: &filters,
+                        active_filter: 0,
+                        filter_overflow_open: false,
+                        on_toggle_filter_overflow: Some(TestAct::Noop),
+                        cards: &cards,
+                        show_progress: true,
+                        show_badge: true,
+                        current_page: 1,
+                        total_pages: 2,
+                        on_prev_page: None,
+                        on_next_page: Some(TestAct::Noop),
+                        jump_open: false,
+                        on_toggle_jump: Some(TestAct::Noop),
+                        jump_entries: &jumps,
+                        jump_group_page: 1,
+                        on_jump_prev_group: None,
+                        on_jump_next_group: None,
+                        on_empty_cta: Some(TestAct::Noop),
+                        more_menu,
+                        toast_msg: Some("已同步"),
+                    },
+                    &self.strings,
                 );
             }
-            ShellScene::SleepCover => {
+            Scene::SettingsLevel1 | Scene::SettingsGroupDisplay => {
+                let shared = SharedSettingsState {
+                    kind: AppKind::Text,
+                    is_scribe: t.scribe,
+                    supports_frontlight: true,
+                    supports_warmth: true,
+                    use_tap_zones: true,
+                    dark_mode: t.dark_surface,
+                    on_toggle_dark: TestAct::Noop,
+                    brightness: 12,
+                    on_set_brightness: TestAct::SetU8,
+                    warmth: 4,
+                    on_set_warmth: TestAct::SetU8,
+                    refresh_preset: RefreshPreset::Normal,
+                    on_select_refresh: TestAct::SetIdx,
+                    full_refresh_every: 6,
+                    on_select_full_refresh: TestAct::SetIdx,
+                    nav_full_refresh: true,
+                    on_toggle_nav_full_refresh: TestAct::Noop,
+                    rotated_180: false,
+                    on_toggle_rotate_180: TestAct::Noop,
+                    tap_zone_label: self.strings.tap_zone.std_three.clone(),
+                    on_open_tap_zones: TestAct::Noop,
+                    font_dir_summary: Some(("共享 5 · 自定义 2".to_owned(), TestAct::Noop)),
+                    comic_smart_crop: true,
+                    on_toggle_comic_smart_crop: TestAct::Noop,
+                    comic_split_spread: false,
+                    comic_split_spread_disabled: false,
+                    on_toggle_comic_split_spread: TestAct::Noop,
+                    sleep_cover: true,
+                    on_toggle_sleep_cover: TestAct::Noop,
+                    keep_awake: false,
+                    on_toggle_keep_awake: TestAct::Noop,
+                    local_import_summary: "EPUB / TXT · 5 个".to_owned(),
+                    on_import_local: TestAct::Noop,
+                    cache_size_label: Some("1.2 GB"),
+                    on_open_clear_cache: TestAct::Noop,
+                    device_label: "Kindle Scribe · 300 ppi".to_owned(),
+                    shared_fonts_label: "/fonts · 5 款".to_owned(),
+                    app_version: "1.0.0".to_owned(),
+                };
+                let groups = build_shared_settings_groups(&shared, &self.strings);
+                render_settings_page(
+                    ui,
+                    &SettingsPageModel {
+                        status: &self.status,
+                        nav_tabs: &nav_tabs,
+                        settings_nav_idx: self.frame_cfg.settings_nav_index(),
+                        groups: &groups,
+                        active_group: if matches!(self.scene, Scene::SettingsLevel1) {
+                            None
+                        } else {
+                            Some(0)
+                        },
+                        on_select_group: TestAct::SetIdx,
+                        on_back_to_index: TestAct::Noop,
+                        on_request_exit: TestAct::Noop,
+                        toast_msg: None,
+                    },
+                    &self.strings,
+                );
+            }
+            Scene::TapZoneDialog => {
+                render_tap_zone_dialog(
+                    ui,
+                    TapZonePreset::StandardThreeZone,
+                    TestAct::SetZone,
+                    TestAct::Noop,
+                    &self.strings,
+                );
+            }
+            Scene::SearchResults => {
+                let items = [
+                    SearchResultItem {
+                        title: "雨夜书摊",
+                        author: "沈一舟",
+                        latest_chapter: Some("第 24 章 雨停了"),
+                        source_meta: Some("3 个书源"),
+                        cover: None,
+                        on_tap: TestAct::Noop,
+                    },
+                    SearchResultItem {
+                        title: "旧书的气味",
+                        author: "林照",
+                        latest_chapter: Some("第 10 章"),
+                        source_meta: Some("1 个书源"),
+                        cover: None,
+                        on_tap: TestAct::Noop,
+                    },
+                ];
+                render_search_page(
+                    ui,
+                    &SearchPageModel {
+                        status: &self.status,
+                        on_back: TestAct::Noop,
+                        input: &self.input,
+                        composition: None,
+                        on_focus_input: TestAct::Noop,
+                        on_clear_input: TestAct::Noop,
+                        keyboard_open: false,
+                        body: SearchBodyState::Results {
+                            items: &items,
+                            current_page: 1,
+                            total_pages: 3,
+                            on_prev_page: None,
+                            on_next_page: Some(TestAct::Noop),
+                            jump_open: false,
+                            on_toggle_jump: Some(TestAct::Noop),
+                            jump_entries: &[],
+                            jump_group_page: 1,
+                            on_jump_prev_group: None,
+                            on_jump_next_group: None,
+                        },
+                        toast_msg: None,
+                    },
+                    &self.strings,
+                    |_| {},
+                );
+            }
+            Scene::BookDetail | Scene::Kpw6Catalog => {
+                let rows = [
+                    ChapterRowModel {
+                        index_label: "01",
+                        title: "第一章 雨夜旧书店",
+                        sub_line: t.scribe.then_some("已读"),
+                        is_current: false,
+                        is_read: true,
+                        has_bookmark: false,
+                        trailing: ChapterTrailing::Text("已缓存"),
+                        batch_selected: None,
+                        enabled: true,
+                        on_tap: Some(TestAct::Noop),
+                    },
+                    ChapterRowModel {
+                        index_label: "02",
+                        title: "第二章 旧书的气味",
+                        sub_line: t.scribe.then_some("读到 40%"),
+                        is_current: true,
+                        is_read: false,
+                        has_bookmark: true,
+                        trailing: ChapterTrailing::DownloadIcon,
+                        batch_selected: None,
+                        enabled: true,
+                        on_tap: Some(TestAct::Noop),
+                    },
+                ];
+                let filters = [
+                    ("全部", TestAct::Noop),
+                    ("未读", TestAct::Noop),
+                    ("已缓存", TestAct::Noop),
+                    ("书签", TestAct::Noop),
+                ];
+                if matches!(self.scene, Scene::Kpw6Catalog) {
+                    render_catalog_page(
+                        ui,
+                        &CatalogPageModel {
+                            status: &self.status,
+                            book_title: "雨夜书摊",
+                            on_back: TestAct::Noop,
+                            on_enter_select: Some(TestAct::Noop),
+                            filters: &filters,
+                            active_filter: 0,
+                            sort: Some((true, TestAct::Noop)),
+                            batch_bar: None,
+                            catalog: DetailCatalogContent::Chapters(&rows),
+                            current_page: 1,
+                            total_pages: 2,
+                            on_prev_page: None,
+                            on_next_page: Some(TestAct::Noop),
+                            jump_open: false,
+                            on_toggle_jump: Some(TestAct::Noop),
+                            jump_entries: &[],
+                            jump_group_page: 1,
+                            on_jump_prev_group: None,
+                            on_jump_next_group: None,
+                            toast_msg: None,
+                        },
+                        &self.strings,
+                    );
+                } else {
+                    render_work_detail_page(
+                        ui,
+                        &WorkDetailModel {
+                            kind: AppKind::Text,
+                            status: &self.status,
+                            on_back: TestAct::Noop,
+                            on_open_more: Some(TestAct::Noop),
+                            more_open: false,
+                            cover: None,
+                            title: "雨夜书摊",
+                            author: "沈一舟 著",
+                            position_label: Some("读到 第二章"),
+                            position_pct: Some("39%"),
+                            primary_label: &self.strings.detail.continue_reading,
+                            on_primary: TestAct::Noop,
+                            in_shelf: true,
+                            on_toggle_shelf: TestAct::Noop,
+                            on_enter_cache: Some(TestAct::Noop),
+                            synopsis_preview: "一场持续三天的秋雨里，城南旧书摊迎来一位神秘客人。",
+                            on_open_synopsis: TestAct::Noop,
+                            synopsis_modal_text: None,
+                            on_close_synopsis: None,
+                            meta_rows: &[("状态", "连载中"), ("来源", "书海阁")],
+                            filters: &filters,
+                            active_filter: 0,
+                            sort: Some((true, TestAct::Noop)),
+                            batch_bar: None,
+                            catalog: DetailCatalogContent::Chapters(&rows),
+                            current_page: 1,
+                            total_pages: 2,
+                            on_prev_page: None,
+                            on_next_page: Some(TestAct::Noop),
+                            jump_open: false,
+                            on_toggle_jump: Some(TestAct::Noop),
+                            jump_entries: &[],
+                            jump_group_page: 1,
+                            on_jump_prev_group: None,
+                            on_jump_next_group: None,
+                            toast_msg: None,
+                        },
+                        &self.strings,
+                    );
+                }
+            }
+            Scene::ComicDetail => {
+                let cells = [
+                    EpisodeCellModel {
+                        label: "第 1 话",
+                        is_current: true,
+                        is_read: false,
+                        is_locked: false,
+                        has_bookmark: true,
+                        is_downloaded: true,
+                        download_progress: None,
+                        batch_selected: false,
+                        enabled: true,
+                        on_tap: Some(TestAct::Noop),
+                    },
+                    EpisodeCellModel {
+                        label: "第 2 话",
+                        is_current: false,
+                        is_read: false,
+                        is_locked: true,
+                        has_bookmark: false,
+                        is_downloaded: false,
+                        download_progress: Some(0.5),
+                        batch_selected: false,
+                        enabled: true,
+                        on_tap: Some(TestAct::Noop),
+                    },
+                ];
+                render_work_detail_page(
+                    ui,
+                    &WorkDetailModel {
+                        kind: AppKind::Comic,
+                        status: &self.status,
+                        on_back: TestAct::Noop,
+                        on_open_more: None,
+                        more_open: false,
+                        cover: None,
+                        title: "归航日志",
+                        author: "陈舟",
+                        position_label: Some("读到 第 1 话"),
+                        position_pct: Some("12%"),
+                        primary_label: &self.strings.detail.continue_reading,
+                        on_primary: TestAct::Noop,
+                        in_shelf: false,
+                        on_toggle_shelf: TestAct::Noop,
+                        on_enter_cache: None,
+                        synopsis_preview: "远洋灯塔看守人的最后一次航行记录。",
+                        on_open_synopsis: TestAct::Noop,
+                        synopsis_modal_text: None,
+                        on_close_synopsis: None,
+                        meta_rows: &[("状态", "完结"), ("话数", "42 话")],
+                        filters: &[],
+                        active_filter: 0,
+                        sort: Some((false, TestAct::Noop)),
+                        batch_bar: None,
+                        catalog: DetailCatalogContent::Episodes(&cells),
+                        current_page: 1,
+                        total_pages: 1,
+                        on_prev_page: None,
+                        on_next_page: None,
+                        jump_open: false,
+                        on_toggle_jump: None,
+                        jump_entries: &[],
+                        jump_group_page: 1,
+                        on_jump_prev_group: None,
+                        on_jump_next_group: None,
+                        toast_msg: None,
+                    },
+                    &self.strings,
+                );
+            }
+            Scene::SleepCover => {
                 render_sleep_cover(
                     ui,
                     SleepCoverModel {
-                        title: "Sample Book",
-                        subtitle: Some("Author · 42%"),
+                        title: "雨夜书摊",
+                        subtitle: Some("沈一舟 · 读到 第十章 旧书的气味"),
                         cover: None,
                     },
+                    &self.strings,
                 );
             }
-            ShellScene::WaitingAndEmpty => {
+            Scene::DarkQrCard => {
+                let btns = [QrActionButton {
+                    label: &self.strings.qr.refresh,
+                    icon: Some(IconId::Refresh),
+                    primary: false,
+                    enabled: true,
+                    action: Some(TestAct::Noop),
+                }];
                 render_shell_frame(
                     ui,
-                    Some(ShellHeader {
-                        title: "Empty",
-                        left: None,
-                        right: None,
-                    }),
-                    Some((&tabs, 0)),
+                    Some(&self.status),
+                    Some(ShellHeader::simple(&self.strings.qr.title, None, None)),
                     None,
                     None,
                     |ui| {
-                        render_empty_block(
+                        render_qr_action_card(
                             ui,
-                            IconId::Book,
-                            "Nothing here yet",
-                            Some("Import or search to get started"),
-                            Some(("Browse", ShellTestAction::Tab(1))),
-                        );
-                    },
-                );
-            }
-            ShellScene::ShelfGridAndFilters => {
-                let (cols, _) = shelf_grid_dims(ui.theme());
-                render_shell_frame(
-                    ui,
-                    Some(ShellHeader {
-                        title: "Shelf",
-                        left: Some((IconId::Search, ShellTestAction::Tab(1))),
-                        right: Some((IconId::More, ShellTestAction::Cancel)),
-                    }),
-                    Some((&tabs, 0)),
-                    None,
-                    None,
-                    |ui| {
-                        render_filter_chip_bar(
-                            ui,
-                            &[
-                                ("All", true, ShellTestAction::Tab(0)),
-                                ("Reading", false, ShellTestAction::Tab(1)),
-                            ],
-                            Some(("Sort: Recent", Some(ShellTestAction::Cancel))),
-                        );
-                        let cards = [
-                            ShelfCardItem {
-                                title: "Book One",
-                                subtitle: Some("Author A"),
-                                meta: Some("42%"),
-                                cover: Some(self.qr.clone()),
-                                action: ShellTestAction::Tab(0),
-                            },
-                            ShelfCardItem {
-                                title: "Book Two",
-                                subtitle: Some("Author B"),
-                                meta: Some("Unread"),
-                                cover: None,
-                                action: ShellTestAction::Tab(1),
-                            },
-                        ];
-                        render_cover_grid(ui, cols, &cards);
-                    },
-                );
-            }
-            ShellScene::ShelfList => {
-                render_shell_frame(
-                    ui,
-                    Some(ShellHeader {
-                        title: "Shelf List",
-                        left: None,
-                        right: None,
-                    }),
-                    Some((&tabs, 0)),
-                    None,
-                    None,
-                    |ui| {
-                        let rows = [ShelfListItem {
-                            title: "Novel Title",
-                            subtitle: "Author · 12 / 120 ch",
-                            badge: Some("10%"),
-                            action: ShellTestAction::Tab(0),
-                        }];
-                        render_shelf_list(ui, &rows);
-                    },
-                );
-            }
-            ShellScene::DetailChaptersAndEpisodes => {
-                render_shell_frame(
-                    ui,
-                    Some(ShellHeader {
-                        title: "Work Detail",
-                        left: Some((IconId::Back, ShellTestAction::Cancel)),
-                        right: None,
-                    }),
-                    None,
-                    None,
-                    None,
-                    |ui| {
-                        let btns = [QrActionButton {
-                            label: "Read",
-                            icon: Some(IconId::Book),
-                            primary: true,
-                            enabled: true,
-                            action: Some(ShellTestAction::Confirm),
-                        }];
-                        render_work_detail_hero(
-                            ui,
-                            DetailHeroModel {
-                                title: "Epic Chronicle",
-                                author: Some("Author Name"),
-                                status: Some("Ongoing · 120 ch"),
-                                synopsis: Some("A short monochrome synopsis."),
-                                cover: Some(self.qr.clone()),
+                            QrActionCardModel {
+                                heading: &self.strings.qr.heading,
+                                qr_image: Some(self.qr.clone()),
+                                placeholder_icon: IconId::Book,
+                                status: &self.strings.qr.steps,
+                                substatus: Some(&self.strings.qr.expire_hint),
+                                compact_inline: false,
                                 buttons: &btns,
                             },
+                            None,
                         );
-                        let chapters = [
-                            DetailChapterItem {
-                                title: "Chapter 1",
-                                meta: Some("Free"),
-                                active: true,
-                                locked: false,
-                                checked: true,
-                                action: ShellTestAction::Tab(0),
-                            },
-                            DetailChapterItem {
-                                title: "Chapter 2",
-                                meta: Some("Locked"),
-                                active: false,
-                                locked: true,
-                                checked: false,
-                                action: ShellTestAction::Tab(1),
-                            },
-                        ];
-                        render_chapter_list(ui, &chapters);
-                        render_episode_grid(ui, 3, &chapters);
                     },
                 );
             }
-            ShellScene::SearchAndChips => {
-                let input = TextInputState::new("Search books");
-                render_shell_frame(
+            Scene::ExitConfirm => {
+                render_confirm_dialog(
                     ui,
-                    Some(ShellHeader {
-                        title: "Search",
-                        left: Some((IconId::Back, ShellTestAction::Cancel)),
-                        right: None,
-                    }),
-                    None,
-                    None,
-                    None,
-                    |ui| {
-                        render_search_bar(
-                            ui,
-                            SearchBarModel {
-                                state: &input,
-                                composition: None,
-                                submit_label: "Search",
-                                submit_enabled: true,
-                                on_focus: ShellTestAction::Tab(0),
-                                on_clear: Some(ShellTestAction::Cancel),
-                                on_submit: ShellTestAction::Confirm,
-                            },
-                        );
-                        render_keyword_chips(
-                            ui,
-                            "Recent",
-                            Some(("Clear", ShellTestAction::ClearCache)),
-                            &[("Kindle", ShellTestAction::Tab(0))],
-                        );
-                        let res = [ShelfListItem {
-                            title: "Matched Title",
-                            subtitle: "Author · 3 sources",
-                            badge: Some("3"),
-                            action: ShellTestAction::Confirm,
-                        }];
-                        render_search_results(ui, &res);
-                    },
-                );
-            }
-            ShellScene::TransferManagedAndSnippets => {
-                render_shell_frame(
-                    ui,
-                    Some(ShellHeader {
-                        title: "Lists",
-                        left: None,
-                        right: None,
-                    }),
-                    Some((&tabs, 2)),
-                    None,
-                    None,
-                    |ui| {
-                        let q = [TransferQueueItem {
-                            title: "Comic Vol. 1",
-                            detail: "Ep 1 · 12/24 · Downloading",
-                            progress_pct: Some(50),
-                            primary_btn: Some(QrActionButton {
-                                label: "Pause",
-                                icon: None,
-                                primary: false,
-                                enabled: true,
-                                action: Some(ShellTestAction::Cancel),
-                            }),
-                            trailing_icon: Some((IconId::Close, ShellTestAction::ClearCache)),
-                        }];
-                        render_transfer_queue(ui, &q);
-                        let managed = [ManagedListItem {
-                            title: "Source Alpha",
-                            subtitle: Some("https://example.com"),
-                            enabled: true,
-                            on_toggle: ShellTestAction::ToggleDark,
-                        }];
-                        render_managed_list(ui, &managed);
-                        let snippets = [SnippetJumpItem {
-                            heading: "Book Title · Ch. 3",
-                            meta: Some("Today"),
-                            excerpt: "Highlighted excerpt text shown in list.",
-                            on_tap: ShellTestAction::Confirm,
-                        }];
-                        render_snippet_list(ui, &snippets);
-                        render_toast_overlay_at(
-                            ui,
-                            Some("Dismissible toast"),
-                            88,
-                            Some((ShellTestAction::Cancel, PressStyle::InvertBinary)),
-                        );
+                    ConfirmDialogModel {
+                        title: &self.strings.settings.exit_title,
+                        body: &self.strings.settings.exit_body,
+                        cancel_label: Some(&self.strings.common.cancel),
+                        confirm_label: &self.strings.common.exit,
+                        on_cancel: Some(TestAct::Noop),
+                        on_confirm: TestAct::Noop,
+                        on_backdrop: TestAct::Noop,
                     },
                 );
             }
@@ -538,73 +620,105 @@ impl EinkApp for ShellTestApp {
     }
 }
 
-fn render_scene(profile: DeviceProfile, dark: bool, scene: ShellScene) -> Vec<u8> {
-    let theme = ThemeMetrics::for_profile(profile, dark);
-    let backend = HeadlessBackend::new_for_profile(profile, Rotation::Deg0, false);
-    let mut rt = EinkRuntime::new(ShellTestApp::new(scene, dark), backend, theme);
-    let plan = rt
-        .render_frame(RefreshIntent::CleanFlash)
-        .expect("render shell scene");
-    assert!(!plan.is_empty(), "initial shell frame must draw pixels");
-    rt.backend().pixels().to_vec()
+#[test]
+fn app_frame_config_validates_4_to_5_nav_items_and_bookends() {
+    let strings = load_zh_cn_strings();
+    let invalid = AppFrameConfig::<u8> {
+        kind: AppKind::Text,
+        app_nav_tabs: vec![AppNavSlot {
+            label: "发现".to_owned(),
+            icon: IconId::Grid,
+            action: 1,
+        }],
+        use_tap_zones: true,
+        logout_body: None,
+        version: "1.0.0".to_owned(),
+    };
+    assert_eq!(invalid.validate(), Err(FrameConfigError::InvalidAppNavCount(1)));
+
+    let valid = AppFrameConfig::<u8> {
+        kind: AppKind::Comic,
+        app_nav_tabs: vec![
+            AppNavSlot {
+                label: "浏览".to_owned(),
+                icon: IconId::Grid,
+                action: 1,
+            },
+            AppNavSlot {
+                label: "历史".to_owned(),
+                icon: IconId::List,
+                action: 2,
+            },
+            AppNavSlot {
+                label: "下载".to_owned(),
+                icon: IconId::Download,
+                action: 3,
+            },
+        ],
+        use_tap_zones: true,
+        logout_body: None,
+        version: "1.0.0".to_owned(),
+    };
+    assert!(valid.validate().is_ok());
+    let tabs = valid.build_nav_tabs(0, 4, &strings);
+    assert_eq!(tabs.len(), 5);
+    assert_eq!(tabs[0].label, "书架");
+    assert_eq!(tabs[4].label, "设置");
 }
 
 #[test]
-fn all_phase1_shell_scenes_render_cleanly_on_ks1_and_kpw6_light_and_dark() {
-    let profiles = [DeviceProfile::Scribe, DeviceProfile::Paperwhite6];
+fn all_step2_shell_scenes_pass_touch_floor_on_ks1_and_kpw6_light_and_dark() {
+    let ks1 = ThemeMetrics::for_profile(DeviceProfile::Scribe, false);
+    let kpw6 = ThemeMetrics::for_profile(DeviceProfile::Paperwhite6, false);
+    assert_eq!(shelf_grid_dims(&ks1), (5, 3));
+    assert_eq!(shelf_grid_dims(&kpw6), (3, 2));
+
     let scenes = [
-        ShellScene::ShellWithSettings,
-        ShellScene::QrAuth { custom_slot: false },
-        ShellScene::QrAuth { custom_slot: true },
-        ShellScene::AccountCard,
-        ShellScene::ConfirmDialog,
-        ShellScene::Popover,
-        ShellScene::SleepCover,
-        ShellScene::WaitingAndEmpty,
-        ShellScene::ShelfGridAndFilters,
-        ShellScene::ShelfList,
-        ShellScene::DetailChaptersAndEpisodes,
-        ShellScene::SearchAndChips,
-        ShellScene::TransferManagedAndSnippets,
+        Scene::ShelfGrid,
+        Scene::ShelfMoreMenu,
+        Scene::ShelfEmpty,
+        Scene::SettingsLevel1,
+        Scene::SettingsGroupDisplay,
+        Scene::TapZoneDialog,
+        Scene::SearchResults,
+        Scene::BookDetail,
+        Scene::ComicDetail,
+        Scene::Kpw6Catalog,
+        Scene::SleepCover,
+        Scene::DarkQrCard,
+        Scene::ExitConfirm,
     ];
 
-    assert_eq!(clamp_chip_label("abcdef", 4), "abcd…");
-    assert_eq!(clamp_chip_label("abc", 4), "abc");
-
-    for profile in profiles {
+    for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
         for dark in [false, true] {
             for scene in scenes {
-                let pixels = render_scene(profile, dark, scene);
-                let has_ink = pixels.iter().any(|&p| p != pixels[0]);
-                assert!(
-                    has_ink,
-                    "scene must render visible contrast on {profile:?} dark={dark}"
-                );
+                let theme = ThemeMetrics::for_profile(profile, dark);
+                let backend = HeadlessBackend::new_for_profile(profile, Rotation::Deg0, false);
+                let fonts = FontRegistry::new_fallback();
+                let mut rt = EinkRuntime::new(ShellHarness::new(scene), backend, theme)
+                    .with_fonts(fonts);
+                let _ = rt.render_frame(RefreshIntent::UiNormal).unwrap();
+                rt.backend().assert_min_touch_targets(rt.arena());
             }
         }
     }
 }
 
 #[test]
-fn qr_action_card_keeps_white_background_in_dark_mode_for_scannability() {
+fn qr_card_keeps_pure_white_quiet_zone_in_dark_mode_p9() {
     for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
         let theme = ThemeMetrics::for_profile(profile, true);
-        assert_eq!(
-            qr_box_side(&theme, false),
-            if theme.scribe { 340 } else { 250 }
-        );
-        assert_eq!(
-            qr_box_side(&theme, true),
-            if theme.scribe { 240 } else { 184 }
-        );
-
-        // Even in Dark Mode (paper is dark), the white-backed QR container must
-        // emit substantial pure-white (Gray::WHITE = 0xFF) quiet-zone pixels.
-        let pixels = render_scene(profile, true, ShellScene::QrAuth { custom_slot: false });
-        let white_count = pixels.iter().filter(|&&p| p == Gray::WHITE.0).count();
+        let backend = HeadlessBackend::new_for_profile(profile, Rotation::Deg0, false);
+        let fonts = FontRegistry::new_fallback();
+        let mut rt = EinkRuntime::new(ShellHarness::new(Scene::DarkQrCard), backend, theme)
+            .with_fonts(fonts);
+        let _ = rt.render_frame(RefreshIntent::UiNormal).unwrap();
+        let fb = rt.backend().pixels();
+        let pure_white_pixels = fb.iter().filter(|&&b| b == Gray::WHITE.luma()).count();
         assert!(
-            white_count >= 10_000,
-            "dark mode QR screen on {profile:?} must preserve white quiet zone (got {white_count})"
+            pure_white_pixels > 50_000,
+            "QR container must keep pure white quiet zone in Dark Mode on {profile:?} (found {pure_white_pixels} white pixels)"
         );
+        let _ = SurfaceClass::Binary;
     }
 }

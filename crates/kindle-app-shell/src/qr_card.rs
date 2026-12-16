@@ -46,17 +46,14 @@ pub struct QrActionCardModel<'a, A> {
 pub const fn qr_box_side(theme: &ThemeMetrics, compact_inline: bool) -> u16 {
     if compact_inline {
         if theme.scribe { 240 } else { 184 }
-    } else if theme.scribe {
-        if theme.landscape { 260 } else { 340 }
-    } else if theme.landscape {
-        180
     } else {
-        250
+        theme.qr_container_size
     }
 }
 
-/// Render a guaranteed white-backed, sharp-bordered binary QR container that
-/// stays scannable in both Light and Dark Mode.
+/// Render a guaranteed white-backed, sharp-bordered binary QR container with a
+/// `24px` (KS1) / `16px` (KPW6) quiet zone (Principle P9) that never inverts in
+/// Dark Mode.
 pub fn render_white_backed_qr<A>(
     ui: &mut Ui<'_, A>,
     qr_image: Option<GrayImageRef>,
@@ -66,7 +63,7 @@ pub fn render_white_backed_qr<A>(
     let t = *ui.theme();
     ui.panel(
         LayoutStyle::fixed(side, side)
-            .with_padding(Edges::all(t.gap_sm))
+            .with_padding(Edges::all(t.qr_quiet_zone))
             .with_align(Align::Center)
             .with_justify(Justify::Center),
         BoxStyle::bordered(Some(Gray::WHITE), Gray::BLACK, t.popup_border.max(2))

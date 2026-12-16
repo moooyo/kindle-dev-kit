@@ -14,6 +14,7 @@ pub mod annotations;
 pub mod chrome;
 pub mod engine;
 pub mod prelayout;
+pub mod search;
 pub mod session;
 
 pub use annotations::{
@@ -24,12 +25,13 @@ pub use chrome::{
     ReaderMargins, ReaderTypographyPrefs,
 };
 pub use engine::{
-    ArcGlyphMeasurer, TextPrelayoutCache, build_annotation_page_key, compute_page_anchor_hash,
-    save_ink_if_dirty,
+    ArcGlyphMeasurer, InkLayoutSignature, TextPrelayoutCache, build_annotation_page_key,
+    build_layout_bound_annotation_key, compute_page_anchor_hash, save_ink_if_dirty,
 };
 pub use prelayout::{
     ChapterPrelayoutWorker, PrelayoutChapter, PrelayoutJob, PrelayoutKey, PrelayoutPriority,
 };
+pub use search::{InBookSearchHit, search_chapter_text, search_chapters};
 pub use session::{
     BookReaderController, FlushReason, PageTurnOutcome, ProgressFlushPolicy, ReaderGestureAction,
     ReadingPosition,

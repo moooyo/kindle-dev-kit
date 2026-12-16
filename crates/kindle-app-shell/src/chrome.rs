@@ -1,21 +1,49 @@
-//! Shared shell chrome: top header, bottom navigation, page bar, floating
-//! toast overlay, waiting banner, and empty state wrappers.
+//! Shared shell chrome: B1 status bar, B2 page header, B3 bottom navigation,
+//! obstacle-aware floating toast overlay, static waiting banner, and empty
+//! state wrappers.
+//!
+//! Enforces Principle P13 (no "double chin"): the shell frame never stacks a
+//! pagination bar on top of the bottom navigation bar. Lists place their
+//! borderless in-list [`kindle_eink_ui::widgets::pager`] directly under the
+//! last row inside `body`.
 
 use kindle_eink_ui::arena::Ui;
 use kindle_eink_ui::icons::IconId;
-use kindle_eink_ui::types::{Align, BoxStyle, Edges, Justify, LayoutStyle, PressStyle};
+use kindle_eink_ui::types::{Align, BoxStyle, Edges, Justify, LayoutStyle};
 use kindle_eink_ui::widgets::{
-    bottom_nav, empty_state, page_header, pager, toast, waiting_indicator,
+    HeaderAction, bottom_nav, empty_state, empty_state_with_actions, page_header_multi, status_bar,
+    toast_overlay, waiting_indicator,
 };
+use kindle_hw::status::SystemStatusSnapshot;
 
 /// Top page header configuration for [`render_shell_frame`].
 pub struct ShellHeader<'a, A> {
     pub title: &'a str,
     pub left: Option<(IconId, A)>,
-    pub right: Option<(IconId, A)>,
+    pub right: Vec<HeaderAction<'a, A>>,
 }
 
-/// One bottom navigation tab entry for [`render_shell_bottom_nav`] / [`render_shell_frame`].
+impl<'a, A> ShellHeader<'a, A> {
+    pub fn simple(title: &'a str, left: Option<(IconId, A)>, right: Option<(IconId, A)>) -> Self {
+        let right_vec = right
+            .into_iter()
+            .map(|(icon, action)| HeaderAction::Icon {
+                icon,
+                active: false,
+                inverted: false,
+                action,
+            })
+            .collect();
+        Self {
+            title,
+            left,
+            right: right_vec,
+        }
+    }
+}
+
+/// One bottom navigation tab entry for [`render_shell_bottom_nav`] /
+/// [`render_shell_frame`].
 #[derive(Clone)]
 pub struct ShellNavTab<'a, A> {
     pub icon: IconId,
@@ -23,18 +51,8 @@ pub struct ShellNavTab<'a, A> {
     pub action: A,
 }
 
-/// Bottom pagination bar configuration for [`render_shell_frame`].
-pub struct ShellPageBar<'a, A> {
-    pub current_page: usize,
-    pub total_pages: usize,
-    pub prev_label: &'a str,
-    pub next_label: &'a str,
-    pub on_prev: Option<A>,
-    pub on_next: Option<A>,
-}
-
-/// Render the standard monochrome bottom navigation bar (`76 / 64` px) with a
-/// 4 px top indicator rule on the active tab.
+/// Render the standard monochrome bottom navigation bar (`74 / 64` px) with a
+/// `4px` top indicator bar on the active tab and no pressed state (P18).
 pub fn render_shell_bottom_nav<A: Clone>(
     ui: &mut Ui<'_, A>,
     tabs: &[ShellNavTab<'_, A>],
@@ -47,54 +65,39 @@ pub fn render_shell_bottom_nav<A: Clone>(
     bottom_nav(ui, &items, active_idx);
 }
 
-/// Render a centered, non-blocking inverted-binary toast banner floating at an
-/// explicit `bottom_pad` distance from the bottom edge, with an optional
-/// tap-to-dismiss action.
+/// Render a centered, non-tappable inverted-binary toast floating exactly
+/// `24px` (`t.toast_bottom_offset`) above `lowest_obstacle_height` (E3).
 pub fn render_toast_overlay_at<A>(
     ui: &mut Ui<'_, A>,
     message: Option<&str>,
-    bottom_pad: u16,
-    on_dismiss: Option<(A, PressStyle)>,
+    lowest_obstacle_height: u16,
 ) {
-    let Some(msg) = message else {
-        return;
-    };
-    if msg.is_empty() {
-        return;
-    }
-    let t = *ui.theme();
-    ui.vstack(
-        LayoutStyle::fill()
-            .with_padding(Edges::new(0, t.margin, bottom_pad, t.margin))
-            .with_align(Align::Center)
-            .with_justify(Justify::End),
-        |ui| {
-            let banner = toast(ui, msg);
-            if let Some((action, press)) = on_dismiss {
-                ui.on_touch(banner, action, press);
-            }
-        },
-    );
+    toast_overlay(ui, message, lowest_obstacle_height);
 }
 
-/// Render a centered, non-blocking inverted-binary toast banner floating above
-/// either the bottom navigation bar or the bottom screen margin.
+/// Render a centered, non-tappable toast above either the bottom nav bar or the
+/// bottom edge of the screen.
 pub fn render_toast_overlay<A>(
     ui: &mut Ui<'_, A>,
     message: Option<&str>,
     above_bottom_nav: bool,
 ) {
     let t = *ui.theme();
-    let bottom_pad = if above_bottom_nav {
-        t.bottom_nav_height + t.gap_md
+    let obstacle = if above_bottom_nav {
+        t.bottom_nav_height
     } else {
-        t.margin
+        0
     };
-    render_toast_overlay_at(ui, message, bottom_pad, None);
+    render_toast_overlay_at(ui, message, obstacle);
 }
 
-/// Render a centered, strictly non-animated waiting card inside the active container.
-pub fn render_waiting_overlay<A>(ui: &mut Ui<'_, A>, title: &str, detail: Option<&str>) {
+/// Render a centered, strictly non-animated dashed waiting card (E4).
+pub fn render_waiting_overlay<A>(
+    ui: &mut Ui<'_, A>,
+    title: &str,
+    detail: Option<&str>,
+    cancel: Option<(&str, A)>,
+) {
     let t = *ui.theme();
     ui.vstack(
         LayoutStyle::fill()
@@ -102,12 +105,12 @@ pub fn render_waiting_overlay<A>(ui: &mut Ui<'_, A>, title: &str, detail: Option
             .with_align(Align::Center)
             .with_justify(Justify::Center),
         |ui| {
-            waiting_indicator(ui, title, detail, None);
+            waiting_indicator(ui, title, detail, cancel);
         },
     );
 }
 
-/// Render the standardized full-area empty state placeholder with optional primary CTA.
+/// Render the standardized empty state placeholder with 0..=1 primary CTA (E5).
 pub fn render_empty_block<A>(
     ui: &mut Ui<'_, A>,
     icon: IconId,
@@ -118,14 +121,27 @@ pub fn render_empty_block<A>(
     empty_state(ui, icon, title, message, cta);
 }
 
-/// Render a complete non-reader application screen frame:
-/// `paper` background -> optional `page_header` -> `body` slot -> optional `page_bar`
-/// -> optional `bottom_nav`, with an optional floating `toast` overlay on top.
+/// Render an empty state with optional primary and secondary CTAs (E5).
+pub fn render_empty_block_with_actions<A>(
+    ui: &mut Ui<'_, A>,
+    icon: IconId,
+    title: &str,
+    message: Option<&str>,
+    primary_cta: Option<(&str, A)>,
+    secondary_cta: Option<(&str, A)>,
+) {
+    empty_state_with_actions(ui, icon, title, message, primary_cta, secondary_cta);
+}
+
+/// Render a complete non-reader Kindle Suite frame:
+/// `paper` background -> optional B1 `status_bar` -> optional B2 `page_header`
+/// -> `body` -> optional single B3 `bottom_nav` (never a stacked page bar,
+/// P13) -> obstacle-aware floating `toast`.
 pub fn render_shell_frame<A: Clone>(
     ui: &mut Ui<'_, A>,
+    status: Option<&SystemStatusSnapshot>,
     header: Option<ShellHeader<'_, A>>,
     nav: Option<(&[ShellNavTab<'_, A>], usize)>,
-    page_bar: Option<ShellPageBar<'_, A>>,
     toast_msg: Option<&str>,
     body: impl FnOnce(&mut Ui<'_, A>),
 ) {
@@ -134,24 +150,14 @@ pub fn render_shell_frame<A: Clone>(
 
     ui.zstack(LayoutStyle::fill(), |ui| {
         ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
+            if let Some(st) = status {
+                status_bar(ui, st);
+            }
             if let Some(hdr) = header {
-                page_header(ui, hdr.title, hdr.left, hdr.right);
+                page_header_multi(ui, hdr.title, hdr.left, &hdr.right);
             }
 
             ui.vstack(LayoutStyle::fill(), body);
-
-            if let Some(bar) = page_bar {
-                let _ = (bar.prev_label, bar.next_label);
-                pager(
-                    ui,
-                    bar.current_page,
-                    bar.total_pages,
-                    false,
-                    bar.on_prev,
-                    None,
-                    bar.on_next,
-                );
-            }
 
             if let Some((tabs, active_idx)) = nav {
                 render_shell_bottom_nav(ui, tabs, active_idx);
