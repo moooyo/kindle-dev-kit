@@ -888,12 +888,12 @@ impl<'a> PhysicalSurface<'a> {
         // punctuation to extend slightly beyond `rect` while remaining strictly
         // inside `clip` and the framebuffer bounds.
         let left_optical_pad = if config.punctuation_compression {
-            (px * 0.5).ceil() as i32
+            (px * 0.55).ceil() as i32
         } else {
             0
         };
         let right_optical_pad = if config.hanging_punctuation {
-            (px * 0.55).ceil() as i32
+            (px * 1.05).ceil() as i32
         } else {
             0
         };

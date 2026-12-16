@@ -392,6 +392,24 @@ fn emit_node<A>(
                     class: bg.surface_class(),
                 });
             }
+            let px = payload.config.font_size * (scale.max(1) as f32);
+            let left_opt = if payload.config.punctuation_compression {
+                (px * 0.55).ceil() as i32
+            } else {
+                0
+            };
+            let right_opt = if payload.config.hanging_punctuation {
+                (px * 1.05).ceil() as i32
+            } else {
+                0
+            };
+            let text_bounds = RectI32::new(
+                phys_rect.x - left_opt,
+                phys_rect.y,
+                phys_rect.w + left_opt + right_opt,
+                phys_rect.h,
+            )
+            .intersect(clip);
             out.push(TaggedCmd {
                 cmd: PaintCmd::DrawTextPage {
                     rect: phys_rect,
@@ -402,8 +420,8 @@ fn emit_node<A>(
                     color: payload.color,
                     spans: Arc::clone(&payload.spans),
                 },
-                bounds: phys_rect,
-                clip: node_clip,
+                bounds: text_bounds,
+                clip: text_bounds,
                 class: SurfaceClass::UiGray,
             });
             for slot in payload.inline_images.iter() {
