@@ -517,6 +517,12 @@ impl BoxStyle {
         }
     }
 
+    pub const fn with_dash(mut self, dash_len: u16, dash_gap: u16) -> Self {
+        self.dash_len = dash_len;
+        self.dash_gap = dash_gap;
+        self
+    }
+
     pub const fn with_radius(mut self, radius: u16) -> Self {
         self.radius = radius;
         self

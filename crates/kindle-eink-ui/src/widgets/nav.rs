@@ -365,13 +365,37 @@ pub fn tab_strip_styled<A: Clone>(
     weak_bottom_rule: bool,
     fixed_tab_width: Option<u16>,
 ) -> NodeId {
+    tab_strip_inner(ui, tabs, active_idx, Some(weak_bottom_rule), fixed_tab_width)
+}
+
+/// Variant of [`tab_strip_styled`] without its own bottom divider, for composite
+/// rows (e.g. reader drawer header with tabs + sort button) that draw a single
+/// continuous `1px` bottom rule across the entire row.
+pub fn tab_strip_borderless<A: Clone>(
+    ui: &mut Ui<'_, A>,
+    tabs: &[(&str, A)],
+    active_idx: usize,
+    fixed_tab_width: Option<u16>,
+) -> NodeId {
+    tab_strip_inner(ui, tabs, active_idx, None, fixed_tab_width)
+}
+
+fn tab_strip_inner<A: Clone>(
+    ui: &mut Ui<'_, A>,
+    tabs: &[(&str, A)],
+    active_idx: usize,
+    bottom_rule_weak: Option<bool>,
+    fixed_tab_width: Option<u16>,
+) -> NodeId {
     let t = *ui.theme();
     let strip_h = t.tab_strip_height.max(t.touch);
-    let rule_color = if weak_bottom_rule {
-        t.palette.weak_line
-    } else {
-        t.palette.ink
-    };
+    let rule_color = bottom_rule_weak.map(|weak| {
+        if weak {
+            t.palette.weak_line
+        } else {
+            t.palette.ink
+        }
+    });
 
     ui.vstack(
         LayoutStyle::fill_width().with_height(Size::Fixed(strip_h)),
@@ -440,11 +464,13 @@ pub fn tab_strip_styled<A: Clone>(
                     });
                 },
             );
-            ui.panel(
-                LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
-                BoxStyle::solid(rule_color),
-                |_| {},
-            );
+            if let Some(rc) = rule_color {
+                ui.panel(
+                    LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
+                    BoxStyle::solid(rc),
+                    |_| {},
+                );
+            }
         },
     )
 }

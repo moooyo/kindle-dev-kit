@@ -91,7 +91,10 @@ pub fn discover_fonts_in_dir(dir: &Path, source: FontSourceKind) -> Vec<Discover
             continue;
         };
         let clean_stem = strip_content_hash_suffix(raw_stem);
-        if clean_stem.is_empty() || clean_stem.starts_with(STARTUP_SUBSET_SANS_STEM) {
+        if clean_stem.is_empty()
+            || clean_stem.starts_with(STARTUP_SUBSET_SANS_STEM)
+            || clean_stem.starts_with("StartupSansSC")
+        {
             continue;
         }
         found.push(DiscoveredFont {

@@ -131,7 +131,7 @@ pub fn selection_bar<A: Clone>(
         LayoutStyle::fill_width().with_height(Size::Fixed(t.header_height)),
         |ui| {
             ui.panel(
-                LayoutStyle::fill().with_padding(Edges::vh(0, t.margin)),
+                LayoutStyle::fill(),
                 BoxStyle::solid(t.palette.paper),
                 |ui| {
                     ui.hstack(
@@ -820,11 +820,40 @@ pub fn bookmark_row<A: Clone>(
                                                 TextStyle::new(t.body_size, t.palette.ink)
                                                     .with_max_lines(1),
                                             );
-                                            ui.text(
-                                                location_meta,
-                                                TextStyle::new(t.meta_size, t.palette.muted)
-                                                    .with_max_lines(1),
-                                            );
+                                            if let Some((prefix, suffix)) =
+                                                location_meta.rsplit_once(" · ")
+                                            {
+                                                let suffix_text = format!(" · {suffix}");
+                                                ui.hstack(
+                                                    LayoutStyle::fill_width()
+                                                        .with_align(Align::Center),
+                                                    |ui| {
+                                                        ui.text_with_layout(
+                                                            prefix,
+                                                            TextStyle::new(
+                                                                t.meta_size,
+                                                                t.palette.muted,
+                                                            )
+                                                            .with_max_lines(1),
+                                                            LayoutStyle::fill_width(),
+                                                        );
+                                                        ui.text(
+                                                            &suffix_text,
+                                                            TextStyle::new(
+                                                                t.meta_size,
+                                                                t.palette.muted,
+                                                            )
+                                                            .with_max_lines(1),
+                                                        );
+                                                    },
+                                                );
+                                            } else {
+                                                ui.text(
+                                                    location_meta,
+                                                    TextStyle::new(t.meta_size, t.palette.muted)
+                                                        .with_max_lines(1),
+                                                );
+                                            }
                                         },
                                     );
                                 } else {
@@ -834,11 +863,13 @@ pub fn bookmark_row<A: Clone>(
                                             .with_max_lines(1),
                                         LayoutStyle::fill_width(),
                                     );
-                                    ui.text(
+                                    ui.text_with_layout(
                                         location_meta,
                                         TextStyle::new(t.meta_size, t.palette.muted)
                                             .with_align(TextAlign::Right)
                                             .with_max_lines(1),
+                                        LayoutStyle::default()
+                                            .with_width(Size::Max(if t.scribe { 168 } else { 156 })),
                                     );
                                 }
                             },
@@ -886,12 +917,11 @@ pub fn cover_card<A>(
             // Even-pixel cover box (150x200, P8) with optional single top-right badge.
             ui.zstack(LayoutStyle::fixed(cover_w, cover_h), |ui| {
                 if let Some(img) = cover {
+                    ui.image(img, ImageFit::Cover, LayoutStyle::fixed(cover_w, cover_h));
                     ui.panel(
                         LayoutStyle::fixed(cover_w, cover_h),
                         BoxStyle::bordered(None, t.palette.weak_line, t.rule_width),
-                        |ui| {
-                            ui.image(img, ImageFit::Cover, LayoutStyle::fill());
-                        },
+                        |_| {},
                     );
                 } else {
                     ui.panel(

@@ -26,7 +26,7 @@ pub struct TransferQueueItem<'a, A> {
 /// 8 px monochrome progress bars and pause/cancel controls.
 pub fn render_transfer_queue<A: Clone>(ui: &mut Ui<'_, A>, items: &[TransferQueueItem<'_, A>]) {
     let t = *ui.theme();
-    let row_h = (t.row_height + 20).max(t.touch + 14);
+    let row_h = if t.scribe { 104 } else { 90 };
 
     ui.vstack(LayoutStyle::fill(), |ui| {
         for item in items {

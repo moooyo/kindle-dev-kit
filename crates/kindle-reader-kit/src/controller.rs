@@ -337,6 +337,13 @@ impl ReaderController {
         &self.bookmarks
     }
 
+    /// Replace the controller's in-memory bookmark list with persisted entries
+    /// from the host application store so the top-bar indicator and left drawer
+    /// stay synchronized with storage.
+    pub fn set_bookmarks(&mut self, bookmarks: Vec<BookmarkEntry>) {
+        self.bookmarks = bookmarks;
+    }
+
     pub fn is_current_bookmarked(&self) -> bool {
         self.bookmarks
             .iter()
@@ -992,10 +999,7 @@ impl ReaderController {
             ReaderAction::OpenInlineImage(idx) => {
                 if let Some(img) = scene.and_then(|s| s.image_for_lightbox(Some(idx))) {
                     self.set_chrome_visible(false);
-                    self.lightbox = Some(ImageLightboxState::open(
-                        img,
-                        Some(format!("Illustration #{}", idx + 1)),
-                    ));
+                    self.lightbox = Some(ImageLightboxState::open(img, Some(self.title.clone())));
                     res.refresh_intent = RefreshIntent::UiNormal;
                 }
             }
@@ -1038,6 +1042,9 @@ impl ReaderController {
             }
             ReaderAction::CloseLightbox => {
                 self.lightbox = None;
+                if let ControlProfile::Comic(comic) = &mut self.panel.profile {
+                    comic.set_zoom(1.0);
+                }
                 res.refresh_intent = RefreshIntent::UiNormal;
             }
             ReaderAction::UndoInkStroke => {

@@ -400,3 +400,40 @@ fn modal_and_popover_render_inverted_selection_rows() {
         assert_touch_floor(&arena, &theme);
     }
 }
+
+#[test]
+fn square_switch_knob_aligns_left_when_off_and_right_when_on() {
+    let (off_arena, theme, _) = build_and_layout::<u8>(DeviceProfile::Scribe, false, |ui| {
+        square_switch(ui, false, true);
+    });
+    let (on_arena, _, _) = build_and_layout::<u8>(DeviceProfile::Scribe, false, |ui| {
+        square_switch(ui, true, true);
+    });
+
+    let off_knob = off_arena.rects.last().copied().expect("off knob rect");
+    let on_knob = on_arena.rects.last().copied().expect("on knob rect");
+    assert!(
+        off_knob.x < on_knob.x,
+        "OFF knob (x={}) must sit left of ON knob (x={})",
+        off_knob.x,
+        on_knob.x
+    );
+    assert_eq!(off_knob.w, theme.switch_knob_size as i32);
+    assert_eq!(on_knob.w, theme.switch_knob_size as i32);
+}
+
+#[test]
+fn download_progress_bar_uses_ink_fill_over_pale_track() {
+    let (arena, theme, _) = build_and_layout::<u8>(DeviceProfile::Scribe, false, |ui| {
+        download_progress_bar(ui, 0.5, "50%");
+    });
+    let bar = arena
+        .nodes
+        .iter()
+        .find_map(|n| match n.kind {
+            crate::arena::NodeKind::ProgressBar { fg, bg, .. } => Some((fg, bg)),
+            _ => None,
+        })
+        .expect("ProgressBar node");
+    assert_eq!(bar, (theme.palette.ink, theme.palette.pale));
+}

@@ -32,7 +32,7 @@ pub use list_kit::{
 };
 pub use nav::{
     FilterOverflowPlan, HeaderAction, bottom_nav, filter_tab_strip, page_header, page_header_multi,
-    plan_filter_tabs, status_bar, tab_strip, tab_strip_styled,
+    plan_filter_tabs, status_bar, tab_strip, tab_strip_borderless, tab_strip_styled,
 };
 pub use overlays::{
     ModalOptionItem, PopoverItem, empty_state, empty_state_with_actions, modal_backdrop,
@@ -41,6 +41,7 @@ pub use overlays::{
 };
 pub use primitives::{
     ButtonVariant, SegmentMode, action_button, action_button_styled, cell_slider,
-    continuous_slider, download_progress_bar, icon_button, icon_button_opt, inline_switch,
-    keyword_tag, segmented_control, segmented_control_with_mode, square_switch, switch_row,
+    continuous_slider, continuous_slider_with_value_width, download_progress_bar, icon_button,
+    icon_button_opt, inline_switch, keyword_tag, segmented_control, segmented_control_with_mode,
+    square_switch, switch_row,
 };

@@ -7,8 +7,10 @@ use kindle_ime::{Dictionary, ImeController, InputLanguage};
 
 use crate::arena::{NodeId, Ui};
 use crate::icons::IconId;
-use crate::types::{Align, BoxStyle, Edges, LayoutStyle, PressStyle, Size, TextStyle};
-use crate::widgets::{KeyboardAction, KeyboardOutcome, apply_keyboard_action, icon_button};
+use crate::types::{
+    Align, BoxStyle, Edges, Justify, LayoutStyle, PressStyle, Size, SurfaceClass, TextStyle,
+};
+use crate::widgets::{KeyboardAction, KeyboardOutcome, apply_keyboard_action};
 
 /// Atomic text admission constraints enforced on every insert, replacement, or
 /// IME commit so invalid text never mutates state partially.
@@ -500,57 +502,85 @@ pub fn text_input<A>(
         None
     };
 
-    ui.hstack(
+    ui.panel(
         LayoutStyle::fill_width()
             .with_height(Size::Fixed(t.touch))
-            .with_align(Align::Center)
-            .with_gap(t.gap_sm),
+            .with_padding(Edges::new(0, 0, 0, t.gap_md)),
+        BoxStyle::bordered(Some(t.palette.paper), border_color, border_w)
+            .with_radius(t.control_radius)
+            .with_surface_class(SurfaceClass::UiGray),
         |ui| {
-            let field = ui.panel(
+            ui.hstack(
                 LayoutStyle::fill()
-                    .with_height(Size::Fixed(t.touch))
-                    .with_padding(Edges::vh(0, t.gap_md)),
-                BoxStyle::bordered(Some(t.palette.paper), border_color, border_w)
-                    .with_radius(t.control_radius),
+                    .with_align(Align::Center)
+                    .with_gap(t.gap_sm),
                 |ui| {
-                    ui.hstack(
+                    let focus_area = ui.panel(
                         LayoutStyle::fill()
-                            .with_align(Align::Center)
-                            .with_gap(t.gap_sm),
+                            .with_padding(Edges::new(
+                                0,
+                                if on_clear.is_some() { 0 } else { t.gap_md },
+                                0,
+                                0,
+                            )),
+                        BoxStyle::default(),
                         |ui| {
-                            if let Some(icon) = leading_icon {
-                                ui.icon(icon, t.icon_size, t.palette.secondary, state.is_focused());
-                            }
-                            ui.text_with_layout(
-                                &display,
-                                TextStyle::new(t.body_size, text_color).with_max_lines(1),
-                                LayoutStyle::fill_width(),
+                            ui.hstack(
+                                LayoutStyle::fill()
+                                    .with_align(Align::Center)
+                                    .with_gap(t.gap_sm),
+                                |ui| {
+                                    if let Some(icon) = leading_icon {
+                                        ui.icon(
+                                            icon,
+                                            t.icon_size,
+                                            t.palette.secondary,
+                                            state.is_focused(),
+                                        );
+                                    }
+                                    ui.text_with_layout(
+                                        &display,
+                                        TextStyle::new(t.body_size, text_color).with_max_lines(1),
+                                        LayoutStyle::fill_width(),
+                                    );
+                                    if let Some(counter) = counter_label.as_deref() {
+                                        ui.text(
+                                            counter,
+                                            TextStyle::new(t.meta_size, t.palette.muted)
+                                                .with_max_lines(1),
+                                        );
+                                    }
+                                },
                             );
-                            if let Some(counter) = counter_label.as_deref() {
-                                ui.text(
-                                    counter,
-                                    TextStyle::new(t.meta_size, t.palette.muted).with_max_lines(1),
-                                );
-                            }
                         },
                     );
+                    ui.on_touch(focus_area, on_focus, PressStyle::InvertBinary);
+
+                    // Always reserve the clear button slot inside the bordered frame
+                    // when `on_clear` is wired so typing never shifts or resizes (P15 / A8).
+                    if let Some(clear_action) = on_clear {
+                        let inner_h = t.touch.saturating_sub(border_w.saturating_mul(2));
+                        if !state.is_empty() || !comp.is_empty() {
+                            let btn = ui.panel(
+                                LayoutStyle::fixed(t.touch, inner_h)
+                                    .with_align(Align::Center)
+                                    .with_justify(Justify::Center),
+                                BoxStyle::default(),
+                                |ui| {
+                                    ui.icon(IconId::Close, t.icon_size, t.palette.ink, false);
+                                },
+                            );
+                            ui.on_touch(btn, clear_action, PressStyle::InvertBinary);
+                        } else {
+                            ui.panel(
+                                LayoutStyle::fixed(t.touch, inner_h),
+                                BoxStyle::default(),
+                                |_| {},
+                            );
+                        }
+                    }
                 },
             );
-            ui.on_touch(field, on_focus, PressStyle::InvertBinary);
-
-            // Always reserve the clear button slot when `on_clear` is wired so
-            // typing never shifts or resizes the input box (P15 / A8).
-            if let Some(clear_action) = on_clear {
-                if !state.is_empty() || !comp.is_empty() {
-                    icon_button(ui, IconId::Close, false, clear_action);
-                } else {
-                    ui.panel(
-                        LayoutStyle::fixed(t.touch, t.touch),
-                        BoxStyle::default(),
-                        |_| {},
-                    );
-                }
-            }
         },
     )
 }

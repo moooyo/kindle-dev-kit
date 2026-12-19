@@ -495,6 +495,8 @@ pub struct DetailStrings {
     pub status_reading_fmt: String,
     pub status_unread: String,
     pub status_cached: String,
+    pub bookmarks_empty_title: String,
+    pub bookmarks_empty_desc: String,
 }
 
 impl DetailStrings {
@@ -517,6 +519,8 @@ impl DetailStrings {
         "suite.detail.status_reading_fmt",
         "suite.detail.status_unread",
         "suite.detail.status_cached",
+        "suite.reader.drawer_bookmarks_empty_title",
+        "suite.reader.drawer_bookmarks_empty_desc",
     ];
 
     pub fn from_lookup(
@@ -541,6 +545,14 @@ impl DetailStrings {
             status_reading_fmt: require_key(&mut get, "suite.detail.status_reading_fmt")?,
             status_unread: require_key(&mut get, "suite.detail.status_unread")?,
             status_cached: require_key(&mut get, "suite.detail.status_cached")?,
+            bookmarks_empty_title: require_key(
+                &mut get,
+                "suite.reader.drawer_bookmarks_empty_title",
+            )?,
+            bookmarks_empty_desc: require_key(
+                &mut get,
+                "suite.reader.drawer_bookmarks_empty_desc",
+            )?,
         })
     }
 

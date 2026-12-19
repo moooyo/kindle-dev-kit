@@ -14,7 +14,7 @@ use kindle_eink_ui::theme::ThemeMetrics;
 use kindle_eink_ui::types::{Align, BoxStyle, Edges, GrayImageRef, Justify, LayoutStyle, Size, TextStyle};
 use kindle_eink_ui::widgets::{
     HeaderAction, JumpPageEntry, PopoverItem, cover_card, filter_tab_strip, jump_list,
-    modal_backdrop, pager, popover_menu, switch_row,
+    modal_backdrop, pager, popover_menu, square_switch,
 };
 use kindle_hw::status::SystemStatusSnapshot;
 
@@ -72,12 +72,21 @@ pub fn render_cover_grid<A: Clone>(
     show_badge: bool,
 ) {
     let t = *ui.theme();
-    let col_gap = if t.scribe { 24 } else { 20 };
+    let cols = cols.max(1);
+    let (col_gap, side_pad_l, side_pad_r) = if t.scribe && cols == 5 {
+        // 858 avail: 2 + 5*150 + 4*26 + 2 = 858 -> covers at x = 38, 214, 390, 566, 742 (all even, P8).
+        (26u16, 2u16, 2u16)
+    } else if !t.scribe && cols == 3 {
+        // 596 avail: 18 + 3*150 + 2*54 + 20 = 596 -> covers at x = 38, 242, 446 (all even, P8).
+        (54u16, 18u16, 20u16)
+    } else {
+        (if t.scribe { 24 } else { 20 }, 0, 0)
+    };
     ui.grid_with_gaps(
-        cols.max(1),
+        cols,
         t.gap_md,
         col_gap,
-        LayoutStyle::fill_width(),
+        LayoutStyle::fill_width().with_padding(Edges::new(0, side_pad_r, 0, side_pad_l)),
         |ui| {
             for item in items {
                 let subtitle = if show_progress {
@@ -180,21 +189,17 @@ pub fn render_shelf_more_menu<A: Clone>(
                                 |_| {},
                             );
                             popover_section_label(ui, &strings.shelf.menu_display_section);
-                            switch_row(
+                            popover_switch_row(
                                 ui,
                                 &strings.shelf.show_progress,
-                                None,
                                 model.show_progress,
-                                true,
-                                Some(model.on_toggle_progress.clone()),
+                                model.on_toggle_progress.clone(),
                             );
-                            switch_row(
+                            popover_switch_row(
                                 ui,
                                 &strings.shelf.show_badge,
-                                None,
                                 model.show_badge,
-                                true,
-                                Some(model.on_toggle_badge.clone()),
+                                model.on_toggle_badge.clone(),
                             );
 
                             // 3. App-provided Manage section.
@@ -216,6 +221,37 @@ pub fn render_shelf_more_menu<A: Clone>(
             },
         );
     });
+}
+
+fn popover_switch_row<A: Clone>(ui: &mut Ui<'_, A>, label: &str, on: bool, on_toggle: A) {
+    let t = *ui.theme();
+    let row = ui.panel(
+        LayoutStyle::fill_width()
+            .with_height(Size::Fixed(t.popover_row_height))
+            .with_padding(Edges::vh(0, t.inverted_text_inset)),
+        BoxStyle::solid(t.palette.paper),
+        |ui| {
+            ui.hstack(
+                LayoutStyle::fill()
+                    .with_align(Align::Center)
+                    .with_justify(Justify::SpaceBetween)
+                    .with_gap(t.gap_sm),
+                |ui| {
+                    ui.text_with_layout(
+                        label,
+                        TextStyle::new(t.caption_size, t.palette.ink).with_max_lines(1),
+                        LayoutStyle::fill_width(),
+                    );
+                    square_switch(ui, on, true);
+                },
+            );
+        },
+    );
+    ui.on_touch(
+        row,
+        on_toggle,
+        kindle_eink_ui::types::PressStyle::InvertBinary,
+    );
 }
 
 fn popover_section_label<A>(ui: &mut Ui<'_, A>, label: &str) {

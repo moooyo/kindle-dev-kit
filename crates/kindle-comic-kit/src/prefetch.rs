@@ -234,11 +234,12 @@ impl ComicPrefetchPipeline {
             return new_gen;
         };
 
-        // Cancel any active in-flight decode unless it is already working on `current`.
+        // Cancel any active in-flight decode unless it is already working on `current`
+        // and has not already been cancelled by an earlier `clear()` / `reconfigure()`.
         let active_matches_current = guard
             .active
             .as_ref()
-            .is_some_and(|job| job.page_index == current);
+            .is_some_and(|job| job.page_index == current && !job.cancel.load(Ordering::Acquire));
         if !active_matches_current
             && let Some(active) = guard.active.as_ref()
         {

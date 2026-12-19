@@ -304,19 +304,25 @@ pub fn square_switch<A>(ui: &mut Ui<'_, A>, on: bool, enabled: bool) -> NodeId {
         )
     };
 
+    let inner_pad = t.control_border.saturating_add(2);
     ui.panel(
         LayoutStyle::fixed(t.switch_track_width, t.switch_track_height)
-            .with_padding(Edges::all(t.control_border))
-            .with_align(Align::Center)
-            .with_justify(justify),
+            .with_padding(Edges::all(inner_pad)),
         BoxStyle::bordered(Some(track_bg), track_border, t.control_border)
             .with_radius(0)
             .with_surface_class(SurfaceClass::Binary),
         |ui| {
-            ui.panel(
-                LayoutStyle::fixed(t.switch_knob_size, t.switch_knob_size),
-                BoxStyle::solid(knob_color).with_surface_class(SurfaceClass::Binary),
-                |_| {},
+            ui.hstack(
+                LayoutStyle::fill()
+                    .with_align(Align::Center)
+                    .with_justify(justify),
+                |ui| {
+                    ui.panel(
+                        LayoutStyle::fixed(t.switch_knob_size, t.switch_knob_size),
+                        BoxStyle::solid(knob_color).with_surface_class(knob_color.surface_class()),
+                        |_| {},
+                    );
+                },
             );
         },
     )
@@ -481,6 +487,29 @@ pub fn continuous_slider<A>(
     enabled: bool,
     on_change: impl Fn(i32) -> A,
 ) -> NodeId {
+    let vw = ui.theme().slider_value_width;
+    continuous_slider_with_value_width(
+        ui, value, min, max, step, value_text, vw, false, dragging, enabled, on_change,
+    )
+}
+
+/// Variant of [`continuous_slider`] accepting an explicit fixed value-slot width
+/// and optional bold styling (used by the comic chapter page scrubber for
+/// `"14 / 40"` without truncating in the default `48px` numeric slot).
+#[allow(clippy::too_many_arguments)]
+pub fn continuous_slider_with_value_width<A>(
+    ui: &mut Ui<'_, A>,
+    value: i32,
+    min: i32,
+    max: i32,
+    step: i32,
+    value_text: &str,
+    value_width: u16,
+    value_bold: bool,
+    dragging: bool,
+    enabled: bool,
+    on_change: impl Fn(i32) -> A,
+) -> NodeId {
     let t = *ui.theme();
     let step = step.max(1);
     let clamped = value.clamp(min, max);
@@ -588,9 +617,9 @@ pub fn continuous_slider<A>(
             slider_step_button(ui, "+", can_inc, can_inc.then(|| on_change(inc_val)));
 
             ui.panel(
-                LayoutStyle::fixed(t.slider_value_width, t.touch)
-                    .with_align(Align::Center)
-                    .with_justify(Justify::End),
+                LayoutStyle::fixed(value_width, t.touch)
+                    .with_align(Align::End)
+                    .with_justify(Justify::Center),
                 BoxStyle::default(),
                 |ui| {
                     ui.text(
@@ -603,6 +632,7 @@ pub fn continuous_slider<A>(
                                 t.palette.disabled
                             },
                         )
+                        .with_bold(value_bold)
                         .with_align(TextAlign::Right)
                         .with_max_lines(1),
                     );
@@ -693,8 +723,8 @@ pub fn cell_slider<A>(
 
             ui.panel(
                 LayoutStyle::fixed(t.slider_value_width, t.touch)
-                    .with_align(Align::Center)
-                    .with_justify(Justify::End),
+                    .with_align(Align::End)
+                    .with_justify(Justify::Center),
                 BoxStyle::default(),
                 |ui| {
                     ui.text(
@@ -731,8 +761,8 @@ pub fn download_progress_bar<A>(ui: &mut Ui<'_, A>, ratio: f32, label: &str) -> 
                 LayoutStyle::default()
                     .with_width(Size::Flex(1))
                     .with_height(Size::Fixed(8)),
-                t.palette.pale,
                 t.palette.ink,
+                t.palette.pale,
                 Some(t.palette.line),
             );
             ui.text(

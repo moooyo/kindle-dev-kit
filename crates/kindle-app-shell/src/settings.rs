@@ -1146,7 +1146,7 @@ fn legend_swatch<A>(ui: &mut Ui<'_, A>, fill: kindle_eink_ui::Gray, dashed: bool
             .with_gap(6),
         |ui| {
             let box_style = if dashed {
-                BoxStyle::dashed(Some(fill), t.palette.ink, 1)
+                BoxStyle::dashed(Some(fill), t.palette.ink, 1).with_dash(3, 2)
             } else {
                 BoxStyle::bordered(Some(fill), t.palette.ink, 1)
             };
@@ -1161,104 +1161,115 @@ fn legend_swatch<A>(ui: &mut Ui<'_, A>, fill: kindle_eink_ui::Gray, dashed: bool
 
 fn render_tap_zone_mini_diagram<A>(ui: &mut Ui<'_, A>, preset: TapZonePreset, inverted: bool) {
     let t = *ui.theme();
-    let (prev_fill, next_fill, border) = if inverted {
-        (t.palette.accent_fg, t.palette.accent_bg, t.palette.accent_fg)
-    } else {
-        (t.palette.ink, t.palette.paper, t.palette.ink)
-    };
-    ui.panel(
-        LayoutStyle::fixed(36, 48),
-        BoxStyle::bordered(Some(next_fill), border, 1),
-        |ui| match preset {
-            TapZonePreset::StandardThreeZone => {
-                ui.hstack(LayoutStyle::fill(), |ui| {
-                    ui.panel(
-                        LayoutStyle::default()
-                            .with_width(Size::Fixed(10))
-                            .with_height(Size::Flex(1)),
-                        BoxStyle::solid(prev_fill),
-                        |_| {},
-                    );
-                    ui.panel(
-                        LayoutStyle::default()
-                            .with_width(Size::Fixed(14))
-                            .with_height(Size::Flex(1)),
-                        BoxStyle::dashed(Some(next_fill), border, 1),
-                        |_| {},
-                    );
-                    ui.spacer(Size::Flex(1), Size::Flex(1));
-                });
-            }
-            TapZonePreset::AsymmetricRightHanded => {
-                ui.hstack(LayoutStyle::fill(), |ui| {
-                    ui.panel(
-                        LayoutStyle::default()
-                            .with_width(Size::Fixed(8))
-                            .with_height(Size::Flex(1)),
-                        BoxStyle::solid(prev_fill),
-                        |_| {},
-                    );
-                    ui.vstack(
+    // Always preserve legend polarity (`■ prev`, `□ next`, `⬚ menu`) even inside
+    // an inverted selected row by framing the diagram with a crisp paper halo.
+    let (prev_fill, next_fill, border) = (t.palette.ink, t.palette.paper, t.palette.ink);
+    let draw_inner = |ui: &mut Ui<'_, A>| {
+        ui.panel(
+            LayoutStyle::fixed(36, 48),
+            BoxStyle::bordered(Some(next_fill), border, 1),
+            |ui| match preset {
+                TapZonePreset::StandardThreeZone => {
+                    ui.hstack(LayoutStyle::fill(), |ui| {
+                        ui.panel(
+                            LayoutStyle::default()
+                                .with_width(Size::Fixed(10))
+                                .with_height(Size::Flex(1)),
+                            BoxStyle::solid(prev_fill),
+                            |_| {},
+                        );
+                        ui.panel(
+                            LayoutStyle::default()
+                                .with_width(Size::Fixed(14))
+                                .with_height(Size::Flex(1)),
+                            BoxStyle::dashed(Some(next_fill), border, 1).with_dash(3, 2),
+                            |_| {},
+                        );
+                        ui.spacer(Size::Flex(1), Size::Flex(1));
+                    });
+                }
+                TapZonePreset::AsymmetricRightHanded => {
+                    ui.hstack(LayoutStyle::fill(), |ui| {
+                        ui.panel(
+                            LayoutStyle::default()
+                                .with_width(Size::Fixed(8))
+                                .with_height(Size::Flex(1)),
+                            BoxStyle::solid(prev_fill),
+                            |_| {},
+                        );
+                        ui.vstack(
+                            LayoutStyle::fill()
+                                .with_align(Align::Center)
+                                .with_justify(Justify::Center),
+                            |ui| {
+                                ui.panel(
+                                    LayoutStyle::fixed(14, 22),
+                                    BoxStyle::dashed(Some(next_fill), border, 1).with_dash(3, 2),
+                                    |_| {},
+                                );
+                            },
+                        );
+                    });
+                }
+                TapZonePreset::FullScreenAdvance => {
+                    ui.vstack(LayoutStyle::fill().with_align(Align::Center), |ui| {
+                        ui.panel(
+                            LayoutStyle::fixed(18, 14),
+                            BoxStyle::dashed(Some(next_fill), border, 1).with_dash(3, 2),
+                            |_| {},
+                        );
+                    });
+                }
+                TapZonePreset::LShaped => {
+                    ui.vstack(LayoutStyle::fill(), |ui| {
+                        ui.hstack(
+                            LayoutStyle::fill_width().with_height(Size::Fixed(30)),
+                            |ui| {
+                                ui.panel(
+                                    LayoutStyle::default()
+                                        .with_width(Size::Fixed(10))
+                                        .with_height(Size::Flex(1)),
+                                    BoxStyle::solid(prev_fill),
+                                    |_| {},
+                                );
+                                ui.panel(
+                                    LayoutStyle::default()
+                                        .with_width(Size::Fixed(14))
+                                        .with_height(Size::Flex(1)),
+                                    BoxStyle::dashed(Some(next_fill), border, 1).with_dash(3, 2),
+                                    |_| {},
+                                );
+                            },
+                        );
+                        ui.spacer(Size::Flex(1), Size::Flex(1));
+                    });
+                }
+                TapZonePreset::SwipeOnly => {
+                    ui.hstack(
                         LayoutStyle::fill()
                             .with_align(Align::Center)
                             .with_justify(Justify::Center),
                         |ui| {
                             ui.panel(
-                                LayoutStyle::fixed(14, 22),
-                                BoxStyle::dashed(Some(next_fill), border, 1),
+                                LayoutStyle::fixed(14, 44),
+                                BoxStyle::dashed(Some(next_fill), border, 1).with_dash(3, 2),
                                 |_| {},
                             );
                         },
                     );
-                });
-            }
-            TapZonePreset::FullScreenAdvance => {
-                ui.vstack(LayoutStyle::fill().with_align(Align::Center), |ui| {
-                    ui.panel(
-                        LayoutStyle::fixed(18, 14),
-                        BoxStyle::dashed(Some(next_fill), border, 1),
-                        |_| {},
-                    );
-                });
-            }
-            TapZonePreset::LShaped => {
-                ui.vstack(LayoutStyle::fill(), |ui| {
-                    ui.hstack(
-                        LayoutStyle::fill_width().with_height(Size::Fixed(30)),
-                        |ui| {
-                            ui.panel(
-                                LayoutStyle::default()
-                                    .with_width(Size::Fixed(10))
-                                    .with_height(Size::Flex(1)),
-                                BoxStyle::solid(prev_fill),
-                                |_| {},
-                            );
-                            ui.panel(
-                                LayoutStyle::default()
-                                    .with_width(Size::Fixed(14))
-                                    .with_height(Size::Flex(1)),
-                                BoxStyle::dashed(Some(next_fill), border, 1),
-                                |_| {},
-                            );
-                        },
-                    );
-                    ui.spacer(Size::Flex(1), Size::Flex(1));
-                });
-            }
-            TapZonePreset::SwipeOnly => {
-                ui.hstack(
-                    LayoutStyle::fill()
-                        .with_align(Align::Center)
-                        .with_justify(Justify::Center),
-                    |ui| {
-                        ui.panel(
-                            LayoutStyle::fixed(14, 44),
-                            BoxStyle::dashed(Some(next_fill), border, 1),
-                            |_| {},
-                        );
-                    },
-                );
-            }
-        },
-    );
+                }
+            },
+        );
+    };
+    if inverted {
+        ui.panel(
+            LayoutStyle::fixed(40, 52)
+                .with_align(Align::Center)
+                .with_justify(Justify::Center),
+            BoxStyle::solid(t.palette.paper),
+            draw_inner,
+        );
+    } else {
+        draw_inner(ui);
+    }
 }

@@ -21,8 +21,8 @@ use kindle_eink_ui::types::{
 use kindle_eink_ui::widgets::{
     ButtonVariant, ChapterRowModel, ChapterTrailing, JumpPageEntry, SegmentMode, action_button,
     action_button_styled, bar_button, bookmark_row, cell_slider, chapter_row, continuous_slider,
-    empty_state, icon_button, inline_switch, jump_list, pager, segmented_control_with_mode,
-    status_bar, tab_strip_styled, toast_overlay,
+    continuous_slider_with_value_width, empty_state, icon_button, inline_switch, jump_list, pager,
+    segmented_control_with_mode, status_bar, tab_strip_borderless, toast_overlay,
 };
 use kindle_hw::refresh_policy::RefreshPreset;
 use kindle_hw::status::SystemStatusSnapshot;
@@ -627,8 +627,9 @@ fn render_comic_chapter_strip<A, F>(
     F: Fn(ReaderAction) -> A + Copy,
 {
     let t = *ui.theme();
-    let strip_h = if t.scribe { 64 } else { 56 };
+    let strip_h = if t.scribe { 70 } else { 56 };
     let side_btn_w: u16 = if t.scribe { 104 } else { 84 };
+    let value_w: u16 = if t.scribe { 84 } else { 72 };
     let total_pages = controller.page_count().max(1);
     let cur_1based = (controller.page_index() + 1).min(total_pages);
     let page_val = format!("{cur_1based} / {total_pages}");
@@ -637,6 +638,14 @@ fn render_comic_chapter_strip<A, F>(
     ui.vstack(
         LayoutStyle::fill_width().with_height(Size::Fixed(strip_h)),
         |ui| {
+            // Subtle paper separation band on KS1 (KPW6 stays within 56px so total chrome = 208 < 212 per P12).
+            if t.scribe {
+                ui.panel(
+                    LayoutStyle::fill_width().with_height(Size::Fixed(6)),
+                    BoxStyle::solid(t.palette.paper),
+                    |_| {},
+                );
+            }
             ui.panel(
                 LayoutStyle::fill_width().with_height(Size::Fixed(t.control_border)),
                 BoxStyle::solid(t.palette.accent_bg),
@@ -675,13 +684,15 @@ fn render_comic_chapter_strip<A, F>(
                                 left_act,
                             );
 
-                            continuous_slider(
+                            continuous_slider_with_value_width(
                                 ui,
                                 cur_1based as i32,
                                 1,
                                 total_pages as i32,
                                 1,
                                 &page_val,
+                                value_w,
+                                true,
                                 false,
                                 total_pages > 1,
                                 |p| {
@@ -1119,9 +1130,18 @@ fn render_text_panel<A, F>(
                         .with_align(Align::Center)
                         .with_gap(t.gap_md),
                     |ui| {
-                        ui.text(
-                            &strings.text_margin,
-                            TextStyle::new(t.caption_size, t.palette.secondary).with_max_lines(1),
+                        ui.panel(
+                            LayoutStyle::fixed(44, t.touch)
+                                .with_align(Align::Start)
+                                .with_justify(Justify::Center),
+                            BoxStyle::default(),
+                            |ui| {
+                                ui.text(
+                                    &strings.text_margin,
+                                    TextStyle::new(t.caption_size, t.palette.secondary)
+                                        .with_max_lines(1),
+                                );
+                            },
                         );
                         segmented_control_with_mode(
                             ui,
@@ -1314,11 +1334,6 @@ fn render_font_picker_panel<A, F>(
     let start = page * per_page;
     let end = (start + per_page).min(fonts.len());
 
-    let active_custom = match &txt.font_choice {
-        FontChoice::Custom(id) => Some(id.as_str()),
-        _ => None,
-    };
-
     ui.hstack(
         LayoutStyle::fill_width()
             .with_height(Size::Fixed(t.touch))
@@ -1349,7 +1364,19 @@ fn render_font_picker_panel<A, F>(
         LayoutStyle::fill_width(),
         |ui| {
             for entry in &fonts[start..end] {
-                let selected = active_custom == Some(entry.id.as_str());
+                let id_lc = entry.id.to_ascii_lowercase();
+                let name_lc = entry.display_name.to_ascii_lowercase();
+                let selected = match &txt.font_choice {
+                    FontChoice::Custom(id) => entry.id == *id,
+                    FontChoice::Songti => {
+                        id_lc.contains("serif") || id_lc.contains("song") || name_lc.contains("serif")
+                    }
+                    FontChoice::Heiti | FontChoice::SystemSans => {
+                        id_lc.contains("sans") || id_lc.contains("hei") || name_lc.contains("sans")
+                    }
+                    FontChoice::Kaiti => id_lc.contains("kai") || name_lc.contains("kai"),
+                    _ => false,
+                };
                 let (bg, fg, sub_fg) = if selected {
                     (
                         t.palette.accent_bg,
@@ -1536,9 +1563,18 @@ fn render_comic_panel<A, F>(
                         .with_align(Align::Center)
                         .with_gap(t.gap_md),
                     |ui| {
-                        ui.text(
-                            &strings.comic_layout,
-                            TextStyle::new(t.caption_size, t.palette.secondary).with_max_lines(1),
+                        ui.panel(
+                            LayoutStyle::fixed(44, t.touch)
+                                .with_align(Align::Start)
+                                .with_justify(Justify::Center),
+                            BoxStyle::default(),
+                            |ui| {
+                                ui.text(
+                                    &strings.comic_layout,
+                                    TextStyle::new(t.caption_size, t.palette.secondary)
+                                        .with_max_lines(1),
+                                );
+                            },
                         );
                         segmented_control_with_mode(
                             ui,
@@ -1592,9 +1628,18 @@ fn render_comic_panel<A, F>(
                         .with_align(Align::Center)
                         .with_gap(t.gap_md),
                     |ui| {
-                        ui.text(
-                            &strings.comic_fit,
-                            TextStyle::new(t.caption_size, t.palette.secondary).with_max_lines(1),
+                        ui.panel(
+                            LayoutStyle::fixed(44, t.touch)
+                                .with_align(Align::Start)
+                                .with_justify(Justify::Center),
+                            BoxStyle::default(),
+                            |ui| {
+                                ui.text(
+                                    &strings.comic_fit,
+                                    TextStyle::new(t.caption_size, t.palette.secondary)
+                                        .with_max_lines(1),
+                                );
+                            },
                         );
                         segmented_control_with_mode(
                             ui,
@@ -1926,44 +1971,53 @@ fn render_toc_bookmark_drawer<A, F>(
         &subtitle,
         map_action(ReaderAction::CloseDrawer),
         |ui| {
-            // Underline tabs `目录 | 书签` + sort toggle (hidden under Bookmarks).
-            ui.hstack(
-                LayoutStyle::fill_width()
-                    .with_align(Align::Center)
-                    .with_justify(Justify::SpaceBetween),
-                |ui| {
-                    tab_strip_styled(
-                        ui,
-                        &[
-                            (
-                                &strings.drawer_toc,
-                                map_action(ReaderAction::OpenDrawer(ReaderDrawerTab::Toc)),
-                            ),
-                            (
-                                &strings.drawer_bookmarks,
-                                map_action(ReaderAction::OpenDrawer(ReaderDrawerTab::Bookmarks)),
-                            ),
-                        ],
-                        if is_toc { 0 } else { 1 },
-                        false,
-                        Some(if t.scribe { 96 } else { 84 }),
-                    );
-                    if is_toc {
-                        let sort_lbl = if controller.panel.toc_ascending {
-                            strings.list.sort_asc.as_str()
-                        } else {
-                            strings.list.sort_desc.as_str()
-                        };
-                        bar_button(
+            // Underline tabs `目录 | 书签` + sort toggle (hidden under Bookmarks),
+            // anchored by a full-width 1px `ink` rule across the entire drawer width.
+            ui.vstack(LayoutStyle::fill_width(), |ui| {
+                ui.hstack(
+                    LayoutStyle::fill_width()
+                        .with_align(Align::Center)
+                        .with_justify(Justify::SpaceBetween),
+                    |ui| {
+                        tab_strip_borderless(
                             ui,
-                            sort_lbl,
-                            Some(IconId::Sort),
-                            false,
-                            map_action(ReaderAction::ToggleTocSort),
+                            &[
+                                (
+                                    &strings.drawer_toc,
+                                    map_action(ReaderAction::OpenDrawer(ReaderDrawerTab::Toc)),
+                                ),
+                                (
+                                    &strings.drawer_bookmarks,
+                                    map_action(ReaderAction::OpenDrawer(
+                                        ReaderDrawerTab::Bookmarks,
+                                    )),
+                                ),
+                            ],
+                            if is_toc { 0 } else { 1 },
+                            Some(if t.scribe { 96 } else { 84 }),
                         );
-                    }
-                },
-            );
+                        if is_toc {
+                            let sort_lbl = if controller.panel.toc_ascending {
+                                strings.list.sort_asc.as_str()
+                            } else {
+                                strings.list.sort_desc.as_str()
+                            };
+                            bar_button(
+                                ui,
+                                sort_lbl,
+                                Some(IconId::Sort),
+                                false,
+                                map_action(ReaderAction::ToggleTocSort),
+                            );
+                        }
+                    },
+                );
+                ui.panel(
+                    LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
+                    BoxStyle::solid(t.palette.ink),
+                    |_| {},
+                );
+            });
 
             if is_toc {
                 let mut ordered: Vec<&TocItem> = toc.iter().collect();
@@ -2057,10 +2111,11 @@ fn render_toc_bookmark_drawer<A, F>(
                         None,
                     );
                 } else {
-                    let total_pages = bms.len().div_ceil(per_page).max(1);
+                    let bm_per_page = (per_page / 2).max(6);
+                    let total_pages = bms.len().div_ceil(bm_per_page).max(1);
                     let page = controller.panel.bookmarks_page.min(total_pages - 1);
-                    let start = page * per_page;
-                    let end = (start + per_page).min(bms.len());
+                    let start = page * bm_per_page;
+                    let end = (start + bm_per_page).min(bms.len());
 
                     ui.vstack(LayoutStyle::fill(), |ui| {
                         for (idx, bm) in bms[start..end].iter().enumerate() {
@@ -2069,7 +2124,7 @@ fn render_toc_bookmark_drawer<A, F>(
                                 ui,
                                 &bm.label,
                                 &bm.location_meta,
-                                false,
+                                true,
                                 map_action(ReaderAction::JumpToBookmark(global_idx)),
                                 map_action(ReaderAction::RemoveBookmark(global_idx)),
                             );
@@ -2106,13 +2161,14 @@ where
     let t = *ui.theme();
     let zoom_pct = format!("{}%", (lb.zoom_pan.zoom * 100.0).round() as u32);
     let caption = lb.caption.as_deref().unwrap_or("");
-    let rendered = lb.render_image(t.physical_width, t.physical_height);
+    let top_bar_total_logical = u32::from(t.header_height) + u32::from(t.control_border);
+    let avail_phys_h = t
+        .physical_height
+        .saturating_sub(top_bar_total_logical * u32::from(t.scale_factor))
+        .max(64);
+    let rendered = lb.render_image(t.physical_width, avail_phys_h);
 
-    ui.zstack(LayoutStyle::fill(), |ui| {
-        ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
-            ui.image(rendered, ImageFit::Contain, LayoutStyle::fill());
-        });
-
+    ui.vstack(LayoutStyle::fill(), |ui| {
         // Top bar at y=0 (no status bar): caption · fixed zoom% · `−` · `1:1` · `+` · `×`.
         ui.vstack(LayoutStyle::fill_width(), |ui| {
             ui.panel(
@@ -2194,6 +2250,10 @@ where
                 BoxStyle::solid(t.palette.ink),
                 |_| {},
             );
+        });
+
+        ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
+            ui.image(rendered, ImageFit::Contain, LayoutStyle::fill());
         });
     })
 }

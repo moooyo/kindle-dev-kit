@@ -1211,6 +1211,15 @@ fn resolve_span_style(spans: &[RichTextSpan], byte_offset: usize) -> TextSpanSty
     acc
 }
 
+#[inline]
+fn is_cjk_line_start_forbidden(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '，' | '、' | '；' | '：' | '？' | '！' | '）' | '》' | '」' | '』' | '】' | '”' | '’'
+            | '…' | '—' | '·' | ',' | '.' | ';' | ':' | '?' | '!' | ')' | ']'
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wrap_display_lines(
     text: &str,
@@ -1227,36 +1236,63 @@ fn wrap_display_lines(
     } else {
         max_lines as usize
     };
+    if limit == 1 && !text.contains('\n') && max_w > 0.0 {
+        // Fast exact-fit check matching `measure_text_styled` (including kerning)
+        // so `Size::Fit` single-line labels never suffer phantom `...` truncation.
+        if fonts.measure_text_styled(font, bold, px, text) <= max_w + 1.0 {
+            return vec![text.to_owned()];
+        }
+    }
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut cur_w = 0.0_f32;
+    let mut prev: Option<char> = None;
     let mut truncated = false;
 
     for ch in text.chars() {
         if ch == '\n' {
             lines.push(std::mem::take(&mut cur));
             cur_w = 0.0;
+            prev = None;
             if lines.len() >= limit {
                 truncated = true;
                 break;
             }
             continue;
         }
+        let kern = prev.map_or(0.0, |p| fonts.kerning_styled(font, bold, p, ch, px));
         let adv = fonts.advance_styled(font, bold, px, ch);
-        // Allow 0.5 physical px tolerance so sub-pixel rounding/hinting delta
+        let step = adv + kern;
+        // Allow 1.0 physical px tolerance so sub-pixel rounding/hinting delta
         // between logical `layout` measurement and physical `px * scale` draw
-        // never triggers phantom single-line `...` truncation on `Size::Auto`.
-        if !cur.is_empty() && max_w > 0.0 && cur_w + adv > max_w + 0.5 {
+        // never triggers phantom single-line `...` truncation on `Size::Fit`.
+        if !cur.is_empty() && max_w > 0.0 && cur_w + step > max_w + 1.0 {
             if lines.len() + 1 >= limit {
                 truncated = true;
                 break;
             }
+            // CJK kinsoku: pull the last character onto the next line when `ch`
+            // is line-start-forbidden punctuation so an orphan `。`/`，` never
+            // opens a new wrapped line.
+            if is_cjk_line_start_forbidden(ch) && cur.chars().count() > 1 {
+                let mut prev_line = std::mem::take(&mut cur);
+                if let Some(carried) = prev_line.pop() {
+                    lines.push(prev_line);
+                    cur.push(carried);
+                    cur.push(ch);
+                    cur_w = fonts.measure_text_styled(font, bold, px, &cur);
+                    prev = Some(ch);
+                    continue;
+                }
+            }
             lines.push(std::mem::take(&mut cur));
             cur.push(ch);
             cur_w = adv;
+            prev = Some(ch);
         } else {
             cur.push(ch);
-            cur_w += adv;
+            cur_w += step;
+            prev = Some(ch);
         }
     }
     if !cur.is_empty() && lines.len() < limit {
@@ -1299,6 +1335,21 @@ mod tests {
             &fonts,
         );
         assert_eq!(lines, vec!["暂无笔记".to_owned()]);
+    }
+
+    #[test]
+    fn wrap_display_lines_avoids_orphan_cjk_line_start_punctuation() {
+        let fonts = FontRegistry::new_fallback();
+        let text = "灯塔建在云上，守塔人点一盏灯。";
+        let px = 30.0_f32;
+        let without_period = "灯塔建在云上，守塔人点一盏灯";
+        let w = fonts.measure_text_styled(FontFamily::Sans, false, px, without_period);
+        let lines = wrap_display_lines(text, FontFamily::Sans, false, px, w, 3, true, &fonts);
+        assert!(lines.len() >= 2);
+        assert!(
+            !lines[1].starts_with('。'),
+            "wrapped line should not open with forbidden CJK period: {lines:?}"
+        );
     }
 
     #[test]

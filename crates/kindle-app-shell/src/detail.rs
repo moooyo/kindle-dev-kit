@@ -19,7 +19,7 @@ use kindle_eink_ui::types::{
 };
 use kindle_eink_ui::widgets::{
     ButtonVariant, ChapterRowModel, EpisodeCellModel, HeaderAction, JumpPageEntry,
-    SelectionBarModel, action_button, action_button_styled, bookmark_row, chapter_row,
+    SelectionBarModel, action_button, action_button_styled, bookmark_row, chapter_row, empty_state,
     episode_cell, jump_list, list_toolbar, modal_backdrop, modal_dialog, pager, page_header_multi,
     selection_bar, status_bar,
 };
@@ -344,7 +344,7 @@ pub fn render_work_detail_page<A: Clone>(
                                     &strings.ui.list,
                                 );
                             }
-                            render_catalog_body(ui, &model.catalog, true);
+                            render_catalog_body(ui, &model.catalog, true, strings);
                             pager(
                                 ui,
                                 model.current_page,
@@ -475,7 +475,7 @@ pub fn render_work_detail_page<A: Clone>(
                                 &strings.ui.list,
                             );
                         }
-                        render_catalog_body(ui, &model.catalog, false);
+                        render_catalog_body(ui, &model.catalog, false, strings);
                         pager(
                             ui,
                             model.current_page,
@@ -615,7 +615,7 @@ pub fn render_catalog_page<A: Clone>(
                             &strings.ui.list,
                         );
                     }
-                    render_catalog_body(ui, &model.catalog, false);
+                    render_catalog_body(ui, &model.catalog, false, strings);
                     pager(
                         ui,
                         model.current_page,
@@ -683,6 +683,7 @@ fn render_catalog_body<A: Clone>(
     ui: &mut Ui<'_, A>,
     catalog: &DetailCatalogContent<'_, A>,
     two_line_bookmarks: bool,
+    strings: &ShellStrings,
 ) {
     let t = *ui.theme();
     match catalog {
@@ -708,18 +709,28 @@ fn render_catalog_body<A: Clone>(
             );
         }
         DetailCatalogContent::Bookmarks(items) => {
-            ui.vstack(LayoutStyle::fill(), |ui| {
-                for bm in *items {
-                    bookmark_row(
-                        ui,
-                        bm.excerpt,
-                        bm.location_meta,
-                        two_line_bookmarks,
-                        bm.on_jump.clone(),
-                        bm.on_delete.clone(),
-                    );
-                }
-            });
+            if items.is_empty() {
+                empty_state(
+                    ui,
+                    IconId::Bookmark,
+                    &strings.detail.bookmarks_empty_title,
+                    Some(&strings.detail.bookmarks_empty_desc),
+                    None,
+                );
+            } else {
+                ui.vstack(LayoutStyle::fill(), |ui| {
+                    for bm in *items {
+                        bookmark_row(
+                            ui,
+                            bm.excerpt,
+                            bm.location_meta,
+                            two_line_bookmarks,
+                            bm.on_jump.clone(),
+                            bm.on_delete.clone(),
+                        );
+                    }
+                });
+            }
         }
     }
 }

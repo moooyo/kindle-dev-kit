@@ -195,7 +195,7 @@ pub fn touch_keyboard<T, A>(
                                                     .with_align(Align::Center)
                                                     .with_justify(Justify::Center),
                                                 BoxStyle::solid(t.palette.paper)
-                                                    .with_surface_class(SurfaceClass::Binary),
+                                                    .with_surface_class(SurfaceClass::UiGray),
                                                 |ui| {
                                                     ui.text(
                                                         s,
@@ -219,7 +219,7 @@ pub fn touch_keyboard<T, A>(
                                                     .with_align(Align::Center)
                                                     .with_justify(Justify::Center),
                                                 BoxStyle::solid(t.palette.paper)
-                                                    .with_surface_class(SurfaceClass::Binary),
+                                                    .with_surface_class(SurfaceClass::UiGray),
                                                 |ui| {
                                                     ui.text(
                                                         cand,

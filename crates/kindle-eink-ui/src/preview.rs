@@ -176,6 +176,11 @@ impl<App: EinkApp> PreviewSession<App> {
                 content_type: "application/json; charset=utf-8",
                 body: self.state_json().into_bytes(),
             },
+            ("GET", "/api/layout") => PreviewResponse {
+                status: "200 OK",
+                content_type: "application/json; charset=utf-8",
+                body: arena_layout_json(self.runtime.arena(), self.runtime.theme()).into_bytes(),
+            },
             ("POST", "/api/touch") => {
                 let kind = query_param(query, "kind").unwrap_or("");
                 let x = query_param(query, "x")
@@ -648,6 +653,11 @@ where
             content_type: "application/json; charset=utf-8",
             body: core_state_json(core.runtime(), *profile, *landscape, *heatmap).into_bytes(),
         },
+        ("GET", "/api/layout") => PreviewResponse {
+            status: "200 OK",
+            content_type: "application/json; charset=utf-8",
+            body: arena_layout_json(core.runtime().arena(), core.runtime().theme()).into_bytes(),
+        },
         _ => PreviewResponse {
             status: "404 Not Found",
             content_type: "text/plain; charset=utf-8",
@@ -674,13 +684,33 @@ fn core_state_json<App: EinkApp>(
 ) -> String {
     let theme = runtime.theme();
     let profile_str = if profile.is_scribe() { "ksc" } else { "kpw6" };
-    let dirty_pct = runtime
-        .backend()
-        .last_frame()
-        .map(|f| (f.dirty_ratio * 100.0 * 10.0).round() / 10.0)
-        .unwrap_or(0.0);
+    let (dirty_pct, regions_json) = if let Some(last) = runtime.backend().last_frame() {
+        let mut regions = String::from("[");
+        for (idx, r) in last.plan.active_regions().iter().enumerate() {
+            if idx > 0 {
+                regions.push(',');
+            }
+            let wf = format!("{:?}", r.waveform);
+            let cls = format!("{:?}", r.class);
+            regions.push_str(&format!(
+                "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"waveform\":\"{}\",\"class\":\"{}\",\"flashing\":{},\"force_mono\":{}}}",
+                r.rect.x,
+                r.rect.y,
+                r.rect.width,
+                r.rect.height,
+                wf,
+                cls,
+                r.flashing,
+                last.plan.region_force_monochrome(idx)
+            ));
+        }
+        regions.push(']');
+        ((last.dirty_ratio * 100.0 * 10.0).round() / 10.0, regions)
+    } else {
+        (0.0, "[]".to_owned())
+    };
     format!(
-        "{{\"frame\":{},\"profile\":\"{}\",\"profile_id\":\"{}\",\"logical_w\":{},\"logical_h\":{},\"physical_w\":{},\"physical_h\":{},\"dark\":{},\"landscape\":{},\"heatmap\":{},\"dirty_pct\":{:.1}}}",
+        "{{\"frame\":{},\"profile\":\"{}\",\"profile_id\":\"{}\",\"logical_w\":{},\"logical_h\":{},\"physical_w\":{},\"physical_h\":{},\"dark\":{},\"landscape\":{},\"heatmap\":{},\"dirty_pct\":{:.1},\"regions\":{}}}",
         runtime.frame_count(),
         profile_str,
         profile.id(),
@@ -692,7 +722,198 @@ fn core_state_json<App: EinkApp>(
         landscape,
         heatmap,
         dirty_pct,
+        regions_json,
     )
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn collect_node_labels<A>(
+    arena: &crate::arena::FrameArena<A>,
+    node_idx: u32,
+    texts: &mut Vec<String>,
+    icons: &mut Vec<String>,
+) {
+    let Some(node) = arena.nodes.get(node_idx as usize) else {
+        return;
+    };
+    match &node.kind {
+        crate::arena::NodeKind::Text {
+            text_start,
+            text_len,
+            ..
+        } => {
+            let start = *text_start as usize;
+            let end = start.saturating_add(*text_len as usize).min(arena.strings.len());
+            if let Some(slice) = arena.strings.get(start..end) {
+                let trimmed = slice.trim();
+                if !trimmed.is_empty() {
+                    texts.push(trimmed.to_owned());
+                }
+            }
+        }
+        crate::arena::NodeKind::Icon { icon, .. } => {
+            icons.push(format!("{icon:?}"));
+        }
+        _ => {}
+    }
+    let mut child = node.first_child;
+    while let Some(cid) = child {
+        collect_node_labels(arena, cid, texts, icons);
+        child = arena.nodes.get(cid as usize).and_then(|n| n.next_sibling);
+    }
+}
+
+fn arena_layout_json<A>(arena: &crate::arena::FrameArena<A>, theme: &ThemeMetrics) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str(&format!(
+        "{{\"logical_w\":{},\"logical_h\":{},\"min_touch\":{},\"dark\":{},",
+        theme.logical_width, theme.logical_height, theme.touch, theme.dark_surface
+    ));
+
+    // Active modal barriers.
+    out.push_str("\"modal_barriers\":[");
+    for (i, (rect, hb_start)) in arena.resolved_modal_barriers.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"x\":{},\"y\":{},\"w\":{},\"h\":{},\"hb_start\":{}}}",
+            rect.x, rect.y, rect.w, rect.h, hb_start
+        ));
+    }
+    out.push_str("],\"hit_boxes\":[");
+
+    for (idx, hb) in arena.hit_boxes.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let mut texts = Vec::new();
+        let mut icons = Vec::new();
+        collect_node_labels(arena, hb.node.0, &mut texts, &mut icons);
+        let label = texts.join(" | ");
+        let cx = hb.touch_rect.x + hb.touch_rect.w / 2;
+        let cy = hb.touch_rect.y + hb.touch_rect.h / 2;
+        let blocked = arena
+            .resolved_modal_barriers
+            .iter()
+            .any(|(r, start)| r.contains(cx, cy) && idx < *start);
+        out.push_str(&format!(
+            "{{\"idx\":{},\"node\":{},\"visual\":[{},{},{},{}],\"touch\":[{},{},{},{}],\"blocked\":{},\"press\":\"{:?}\",\"label\":",
+            idx,
+            hb.node.0,
+            hb.visual_rect.x,
+            hb.visual_rect.y,
+            hb.visual_rect.w,
+            hb.visual_rect.h,
+            hb.touch_rect.x,
+            hb.touch_rect.y,
+            hb.touch_rect.w,
+            hb.touch_rect.h,
+            blocked,
+            hb.press_style,
+        ));
+        push_json_str(&mut out, &label);
+        out.push_str(",\"icons\":[");
+        for (ii, ic) in icons.iter().enumerate() {
+            if ii > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, ic);
+        }
+        out.push_str("]}");
+    }
+
+    out.push_str("],\"long_press_boxes\":[");
+    for (idx, hb) in arena.long_press_hit_boxes.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let mut texts = Vec::new();
+        let mut icons = Vec::new();
+        collect_node_labels(arena, hb.node.0, &mut texts, &mut icons);
+        let label = texts.join(" | ");
+        out.push_str(&format!(
+            "{{\"idx\":{},\"node\":{},\"visual\":[{},{},{},{}],\"touch\":[{},{},{},{}],\"label\":",
+            idx,
+            hb.node.0,
+            hb.visual_rect.x,
+            hb.visual_rect.y,
+            hb.visual_rect.w,
+            hb.visual_rect.h,
+            hb.touch_rect.x,
+            hb.touch_rect.y,
+            hb.touch_rect.w,
+            hb.touch_rect.h,
+        ));
+        push_json_str(&mut out, &label);
+        out.push('}');
+    }
+
+    out.push_str("],\"texts\":[");
+    let mut first_text = true;
+    for (idx, node) in arena.nodes.iter().enumerate() {
+        if let crate::arena::NodeKind::Text {
+            text_start,
+            text_len,
+            ..
+        } = &node.kind
+            && let Some(rect) = arena.rects.get(idx)
+        {
+            let start = *text_start as usize;
+            let end = start.saturating_add(*text_len as usize).min(arena.strings.len());
+            if let Some(slice) = arena.strings.get(start..end) {
+                let trimmed = slice.trim();
+                if !trimmed.is_empty() {
+                    if !first_text {
+                        out.push(',');
+                    }
+                    first_text = false;
+                    out.push_str(&format!(
+                        "{{\"node\":{},\"rect\":[{},{},{},{}],\"text\":",
+                        idx, rect.x, rect.y, rect.w, rect.h
+                    ));
+                    push_json_str(&mut out, trimmed);
+                    out.push('}');
+                }
+            }
+        }
+    }
+
+    out.push_str("],\"images\":[");
+    let mut first_img = true;
+    for (idx, node) in arena.nodes.iter().enumerate() {
+        if let crate::arena::NodeKind::Image { .. } = &node.kind
+            && let Some(rect) = arena.rects.get(idx)
+        {
+            if !first_img {
+                out.push(',');
+            }
+            first_img = false;
+            out.push_str(&format!(
+                "{{\"node\":{},\"rect\":[{},{},{},{}]}}",
+                idx, rect.x, rect.y, rect.w, rect.h
+            ));
+        }
+    }
+    out.push_str("]}");
+    out
 }
 
 fn handle_connection<App: EinkApp>(

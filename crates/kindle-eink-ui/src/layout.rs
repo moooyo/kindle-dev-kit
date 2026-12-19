@@ -544,6 +544,18 @@ fn arrange_node<A>(
     fonts: &FontRegistry,
     scratch: &mut LayoutScratch,
 ) {
+    let bounds = if matches!(arena.nodes[node_idx as usize].kind, NodeKind::Image { .. }) {
+        // Principle P8: align raster image containers to even logical coordinates
+        // (4px physical alignment on @2x MTK EPDC).
+        RectI32::new(
+            bounds.x & !1,
+            bounds.y & !1,
+            bounds.w & !1,
+            bounds.h & !1,
+        )
+    } else {
+        bounds
+    };
     arena.rects[node_idx as usize] = bounds;
     arena.clip_rects[node_idx as usize] = clip;
     let layout = arena.nodes[node_idx as usize].layout;
@@ -706,9 +718,10 @@ fn arrange_node<A>(
                     row_h = ((content.h - row_gap * (rows.saturating_sub(1) as i32)).max(0))
                         / (rows as i32);
                 }
+                row_h = (row_h + 1) & !1;
                 for (col_idx, idx) in (row_start..row_end).enumerate() {
                     let c = scratch.child_stack[idx];
-                    let cx = content.x + (col_idx as i32) * (cell_w + col_gap);
+                    let cx = (content.x + (col_idx as i32) * (cell_w + col_gap)) & !1;
                     arrange_node(
                         arena,
                         c,
