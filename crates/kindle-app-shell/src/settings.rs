@@ -155,6 +155,8 @@ pub struct SharedSettingsState<'a, A> {
     // Reading & Interaction
     pub tap_zone_label: String,
     pub on_open_tap_zones: A,
+    pub tap_cover_open_reader: bool,
+    pub on_toggle_tap_cover_open_reader: A,
     pub font_dir_summary: Option<(String, A)>,
     pub comic_smart_crop: bool,
     pub on_toggle_comic_smart_crop: A,
@@ -335,6 +337,13 @@ pub fn build_shared_settings_groups<'a, A: Clone>(
             kind: ValueKind::Open(state.on_open_tap_zones.clone()),
         });
     }
+    reading_rows.push(SettingRow::Switch {
+        title: &s.tap_cover_open_reader,
+        sub: Some(&s.tap_cover_open_reader_sub),
+        on: state.tap_cover_open_reader,
+        disabled: false,
+        on_toggle: state.on_toggle_tap_cover_open_reader.clone(),
+    });
     match state.kind {
         AppKind::Text => {
             if let Some((font_val, on_open)) = &state.font_dir_summary {

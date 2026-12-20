@@ -289,6 +289,8 @@ impl EinkApp for ShellHarness {
                     on_toggle_rotate_180: TestAct::Noop,
                     tap_zone_label: self.strings.tap_zone.std_three.clone(),
                     on_open_tap_zones: TestAct::Noop,
+                    tap_cover_open_reader: false,
+                    on_toggle_tap_cover_open_reader: TestAct::Noop,
                     font_dir_summary: Some(("共享 5 · 自定义 2".to_owned(), TestAct::Noop)),
                     comic_smart_crop: true,
                     on_toggle_comic_smart_crop: TestAct::Noop,
