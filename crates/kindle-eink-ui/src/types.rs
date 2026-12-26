@@ -552,6 +552,9 @@ pub struct TextStyle {
     pub ellipsis: bool,
     pub bold: bool,
     pub line_height_pct: u16,
+    /// Optional character-index range `[start, end)` rendered in bold weight
+    /// (used for C9 in-book search hit keyword emphasis per P14).
+    pub bold_char_range: Option<(u16, u16)>,
 }
 
 impl Default for TextStyle {
@@ -565,6 +568,7 @@ impl Default for TextStyle {
             ellipsis: true,
             bold: false,
             line_height_pct: 135,
+            bold_char_range: None,
         }
     }
 }
@@ -580,7 +584,13 @@ impl TextStyle {
             ellipsis: true,
             bold: false,
             line_height_pct: 135,
+            bold_char_range: None,
         }
+    }
+
+    pub const fn with_bold_char_range(mut self, start: u16, end: u16) -> Self {
+        self.bold_char_range = Some((start, end));
+        self
     }
 
     pub const fn with_font(mut self, font: FontFamily) -> Self {

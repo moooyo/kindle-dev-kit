@@ -154,6 +154,9 @@ pub struct ReaderEventResult {
     pub display_delta: DisplaySettingsDelta,
     pub page_changed: bool,
     pub comic_zoom_reset: bool,
+    /// Soft-deleted bookmarks (`C8`) finalized when closing the drawer or
+    /// switching away from the Bookmarks tab; host apps persist these deletions.
+    pub committed_deleted_bookmarks: Vec<BookmarkEntry>,
 }
 
 impl Default for ReaderEventResult {
@@ -168,6 +171,7 @@ impl Default for ReaderEventResult {
             display_delta: DisplaySettingsDelta::default(),
             page_changed: false,
             comic_zoom_reset: false,
+            committed_deleted_bookmarks: Vec::new(),
         }
     }
 }
@@ -295,6 +299,7 @@ impl ReaderController {
     pub fn set_chrome_visible(&mut self, visible: bool) {
         self.chrome_visible = visible;
         if !visible {
+            self.commit_deleted_bookmarks();
             self.panel.active_tab = ReaderPanelTab::None;
             self.panel.drawer = ReaderDrawerState::Closed;
             self.panel.drawer_jump_open = false;
@@ -345,9 +350,25 @@ impl ReaderController {
     }
 
     pub fn is_current_bookmarked(&self) -> bool {
-        self.bookmarks
-            .iter()
-            .any(|b| b.chapter_index == self.chapter_index && b.page_index == self.page_index)
+        self.bookmarks.iter().any(|b| {
+            !b.deleted && b.chapter_index == self.chapter_index && b.page_index == self.page_index
+        })
+    }
+
+    /// Permanently drop any soft-deleted bookmarks (`C8` undo window expires
+    /// when leaving the Bookmarks list or closing the drawer; not when paging).
+    /// Returns the removed entries so the host app can sync persisted storage.
+    pub fn commit_deleted_bookmarks(&mut self) -> Vec<BookmarkEntry> {
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < self.bookmarks.len() {
+            if self.bookmarks[i].deleted {
+                removed.push(self.bookmarks.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        removed
     }
 
     /// Current normalized progress ratio in `0.0..=1.0`.
@@ -536,6 +557,12 @@ impl ReaderController {
     ) -> ReaderEventResult {
         let before_display = self.panel.display;
         let before_page = self.page_index;
+        let before_deleted: Vec<BookmarkEntry> = self
+            .bookmarks
+            .iter()
+            .filter(|b| b.deleted)
+            .cloned()
+            .collect();
         let is_full_refresh = matches!(action, ReaderAction::TriggerFullRefresh);
         let is_zoom_reset = matches!(
             action,
@@ -665,6 +692,11 @@ impl ReaderController {
                 res.refresh_intent = RefreshIntent::PageTurn { swipe: None };
             }
             ReaderAction::OpenDrawer(tab) => {
+                if self.panel.drawer.active_tab() == Some(crate::control::ReaderDrawerTab::Bookmarks)
+                    && tab != crate::control::ReaderDrawerTab::Bookmarks
+                {
+                    self.commit_deleted_bookmarks();
+                }
                 self.chrome_visible = true;
                 self.panel.active_tab = ReaderPanelTab::None;
                 self.panel.font_picker_open = false;
@@ -673,6 +705,7 @@ impl ReaderController {
                 res.refresh_intent = RefreshIntent::UiNormal;
             }
             ReaderAction::CloseDrawer => {
+                self.commit_deleted_bookmarks();
                 self.panel.drawer = ReaderDrawerState::Closed;
                 self.panel.drawer_jump_open = false;
                 self.chrome_visible = false;
@@ -755,7 +788,9 @@ impl ReaderController {
             }
             ReaderAction::ToggleBookmark => {
                 if let Some(pos) = self.bookmarks.iter().position(|b| {
-                    b.chapter_index == self.chapter_index && b.page_index == self.page_index
+                    !b.deleted
+                        && b.chapter_index == self.chapter_index
+                        && b.page_index == self.page_index
                 }) {
                     self.bookmarks.remove(pos);
                 } else {
@@ -766,22 +801,42 @@ impl ReaderController {
                         byte_offset: self.byte_offset,
                         label: self.chapter_title.clone(),
                         location_meta: loc,
+                        deleted: false,
                     });
                 }
                 res.refresh_intent = RefreshIntent::UiNormal;
             }
             ReaderAction::JumpToBookmark(idx) => {
-                if let Some(bm) = self.bookmarks.get(idx).cloned() {
+                if let Some(bm) = self.bookmarks.get(idx).filter(|b| !b.deleted).cloned() {
                     self.set_chrome_visible(false);
                     res.navigation = Some(NavigationRequest::JumpToBookmark(bm));
                     res.refresh_intent = RefreshIntent::PageTurn { swipe: None };
                 }
             }
             ReaderAction::RemoveBookmark(idx) => {
-                if idx < self.bookmarks.len() {
-                    self.bookmarks.remove(idx);
+                // C8: soft-delete in place (`已删除 · 恢复`) until drawer closes or tab switches.
+                if let Some(bm) = self.bookmarks.get_mut(idx) {
+                    bm.deleted = true;
                     res.refresh_intent = RefreshIntent::UiNormal;
                 }
+            }
+            ReaderAction::RestoreBookmark(idx) => {
+                if let Some(bm) = self.bookmarks.get_mut(idx) {
+                    bm.deleted = false;
+                    res.refresh_intent = RefreshIntent::UiNormal;
+                }
+            }
+            ReaderAction::CancelLoading => {
+                res.extension_triggered = Some("cancel_load".to_owned());
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::RetryLoad => {
+                res.extension_triggered = Some("retry_load".to_owned());
+                res.refresh_intent = RefreshIntent::UiNormal;
+            }
+            ReaderAction::SwitchSource => {
+                res.extension_triggered = Some("switch_source".to_owned());
+                res.refresh_intent = RefreshIntent::UiNormal;
             }
             ReaderAction::ToggleDarkMode => {
                 self.panel.display.dark_mode = !self.panel.display.dark_mode;
@@ -1082,6 +1137,20 @@ impl ReaderController {
         };
         res.page_changed = self.page_index != before_page;
         res.comic_zoom_reset = is_zoom_reset;
+        // Any previously soft-deleted bookmark no longer present in `self.bookmarks`
+        // was committed by closing the drawer / leaving the Bookmarks tab.
+        if !before_deleted.is_empty() {
+            res.committed_deleted_bookmarks = before_deleted
+                .into_iter()
+                .filter(|old| {
+                    !self.bookmarks.iter().any(|cur| {
+                        cur.chapter_index == old.chapter_index
+                            && cur.page_index == old.page_index
+                            && cur.byte_offset == old.byte_offset
+                    })
+                })
+                .collect();
+        }
 
         res
     }

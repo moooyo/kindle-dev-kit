@@ -1002,6 +1002,9 @@ fn hash_command(dl: &DisplayList, cmd: &PaintCmd, clip: RectI32, class: SurfaceC
             h = fnv_mix_u64(h, style.align as u64);
             h = fnv_mix_u64(h, u64::from(style.max_lines));
             h = fnv_mix_u64(h, u64::from(style.bold));
+            if let Some((bs, be)) = style.bold_char_range {
+                h = fnv_mix_u64(h, 0x1_0000_0000 | (u64::from(bs) << 16) | u64::from(be));
+            }
             h = fnv_mix_u64(h, u64::from(*binary_only));
             fnv_mix_bytes(h, dl.text_slice(*text_start, *text_len).as_bytes())
         }
@@ -1099,6 +1102,11 @@ fn hash_command(dl: &DisplayList, cmd: &PaintCmd, clip: RectI32, class: SurfaceC
                 }
             }
             h
+        }
+        PaintCmd::FillCornerTriangle { rect, color } => {
+            h = fnv_mix_u64(h, 8);
+            h = fnv_mix_rect(h, *rect);
+            fnv_mix_u64(h, u64::from(color.luma()))
         }
     }
 }

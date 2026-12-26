@@ -1,17 +1,16 @@
 //! Built-in crisp monochrome vector icons matching `docs/design-handoff/icons/icons.json`
-//! (30 glyphs on a 24x24 grid, stroke 1.9 / active 2.2), rendered directly with
+//! (26 glyphs on a 24x24 grid, stroke 1.9 / active 2.2), rendered directly with
 //! fast analytic distance-to-segment and circle primitives (zero SVG parsing).
 
 use crate::surface::PhysicalSurface;
 use crate::types::{Gray, RectI32};
 
-/// Canonical 30-glyph monochrome Kindle Suite icon identifiers.
+/// Canonical 26-glyph monochrome Kindle Suite icon identifiers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum IconId {
     Back,
     Close,
     Search,
-    Check,
     Bookmark,
     Toc,
     More,
@@ -24,8 +23,6 @@ pub enum IconId {
     Next,
     Sliders,
     Trash,
-    Plus,
-    Menu,
     Grid,
     List,
     Lock,
@@ -36,17 +33,15 @@ pub enum IconId {
     Battery,
     Shift,
     Backspace,
-    Profile,
     Sort,
 }
 
 impl IconId {
-    /// Complete ordered list of all 30 Kindle Suite icons.
-    pub const ALL: [Self; 30] = [
+    /// Complete ordered list of all 26 Kindle Suite icons.
+    pub const ALL: [Self; 26] = [
         Self::Back,
         Self::Close,
         Self::Search,
-        Self::Check,
         Self::Bookmark,
         Self::Toc,
         Self::More,
@@ -59,8 +54,6 @@ impl IconId {
         Self::Next,
         Self::Sliders,
         Self::Trash,
-        Self::Plus,
-        Self::Menu,
         Self::Grid,
         Self::List,
         Self::Lock,
@@ -71,7 +64,6 @@ impl IconId {
         Self::Battery,
         Self::Shift,
         Self::Backspace,
-        Self::Profile,
         Self::Sort,
     ];
 }
@@ -121,9 +113,6 @@ pub fn draw_icon(
         IconId::Search => {
             ctx.circle_stroke(10.5, 10.5, 6.5);
             ctx.line(15.5, 15.5, 20.5, 20.5);
-        }
-        IconId::Check => {
-            ctx.polyline(&[(4.5, 12.5), (9.5, 17.5), (19.5, 7.0)]);
         }
         IconId::Bookmark => {
             if active {
@@ -240,15 +229,6 @@ pub fn draw_icon(
             ctx.line(10.0, 11.0, 10.0, 16.5);
             ctx.line(14.0, 11.0, 14.0, 16.5);
         }
-        IconId::Plus => {
-            ctx.line(12.0, 5.0, 12.0, 19.0);
-            ctx.line(5.0, 12.0, 19.0, 12.0);
-        }
-        IconId::Menu => {
-            ctx.line(4.0, 6.0, 20.0, 6.0);
-            ctx.line(4.0, 12.0, 20.0, 12.0);
-            ctx.line(4.0, 18.0, 20.0, 18.0);
-        }
         IconId::Grid => {
             ctx.rect_stroke(4.0, 4.0, 6.5, 6.5);
             ctx.rect_stroke(13.5, 4.0, 6.5, 6.5);
@@ -334,15 +314,6 @@ pub fn draw_icon(
             ]);
             ctx.line(12.5, 9.5, 17.5, 14.5);
             ctx.line(17.5, 9.5, 12.5, 14.5);
-        }
-        IconId::Profile => {
-            ctx.circle_stroke(12.0, 8.0, 3.8);
-            ctx.line(4.5, 20.5, 19.5, 20.5);
-            ctx.line(4.5, 20.5, 4.5, 19.7);
-            ctx.line(19.5, 20.5, 19.5, 19.7);
-            ctx.arc_stroke(10.5, 19.7, 6.0, -180.0, -90.0);
-            ctx.line(10.5, 13.7, 13.5, 13.7);
-            ctx.arc_stroke(13.5, 19.7, 6.0, -90.0, 0.0);
         }
         IconId::Sort => {
             ctx.line(8.0, 4.0, 8.0, 19.0);
@@ -583,7 +554,7 @@ mod tests {
     use crate::surface::Rotation;
 
     #[test]
-    fn all_30_icons_render_visible_pixels_in_light_and_binary_modes() {
+    fn all_26_icons_render_visible_pixels_in_light_and_binary_modes() {
         let mut buf = vec![0xFFu8; 64 * 64];
         let rect = RectI32::new(8, 8, 48, 48);
         let clip = RectI32::new(0, 0, 64, 64);

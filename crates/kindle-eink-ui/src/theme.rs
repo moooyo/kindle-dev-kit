@@ -156,12 +156,27 @@ pub struct ThemeMetrics {
     pub cell_slider_count: u8,
     pub cell_slider_height: u16,
     pub cell_slider_gap: u16,
+    pub cell_slider_gap_settings: u16,
     pub segmented_settings_width: u16,
+    pub shelf_filter_strip_height: u16,
     pub shelf_cover_width: u16,
     pub shelf_cover_height: u16,
+    pub shelf_row_height: u16,
+    pub shelf_grid_pad_top: u16,
+    pub shelf_grid_pad_bottom: u16,
     pub detail_cover_width: u16,
     pub detail_cover_height: u16,
+    pub episode_cell_height: u16,
+    pub episode_downloaded_corner: u16,
+    pub selection_bar_select_width: u16,
+    pub selection_bar_action_width: u16,
+    pub status_box_height: u16,
+    pub status_box_comic_width: u16,
+    pub status_box_button_min_width: u16,
+    pub book_search_row_height: u16,
+    pub book_search_chapter_col_width: u16,
     pub toast_bottom_offset: u16,
+    pub toast_edge_offset: u16,
     pub qr_container_size: u16,
     pub qr_quiet_zone: u16,
 }
@@ -239,21 +254,39 @@ impl ThemeMetrics {
             switch_track_width: if scribe { 64 } else { 56 },
             switch_track_height: if scribe { 32 } else { 28 },
             switch_knob_size: if scribe { 24 } else { 20 },
-            pager_arrow_width: if scribe { 72 } else { 64 },
-            pager_number_width: if scribe { 96 } else { 80 },
+            pager_arrow_width: if scribe { 56 } else { 48 },
+            pager_number_width: if scribe { 72 } else { 64 },
             jump_list_row_height: if scribe { 56 } else { 48 },
             jump_list_rows_per_screen: if scribe { 6 } else { 5 },
-            slider_thumb_diameter: 24,
-            slider_value_width: 48,
+            slider_thumb_diameter: if scribe { 24 } else { 20 },
+            slider_value_width: if scribe { 48 } else { 40 },
             cell_slider_count: 24,
-            cell_slider_height: 24,
-            cell_slider_gap: 4,
+            cell_slider_height: if scribe { 24 } else { 20 },
+            cell_slider_gap: if scribe { 4 } else { 3 },
+            cell_slider_gap_settings: 3,
             segmented_settings_width: if scribe { 344 } else { 300 },
-            shelf_cover_width: 150,
-            shelf_cover_height: 200,
+            shelf_filter_strip_height: if scribe { 64 } else { 52 },
+            // KPW6 cover height is 228 (1px snap from 229 in tokens.json) so both
+            // the image node and its 1px border frame satisfy hard Principle P8
+            // (even logical x/y/w/h -> 4px physical alignment on MTK EPDC).
+            shelf_cover_width: if scribe { 154 } else { 172 },
+            shelf_cover_height: if scribe { 206 } else { 228 },
+            shelf_row_height: if scribe { 285 } else { 295 },
+            shelf_grid_pad_top: if scribe { 28 } else { 16 },
+            shelf_grid_pad_bottom: if scribe { 28 } else { 14 },
             detail_cover_width: if scribe { 240 } else { 132 },
             detail_cover_height: if scribe { 320 } else { 176 },
+            episode_cell_height: if scribe { 74 } else { 60 },
+            episode_downloaded_corner: if scribe { 18 } else { 14 },
+            selection_bar_select_width: if scribe { 120 } else { 100 },
+            selection_bar_action_width: if scribe { 120 } else { 100 },
+            status_box_height: if scribe { 96 } else { 80 },
+            status_box_comic_width: if scribe { 560 } else { 556 },
+            status_box_button_min_width: if scribe { 88 } else { 72 },
+            book_search_row_height: if scribe { 88 } else { 84 },
+            book_search_chapter_col_width: 176,
             toast_bottom_offset: 24,
+            toast_edge_offset: 40,
             qr_container_size: if scribe { 340 } else { 250 },
             qr_quiet_zone: if scribe { 24 } else { 16 },
         }
@@ -345,8 +378,13 @@ mod tests {
         assert_eq!(ks1.popover_width, 360);
         assert_eq!(ks1.inverted_text_inset, 20);
         assert_eq!(ks1.selected_bar_width, 4);
-        assert_eq!((ks1.shelf_cover_width, ks1.shelf_cover_height), (150, 200));
+        assert_eq!((ks1.pager_arrow_width, ks1.pager_number_width), (56, 72));
+        assert_eq!((ks1.slider_thumb_diameter, ks1.slider_value_width), (24, 48));
+        assert_eq!((ks1.cell_slider_height, ks1.cell_slider_gap, ks1.cell_slider_gap_settings), (24, 4, 3));
+        assert_eq!((ks1.shelf_cover_width, ks1.shelf_cover_height), (154, 206));
         assert_eq!((ks1.detail_cover_width, ks1.detail_cover_height), (240, 320));
+        assert_eq!((ks1.episode_cell_height, ks1.episode_downloaded_corner), (74, 18));
+        assert_eq!((ks1.toast_bottom_offset, ks1.toast_edge_offset), (24, 40));
         assert_eq!(ks1.reader_drawer_width(), 463);
         assert_eq!(ks1.palette.ink, Gray(0x11));
         assert_eq!(ks1.palette.paper, Gray(0xFF));
@@ -371,8 +409,12 @@ mod tests {
         assert_eq!(kpw6.dialog_paper_ring, 8);
         assert_eq!(kpw6.popover_width, 300);
         assert_eq!(kpw6.inverted_text_inset, 16);
-        assert_eq!((kpw6.shelf_cover_width, kpw6.shelf_cover_height), (150, 200));
+        assert_eq!((kpw6.pager_arrow_width, kpw6.pager_number_width), (48, 64));
+        assert_eq!((kpw6.slider_thumb_diameter, kpw6.slider_value_width), (20, 40));
+        assert_eq!((kpw6.cell_slider_height, kpw6.cell_slider_gap, kpw6.cell_slider_gap_settings), (20, 3, 3));
+        assert_eq!((kpw6.shelf_cover_width, kpw6.shelf_cover_height), (172, 228));
         assert_eq!((kpw6.detail_cover_width, kpw6.detail_cover_height), (132, 176));
+        assert_eq!((kpw6.episode_cell_height, kpw6.episode_downloaded_corner), (60, 14));
         assert_eq!(kpw6.reader_drawer_width(), 538);
         assert_eq!(kpw6.palette.ink, Gray(0xEE));
         assert_eq!(kpw6.palette.paper, Gray(0x11));

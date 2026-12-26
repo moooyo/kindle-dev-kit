@@ -24,6 +24,7 @@ pub struct CommonStrings {
     pub done: String,
     pub back: String,
     pub close: String,
+    pub got_it: String,
     pub clear: String,
     pub clear_action: String,
     pub exit: String,
@@ -37,6 +38,7 @@ impl CommonStrings {
         "suite.common.done",
         "suite.common.back",
         "suite.common.close",
+        "suite.common.got_it",
         "suite.common.clear",
         "suite.common.clear_action",
         "suite.common.exit",
@@ -52,6 +54,7 @@ impl CommonStrings {
             done: require_key(&mut get, "suite.common.done")?,
             back: require_key(&mut get, "suite.common.back")?,
             close: require_key(&mut get, "suite.common.close")?,
+            got_it: require_key(&mut get, "suite.common.got_it")?,
             clear: require_key(&mut get, "suite.common.clear")?,
             clear_action: require_key(&mut get, "suite.common.clear_action")?,
             exit: require_key(&mut get, "suite.common.exit")?,
@@ -154,6 +157,7 @@ pub struct SettingsStrings {
     pub title: String,
     pub group_display: String,
     pub group_reading: String,
+    pub group_reading_comic_summary: String,
     pub group_power: String,
     pub group_storage: String,
     pub group_storage_summary: String,
@@ -220,6 +224,7 @@ impl SettingsStrings {
         "suite.settings.title",
         "suite.settings.group_display",
         "suite.settings.group_reading",
+        "suite.settings.group_reading_comic_summary",
         "suite.settings.group_power",
         "suite.settings.group_storage",
         "suite.settings.group_storage_summary",
@@ -288,6 +293,10 @@ impl SettingsStrings {
             title: require_key(&mut get, "suite.settings.title")?,
             group_display: require_key(&mut get, "suite.settings.group_display")?,
             group_reading: require_key(&mut get, "suite.settings.group_reading")?,
+            group_reading_comic_summary: require_key(
+                &mut get,
+                "suite.settings.group_reading_comic_summary",
+            )?,
             group_power: require_key(&mut get, "suite.settings.group_power")?,
             group_storage: require_key(&mut get, "suite.settings.group_storage")?,
             group_storage_summary: require_key(&mut get, "suite.settings.group_storage_summary")?,
@@ -382,7 +391,7 @@ impl SettingsStrings {
     }
 }
 
-/// Five tap-zone preset names, descriptions, and diagram legend (`suite.tapzone.*`).
+/// Five tap-zone preset names, descriptions, and in-diagram labels (`suite.tapzone.*`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TapZoneStrings {
     pub title: String,
@@ -396,9 +405,10 @@ pub struct TapZoneStrings {
     pub l_shaped_desc: String,
     pub swipe_only: String,
     pub swipe_only_desc: String,
-    pub legend_prev: String,
-    pub legend_next: String,
-    pub legend_menu: String,
+    pub diag_prev: String,
+    pub diag_next: String,
+    pub diag_menu: String,
+    pub diag_swipe: String,
 }
 
 impl TapZoneStrings {
@@ -414,9 +424,10 @@ impl TapZoneStrings {
         "suite.tapzone.l_shaped_desc",
         "suite.tapzone.swipe_only",
         "suite.tapzone.swipe_only_desc",
-        "suite.tapzone.legend_prev",
-        "suite.tapzone.legend_next",
-        "suite.tapzone.legend_menu",
+        "suite.tapzone.diag_prev",
+        "suite.tapzone.diag_next",
+        "suite.tapzone.diag_menu",
+        "suite.tapzone.diag_swipe",
     ];
 
     pub fn from_lookup(
@@ -434,34 +445,41 @@ impl TapZoneStrings {
             l_shaped_desc: require_key(&mut get, "suite.tapzone.l_shaped_desc")?,
             swipe_only: require_key(&mut get, "suite.tapzone.swipe_only")?,
             swipe_only_desc: require_key(&mut get, "suite.tapzone.swipe_only_desc")?,
-            legend_prev: require_key(&mut get, "suite.tapzone.legend_prev")?,
-            legend_next: require_key(&mut get, "suite.tapzone.legend_next")?,
-            legend_menu: require_key(&mut get, "suite.tapzone.legend_menu")?,
+            diag_prev: require_key(&mut get, "suite.tapzone.diag_prev")?,
+            diag_next: require_key(&mut get, "suite.tapzone.diag_next")?,
+            diag_menu: require_key(&mut get, "suite.tapzone.diag_menu")?,
+            diag_swipe: require_key(&mut get, "suite.tapzone.diag_swipe")?,
         })
     }
 }
 
-/// Search page copy (`suite.search.*`).
+/// Search & in-book search page copy (`suite.search.*`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SearchStrings {
     pub placeholder: String,
+    pub book_placeholder: String,
     pub recent: String,
     pub hot: String,
     pub searching: String,
+    pub searching_book: String,
+    pub searching_book_progress_fmt: String,
+    pub results_head_fmt: String,
+    pub book_results_head_fmt: String,
     pub empty_title_fmt: String,
-    pub empty_desc: String,
-    pub clear_query: String,
 }
 
 impl SearchStrings {
     pub const REQUIRED_KEYS: &'static [&'static str] = &[
         "suite.search.placeholder",
+        "suite.search.book_placeholder",
         "suite.search.recent",
         "suite.search.hot",
         "suite.search.searching",
+        "suite.search.searching_book",
+        "suite.search.searching_book_progress_fmt",
+        "suite.search.results_head_fmt",
+        "suite.search.book_results_head_fmt",
         "suite.search.empty_title_fmt",
-        "suite.search.empty_desc",
-        "suite.search.clear_query",
     ];
 
     pub fn from_lookup(
@@ -469,67 +487,109 @@ impl SearchStrings {
     ) -> Result<Self, &'static str> {
         Ok(Self {
             placeholder: require_key(&mut get, "suite.search.placeholder")?,
+            book_placeholder: require_key(&mut get, "suite.search.book_placeholder")?,
             recent: require_key(&mut get, "suite.search.recent")?,
             hot: require_key(&mut get, "suite.search.hot")?,
             searching: require_key(&mut get, "suite.search.searching")?,
+            searching_book: require_key(&mut get, "suite.search.searching_book")?,
+            searching_book_progress_fmt: require_key(
+                &mut get,
+                "suite.search.searching_book_progress_fmt",
+            )?,
+            results_head_fmt: require_key(&mut get, "suite.search.results_head_fmt")?,
+            book_results_head_fmt: require_key(&mut get, "suite.search.book_results_head_fmt")?,
             empty_title_fmt: require_key(&mut get, "suite.search.empty_title_fmt")?,
-            empty_desc: require_key(&mut get, "suite.search.empty_desc")?,
-            clear_query: require_key(&mut get, "suite.search.clear_query")?,
         })
     }
 
     pub fn empty_title(&self, query: &str) -> String {
         format_template(&self.empty_title_fmt, &[("query", query)])
     }
+
+    pub fn results_head(&self, count: usize, sources: usize) -> String {
+        let c = count.to_string();
+        let s = sources.to_string();
+        format_template(&self.results_head_fmt, &[("count", &c), ("sources", &s)])
+    }
+
+    pub fn book_results_head(&self, count: usize, chapters: usize) -> String {
+        let c = count.to_string();
+        let ch = chapters.to_string();
+        format_template(
+            &self.book_results_head_fmt,
+            &[("count", &c), ("chapters", &ch)],
+        )
+    }
+
+    pub fn searching_book_progress(&self, done: usize, total: usize) -> String {
+        let d = done.to_string();
+        let t = total.to_string();
+        format_template(
+            &self.searching_book_progress_fmt,
+            &[("done", &d), ("total", &t)],
+        )
+    }
 }
 
-/// Book/comic detail & catalog strings (`suite.detail.*`).
+/// Book/comic detail strings (`suite.detail.*`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DetailStrings {
     pub book_title: String,
     pub comic_title: String,
-    pub catalog_title: String,
     pub continue_reading: String,
     pub start_reading: String,
     pub add_shelf: String,
     pub in_shelf: String,
+    pub add_follow: String,
+    pub in_follow: String,
     pub cache: String,
+    pub download: String,
     pub synopsis: String,
     pub filter_all: String,
     pub filter_unread: String,
     pub filter_cached: String,
+    pub filter_downloaded: String,
     pub filter_bookmarks: String,
     pub chapter_count_fmt: String,
     pub status_read: String,
     pub status_reading_fmt: String,
     pub status_unread: String,
     pub status_cached: String,
-    pub bookmarks_empty_title: String,
-    pub bookmarks_empty_desc: String,
+    pub status_downloaded: String,
+    pub status_locked: String,
+    pub empty_chapters: String,
+    pub empty_episodes: String,
+    pub empty_bookmarks: String,
 }
 
 impl DetailStrings {
     pub const REQUIRED_KEYS: &'static [&'static str] = &[
         "suite.detail.book_title",
         "suite.detail.comic_title",
-        "suite.detail.catalog_title",
         "suite.detail.continue_reading",
         "suite.detail.start_reading",
         "suite.detail.add_shelf",
         "suite.detail.in_shelf",
+        "suite.detail.add_follow",
+        "suite.detail.in_follow",
         "suite.detail.cache",
+        "suite.detail.download",
         "suite.detail.synopsis",
         "suite.detail.filter_all",
         "suite.detail.filter_unread",
         "suite.detail.filter_cached",
+        "suite.detail.filter_downloaded",
         "suite.detail.filter_bookmarks",
         "suite.detail.chapter_count_fmt",
         "suite.detail.status_read",
         "suite.detail.status_reading_fmt",
         "suite.detail.status_unread",
         "suite.detail.status_cached",
-        "suite.reader.drawer_bookmarks_empty_title",
-        "suite.reader.drawer_bookmarks_empty_desc",
+        "suite.detail.status_downloaded",
+        "suite.detail.status_locked",
+        "suite.detail.empty_chapters",
+        "suite.detail.empty_episodes",
+        "suite.detail.empty_bookmarks",
     ];
 
     pub fn from_lookup(
@@ -538,30 +598,30 @@ impl DetailStrings {
         Ok(Self {
             book_title: require_key(&mut get, "suite.detail.book_title")?,
             comic_title: require_key(&mut get, "suite.detail.comic_title")?,
-            catalog_title: require_key(&mut get, "suite.detail.catalog_title")?,
             continue_reading: require_key(&mut get, "suite.detail.continue_reading")?,
             start_reading: require_key(&mut get, "suite.detail.start_reading")?,
             add_shelf: require_key(&mut get, "suite.detail.add_shelf")?,
             in_shelf: require_key(&mut get, "suite.detail.in_shelf")?,
+            add_follow: require_key(&mut get, "suite.detail.add_follow")?,
+            in_follow: require_key(&mut get, "suite.detail.in_follow")?,
             cache: require_key(&mut get, "suite.detail.cache")?,
+            download: require_key(&mut get, "suite.detail.download")?,
             synopsis: require_key(&mut get, "suite.detail.synopsis")?,
             filter_all: require_key(&mut get, "suite.detail.filter_all")?,
             filter_unread: require_key(&mut get, "suite.detail.filter_unread")?,
             filter_cached: require_key(&mut get, "suite.detail.filter_cached")?,
+            filter_downloaded: require_key(&mut get, "suite.detail.filter_downloaded")?,
             filter_bookmarks: require_key(&mut get, "suite.detail.filter_bookmarks")?,
             chapter_count_fmt: require_key(&mut get, "suite.detail.chapter_count_fmt")?,
             status_read: require_key(&mut get, "suite.detail.status_read")?,
             status_reading_fmt: require_key(&mut get, "suite.detail.status_reading_fmt")?,
             status_unread: require_key(&mut get, "suite.detail.status_unread")?,
             status_cached: require_key(&mut get, "suite.detail.status_cached")?,
-            bookmarks_empty_title: require_key(
-                &mut get,
-                "suite.reader.drawer_bookmarks_empty_title",
-            )?,
-            bookmarks_empty_desc: require_key(
-                &mut get,
-                "suite.reader.drawer_bookmarks_empty_desc",
-            )?,
+            status_downloaded: require_key(&mut get, "suite.detail.status_downloaded")?,
+            status_locked: require_key(&mut get, "suite.detail.status_locked")?,
+            empty_chapters: require_key(&mut get, "suite.detail.empty_chapters")?,
+            empty_episodes: require_key(&mut get, "suite.detail.empty_episodes")?,
+            empty_bookmarks: require_key(&mut get, "suite.detail.empty_bookmarks")?,
         })
     }
 
@@ -598,7 +658,6 @@ impl SleepStrings {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QrStrings {
     pub title: String,
-    pub heading: String,
     pub steps: String,
     pub expire_hint: String,
     pub refresh: String,
@@ -608,7 +667,6 @@ pub struct QrStrings {
 impl QrStrings {
     pub const REQUIRED_KEYS: &'static [&'static str] = &[
         "suite.qr.title",
-        "suite.qr.heading",
         "suite.qr.steps",
         "suite.qr.expire_hint",
         "suite.qr.refresh",
@@ -620,7 +678,6 @@ impl QrStrings {
     ) -> Result<Self, &'static str> {
         Ok(Self {
             title: require_key(&mut get, "suite.qr.title")?,
-            heading: require_key(&mut get, "suite.qr.heading")?,
             steps: require_key(&mut get, "suite.qr.steps")?,
             expire_hint: require_key(&mut get, "suite.qr.expire_hint")?,
             refresh: require_key(&mut get, "suite.qr.refresh")?,

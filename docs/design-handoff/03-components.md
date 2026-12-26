@@ -11,7 +11,8 @@ Common rules for every control: square corners (P4); press = whole hit area inve
 ### A1 Action button · `widgets::action_button`
 - Height = touch (56 / 48). **Fixed width set by the longest label of all its states**, not by the current label.
 - Primary: `accent_bg` fill, bold `accent_fg` text. Secondary: `paper` + 2px `ink` frame.
-- "Active" (toggled) secondary button, e.g. 加入书架 → 已在书架, inverts like a selection. Width, weight and icon slot stay the same; keep the two labels the same length.
+- Done state of a secondary button (加入书架 → 已在书架): **only the words change**. It is not inverted, because a second black block would compete with the primary button. 加入书架 is bold, 已在书架 regular; the width stays the same, so keep the two labels the same length. No icon in either.
+- While a page is in batch mode, its own action buttons (继续阅读, 已在书架, 缓存) are disabled in place, so a stray tap cannot throw the selection away.
 - Disabled: `paper`, `line` frame, `disabled` text. Pressed: inverted.
 
 ### A2 Icon button · `widgets::icon_button`
@@ -29,32 +30,32 @@ Common rules for every control: square corners (P4); press = whole hit area inve
 - Off: `paper` track, `ink` frame, `muted` knob on the **left**.
 - On: `accent_bg` track and frame, `accent_fg` knob on the **right**.
 - Disabled: `paper` track, `line` frame, `line` knob. The row title turns `disabled`.
-- Used only inside a row. The **whole row is the hit area**, label left and switch right. Never add 开/关 text. Pressed = the whole row inverted, with the text inset ≥ 20 / 16 (P16).
+- Used only inside a row. The **whole row is the hit area** (settings, shelf ⋯ menu), label left and switch right. Never add 开/关 text. Pressed = the whole row inverted, with the text inset ≥ 20 / 16 (P16).
 - Reader panels use an inline variant: label text + switch, side by side in one row (e.g. 外观 → 深色模式 [■]).
 
 ### A5 Keyword tag · `widgets::filter_chip` (restyle)
 - Height = touch, 2px `ink` frame, horizontal padding 16. Used for **search history and hot searches** only. Tap = run that search. **No selected state.**
-- List filtering does not use chips; it uses underline tabs (C2).
+- List filtering does not use chips; it uses underline tabs (B4).
 
 ### A6 Slider (continuous) · `widgets::slider` (rework)
-- Row: `−` button (touch square, bold) · track · `+` button · value (right, fixed width 48, can be text, e.g. 标准).
-- Track: 1px `line` rule; the filled part is a 4px `ink` bar. Thumb: **24 round**, `paper` fill with a 2px `ink` border, and solid `ink` while dragging. **The only round element in the system.**
+- Row: `−` button (touch square, bold) · track · `+` button · value (right, fixed width 48 / 40, can be text, e.g. 标准).
+- Track: 1px `line` rule; the filled part is a 4px `ink` bar. Thumb: **24 / 20 round**, `paper` fill with a 2px `ink` border, and solid `ink` while dragging. **The only round element in the system.**
 - Tap anywhere on the track to jump to that value; press and drag to scrub; `−` / `+` move one step.
 - Used for: 字号 (14–48, step 2), 行距 (1.2–2.4, step 0.1), 对比 (comic), and the comic chapter page scrubber.
 
 ### A7 Cell slider · new widget
-- 24 cells, cell height 24, gap 4. Lit cells are solid `ink`, unlit cells `paper` with an `ink` frame.
+- 24 cells, cell height 24 / 20, gap 4 / 3 (3 in settings). Lit cells are solid `ink`, unlit cells `paper` with a 1px `ink` frame.
 - Row layout: name · `−` · 24 cells · `+` · value (current number). The same component appears in the reader 显示 panel and in the settings 显示与刷新 group.
-- Tap a cell to set that level (1–24); drag across cells to scrub; `−` goes down to 0 (off). Range 0–24, step 1.
+- The **whole strip, at touch height, is one target**: the x position picks the level (1–24), dragging scrubs. Do not hit-test single cells, they are only 10–22px wide. `−` goes down to 0 (off). Range 0–24, step 1.
 - Used for **前光** and **色温** only. Hide the 色温 row on devices without warm LEDs. Hide both rows on devices without a frontlight.
 
 ### A8 Text input · `widgets` text field (`text_input.rs`)
 - Height = touch; placeholder `muted`.
-- Focused: 2px `ink` frame, caret, a counter (e.g. `2/30`) and a clear `×` button (56 / 48 square).
+- The frame is always 2px `ink`; the open keyboard is the focus feedback. With text: caret and a clear `×` button (56 / 48 square). No character counter.
 - **The clear slot is always reserved**, so the text area width doesn't change when text appears.
 
 ### A9 Progress bar
-- Track 8 high, 1px `line` frame, `pale` track, `ink` fill, with a label (`42%`, 已完成, 已暂停, 排队中). Used in download lists only. Never as a standalone "reading progress" row: reading progress is part of a subtitle (`沈一舟 · 39%`).
+- Track 8 high, 1px `line` frame, `pale` track, `ink` fill, with a label (`42%`, 已完成, 已暂停, 排队中). Used in download lists only. Reading progress is part of a subtitle (`沈一舟 · 40%`); its only bar is the 4px one on the detail page (05 §4).
 
 ---
 
@@ -64,7 +65,7 @@ Common rules for every control: square corners (P4); press = whole hit area inve
 32 / 28 high. `HH:MM` on the left (never seconds). Wi-Fi icon and battery icon + `82%` on the right. Text at `meta` size, **bold**; horizontal padding = page margin. Present on every page and every reader menu state. Hidden only in pure immersive reading (P23).
 
 ### B2 Page header · `widgets::page_header`
-72 / 60 high, bottom border 2px `ink`. Bold `title` single line with ellipsis. Optional left icon (back) and right icon buttons, flush with the page margin. Examples: 书架 (`search`, `more`), 设置 (`power`), ← 搜索结果.
+72 / 60 high, bottom border 2px `ink`. Bold `title` single line with ellipsis. Optional left icon (back) and at most 2 right icon buttons, flush with the page margin. When the page itself is one paged list (shelf, KPW6 settings level 2), the pager (C3) sits directly left of those buttons. Examples: 书架 (`‹ 1 / 3 ›`, `search`, `more`), 设置 (`power`), ← 书籍详情 (`more`).
 
 ### B3 Bottom nav · `widgets::bottom_nav`
 - 74 / 64 high, top border 2px `accent_bg`, **4 or 5 equal items** (icon + `meta` label).
@@ -74,33 +75,56 @@ Common rules for every control: square corners (P4); press = whole hit area inve
 
 ### B4 Tab strip / underline tabs · `widgets::tab_strip`
 - Equal-width or fixed-width text tabs, bottom border 1px `ink` (on the shelf, 1px `weak_line`). Selected = bold + 4px `accent_bg` underline. **No pressed state.**
-- Used for: shelf filters, detail/catalog filters (全部 / 未读 / 已缓存 / 书签), search scope, reader drawer (目录 / 书签).
+- Used for: shelf filters, detail filters (全部 / 未读 / 已缓存 / 书签), reader drawer (目录 / 书签).
 - Filter tabs have a **fixed width per tab**, set by the longest label (e.g. 已缓存) so bold text doesn't shift neighbours.
-- If tabs don't fit in one line (shelf), the strip ends with 「更多…」, which opens a popover list of the rest (selected = inverted row). Never scroll horizontally. When a hidden filter is selected it is swapped into the strip, so only one item ever shows as selected.
+- If tabs don't fit in one line (shelf), the strip ends with 「更多…」, which opens a **full-width drop-down panel** under the strip with **all** filters in a grid (4 / 3 columns, touch-height cells, 2px frames, selected = inverted). The panel has no title row and no close button: 更多… itself or a tap outside closes it. Never scroll horizontally. When a hidden filter is selected it is swapped into the strip, so only one item ever shows as selected.
 
 ---
 
 ## C. List kit — `C5-ListKit-KS1` / `-KPW6`
 
-Shared by detail pages, the catalog page and reader panels.
+Shared by the detail pages and the reader. There is **no separate catalog page** on either device: the full chapter list lives on the detail page, and while reading in the left drawer (06 §6).
 
-### C1 Section header / selection bar (L1)
-- Normal: title + count (目录 · 共 24 章); on the right, text buttons (排序, 选择), no frames.
-- Batch mode replaces the **whole** header row: `×` in the back slot, 「已选 N 章」 at the same size and weight as the title. On the right: 本页全选 and 删除 N as text buttons, and **缓存 N** as the only primary (filled) button.
-- With 0 selected, only 本页全选 shows. If everything selected is cached, 缓存 is hidden. If nothing selected is cached, 删除 is hidden (P17).
+### C1 Page header / selection bar (L1)
+- Normal: the page header (B2).
+- Batch mode replaces the **whole page header**: same height, same 2px rule, `×` in the back slot, 「已选 N 章 / 话」 at the same size and weight as the title. The filter toolbar and its pager stay where they are and keep the page the user was on, so the user can page and switch filters while selecting; the selection is kept.
+- While selecting, the 书签 filter tab is not offered.
+- Right side, in this order: **本页全选** · **全选** · **删除 N** (text buttons, regular weight) · **缓存 N** / 下载 N (the only primary button).
+
+| Button | Selects / does | Shown when | Text when everything it covers is selected |
+|---|---|---|---|
+| 本页全选 | every selectable row on this page | the filtered list has more than one page | 取消本页 |
+| 全选 | every selectable row under the current filter, **all pages** | always | 取消全选 |
+| 删除 N | deletes the N selected rows that are cached | N > 0 | — |
+| 缓存 N / 下载 N | queues the N selected rows that are not cached | N > 0 | — |
+
+- Selectable = not locked and not downloading. Cached rows are selectable (for 删除). 取消全选 / 取消本页 only clears the rows it covers; rows picked under another filter stay selected.
+- Fixed widths by the longest text: 本页全选 and 全选 120 / 100, 删除 and 缓存 104 / 88 inside a touch-high hit area. The last text button ends on the page margin.
 
 ### C2 List toolbar (L2)
-- Left: fixed-width underline filter tabs (width = longest, 已缓存). Right: sort text button (icon `sort` + 正序 / 倒序), same style as L1 buttons.
-- Paging never goes in the toolbar. When the 书签 filter is on, the list is not sortable, so the sort button is **hidden**. Bookmarks keep creation order.
+- Left: fixed-width underline filter tabs (width = longest, 已缓存). Right: pager (C3), then the sort text button (icon `sort` + 正序 / 倒序), whose text ends on the page / column margin.
+- When the 书签 filter is on, the list is not sortable, so the sort button is **hidden but keeps its slot**, so the pager does not move. Bookmarks keep their stored order.
 
 ### C3 Pager (L3) · replaces `widgets::page_bar`
-- `‹  n / N  ›` centered **under the last row of the list**. No frame, no bar, no top border.
-- Arrow hit areas 72×56 / 64×48. The page number is a fixed-width slot (96 / 80) with tabular digits.
-- The first/last page disables the matching arrow (disabled style, same place). With only 1 page the pager is **hidden**.
+- `‹ n / N ›` in the list's **head row**, directly left of that row's action buttons (or at the far right when there are none). No frame, no bar. **Never under the list** (P13).
+
+| Page | Head row that carries the pager | To the right of it |
+|---|---|---|
+| Shelf | Page header | 搜索 · ⋯ |
+| Detail | Filter toolbar (L2) | 正序 / 倒序 |
+| Search results | 「找到 N 本 · 来自 N 个书源」 row | nothing |
+| In-book search results | 「找到 N 处 · 已缓存的 N 章」 row | nothing |
+| Reader drawer | 目录 \| 书签 tab row | 正序 / 倒序 |
+| Font picker | ← 返回 · 选择字体 · 共 N 款 row | 导入字体 |
+| KPW6 settings level 2 (only if a group overflows) | Page header | nothing |
+
+- Arrow hit areas 56×56 / 48×48. The page number is a fixed-width slot (72 / 64) with tabular digits; the whole pager is 184 / 160 wide.
+- The first/last page disables the matching arrow (disabled style, same place). With only 1 page the pager is **hidden**; the buttons to its right do not move because they are right-aligned.
+- Swiping the list left / right turns the page (threshold 33px horizontal, mostly horizontal, ≤ 900 ms); a swipe never triggers the row or cover under it.
 - Tapping the number opens the jump list. While it is open, the number is inverted.
 
 ### C4 Jump list (L4)
-- Opens **upward** from the page number. One row per page, rows 56 / 48: left 「第 N 页」, right that page's range (e.g. 第 145–168 章). The current page row is inverted.
+- Opens **downward** from the head row, 360 / 300 wide, its right edge on the pager's right edge, 2px frame. One row per page, rows 56 / 48: left 「第 N 页」, right that page's range (e.g. 第 145–168 章). The current page row is inverted.
 - 6 / 5 rows per screen. More pages page in groups with `‹ g / G ›` at the bottom of the list (no scrolling).
 - Ranges are computed from the **actual items on that page** under the current sort (in 倒序, 第 1 页 shows the highest chapters). For bookmarks the range is a count (`N 条`).
 - Tap a row to jump and close. Tap outside to close.
@@ -111,21 +135,27 @@ Shared by detail pages, the catalog page and reader panels.
 - Bar actions with no target are **hidden**. Panel/settings controls and pager arrows use **disabled** instead. All states keep the same width.
 
 ### C6 Chapter row (L6)
-- Columns: index · title (+ sub-line) · status · trailing action.
-- Current chapter: 6px `accent_bg` bar on the left + bold title. Read: title in `secondary`. Has a bookmark: small filled bookmark after the title.
-- Trailing status column on every row: download icon / progress % / 已缓存 / lock + price (e.g. 30 币). Text right edges align with the download icon's right edge.
-- The sub-line only shows reading state (已读 / 读到 40% / 未读).
-- Batch mode: a square box replaces the index (the one allowed box, see P14). Cached rows can't be selected (disabled style).
-- Two-line rows: KS1 detail/catalog. Single-line: reader panel and KPW6.
+- One type everywhere, **always a single line**: index · title · status. Heights: detail 72 / 52, reader drawer 60 / 52.
+- Current chapter: 6px `accent_bg` bar on the left + bold title, and 「读到 60%」 (position **within the chapter**) before the status. Read: title in `secondary`. Has a bookmark: small filled bookmark after the title.
+- Status at the right edge: download icon (its own touch-size button) / progress % with a thin bar / 已缓存 / lock + price (e.g. 30 币). Its right edge sits on the page margin.
+- Batch mode: a square box replaces the index (the one allowed box, see P14): outline = not selected, solid = selected. The status stays visible as text, so the user can tell what 删除 and 缓存 will act on. Locked rows show 未解锁 and cannot be selected (disabled style); rows being downloaded cannot be selected either.
 
 ### C7 Episode cell (L7, comics)
-- The cell shows only 「第 N 话」 on one line. Free and purchased episodes are not marked. Prices appear only in the unlock dialog.
-- Top-right: lock (not unlocked) or bookmark. Bottom-right: downloaded mark. While downloading: a 4px progress bar along the bottom. Current: 6px left bar + bold. Read: `secondary` text.
+- 74 / 60 high, 2px frame. The cell shows only 「第 N 话」 on one line. Free and purchased episodes are not marked. Prices appear only in the unlock dialog.
+- **Downloaded = a small solid triangle in the bottom-right corner** (legs 18 / 14, flush with the inside of the frame, `ink`; `accent_fg` in a selected cell). No icon and no legend.
+- Top-right: lock (not unlocked; the frame turns `line`) or bookmark. While downloading: a 4px progress bar along the bottom. Current: 6px left bar + bold. Read: `secondary` text.
 - Batch: a selected cell is fully inverted; a cell that can't be selected is disabled.
 
 ### C8 Bookmark row (L8)
-- Bookmark icon · excerpt (1 line) · chapter + page (第十章 · 第 2 页) · trailing `trash` button.
-- Two-line in the catalog 书签 filter; single-line in the reader drawer.
+- Bookmark icon · excerpt (1 line) · position · trailing `trash` button. Same height as the chapter row. On the detail page the position is chapter + page (第十章 · 第 2 页); in the narrow reader drawer only the chapter.
+- **Delete with undo in place.** Tapping `trash` does not remove the row: the bookmark icon becomes an outline, icon and excerpt turn `disabled`, the position reads 「已删除」, and 「恢复」 (`caption`, `ink`, right edge on the page margin) takes the place of the trash button. The row link is off while deleted. No dialog, no toast, nothing else moves.
+- The bookmark is really dropped when the user leaves the list: another filter or drawer tab, closing the drawer, leaving the page, or entering batch mode. Paging inside the list does not drop it.
+- Everything else (the bookmark toggle in the reader top bar, the small mark in chapter rows) treats a deleted-but-restorable bookmark as gone.
+
+### C9 In-book search hit (L9)
+- One row per hit: an excerpt of **at most two lines** plus chapter and page. The keyword is **bold** and always inside those two lines; a long lead-in is cut from the front and starts with 「…」.
+- KS1: 88 high, left column 176 wide (chapter 17, page 15 `muted`), gap 24, excerpt 20 / line height 1.5. KPW6: 84 high, excerpt 17 / line height 1.4, below it 「第一章 雨季 · 第 1 页」 at 13 `muted`.
+- Tapping a row opens that page in the reader (06 §12).
 
 ---
 
@@ -165,13 +195,26 @@ No shadows, no backdrop dimming animation, 2px `accent_bg` frames, all rows/butt
 
 ### E3 Toast · `chrome::render_toast_overlay`
 - `accent_bg` box with `accent_fg` text (`caption`), auto-dismiss after **1.8 s**, not tappable.
-- Horizontally centered. Its bottom edge sits **24 px above the lowest bar or pager on screen**: bottom nav, reader bottom bar, list pager. When a reader panel is open, it sits 24 px above the panel's top edge; when the comic chapter strip is showing, above the strip. A toast never covers a control.
+- Horizontally centered. Its bottom edge sits **24 px above the bottom bar** (bottom nav, reader bottom bar). On pages without a bottom bar (detail, scan-QR) it sits 40 px above the screen edge. When a reader panel is open, it sits 24 px above the panel's top edge; when the comic progress strip is showing, above the strip. A toast never covers a control.
 
-### E4 Waiting bar · `widgets::waiting_indicator`
-- Static 2px **dashed** frame + static icon + title (正在加载目录) + detail (书海阁 · 已用 3 秒) + optional 取消 after a timeout. No animation.
+### E4 Waiting / failed box · `widgets::waiting_indicator`
+- One box, two states. **Waiting** = 2px **dashed** frame + static `refresh` icon. **Failed** = 2px **solid** frame + `warning` icon. Same size, same place, so one local refresh turns one into the other.
+- Content: icon (28 / 24) · bold title · optional `meta` line with the source name · buttons at the right (touch-high, min-width 88 / 72). Height 96 / 80 in the reader.
+- Waiting: 正在加载这一章 / 书海阁 / [取消]. No animation, no elapsed seconds (a counter would refresh the panel every second).
+- Failed: 这一章没有加载出来 / 书海阁 · 网络超时 / [换源] [**重试**]. 重试 is the primary button and always last. 换源 / 换图源 appears only when the App has sources.
+- Show the waiting box only when the wait passes about **1 s**; until then leave the previous content on screen.
+- Used in: search (正在搜索 18 个书源 / 已完成 6 个 / [取消]), in-book search, chapter and comic page loading (06 §11).
 
 ### E5 Empty state · `widgets::empty_state`
-- Icon (48 / 44, `muted`) + bold title + description (≤ 4 lines) + 1–2 actions. No illustrations. Example: 没有找到“雨夜书摊” / 换个关键词，或切换书源再试 / [切换书源] [清空关键词]. Shelf: 书架还是空的 / 搜索一本书加入书架，或导入本地 EPUB / TXT / [去搜索]. Comic: 去「发现」追一部漫画，或导入本地 CBZ / ZIP / [去发现].
+- Icon (48 / 44, stroke 1.9, `muted`) + bold `heading` title, centered. No illustrations. Add one line of text and **one** button only when there is something useful to do from here.
+
+| Where | Title | Line | Button |
+|---|---|---|---|
+| Shelf, text | 书架还是空的 | 搜索一本书加入书架，或导入本地 EPUB / TXT | **去搜索** |
+| Shelf, comic | 书架还是空的 | 去「发现」追一部漫画，或导入本地 CBZ / ZIP | **去发现** |
+| Search, in-book search | 没有找到“灯塔” | — | — (the input with its × is right above) |
+| Reader drawer, 书签 | 还没有书签 | — | **添加书签** (marks the current page) |
+| Detail list | 还没有书签 / 没有符合条件的章节 / 没有符合条件的选集 | — | — (text only, `muted`, no icon) |
 
 ---
 
@@ -179,7 +222,7 @@ No shadows, no backdrop dimming animation, 2px `accent_bg` frames, all rows/butt
 
 The settings page is a **frame + rows**. Apps declare the groups and rows (`04-app-framework.md`). The kit only provides these row types. `kindle-app-shell::settings::SettingsRow` needs to be reshaped to exactly this set.
 
-Every row: title on the left (+ at most one gray `meta` sub-line), **exactly one control on the right**. Row height 72 / 60 with a sub-line, 60 / 52 without. 1px `weak_line` separators. Do not use cards, avatars, framed buttons, dashed slots or gray info blocks in settings.
+Every row: title on the left (+ at most one gray `meta` sub-line), **exactly one control on the right**. Row height **72 / 60** for every row that can be operated, with or without a sub-line; only a read-only value without a sub-line is **60 / 52**. 1px `weak_line` separators. Do not use cards, avatars, framed buttons, dashed slots or gray info blocks in settings.
 
 | Row | Look | Behaviour |
 |---|---|---|

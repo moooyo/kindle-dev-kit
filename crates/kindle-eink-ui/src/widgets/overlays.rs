@@ -11,7 +11,7 @@ use crate::types::{
     Align, BoxStyle, Edges, GrayImageRef, ImageFit, Justify, LayoutStyle, PressStyle, Size,
     SurfaceClass, TextAlign, TextStyle,
 };
-use crate::widgets::primitives::action_button;
+use crate::widgets::primitives::{ButtonVariant, action_button, action_button_styled};
 
 /// Full-viewport centered modal event-capture backdrop blocking taps and swipes
 /// from leaking to underlying views.
@@ -404,9 +404,11 @@ pub fn toast<A>(ui: &mut Ui<'_, A>, message: &str) -> NodeId {
     )
 }
 
-/// E3 · Horizontally centered non-tappable toast positioned exactly `24px`
+/// E3 · Horizontally centered non-tappable toast positioned `24px`
 /// (`t.toast_bottom_offset`) above `lowest_obstacle_height` (bottom nav, reader
-/// bottom bar, list pager, comic chapter strip, or open reader panel).
+/// bottom bar, comic chapter strip, or open reader panel), or `40px`
+/// (`t.toast_edge_offset`) above the screen edge when `lowest_obstacle_height == 0`
+/// (`03-components.md` §E3).
 pub fn toast_overlay<A>(
     ui: &mut Ui<'_, A>,
     message: Option<&str>,
@@ -414,7 +416,11 @@ pub fn toast_overlay<A>(
 ) -> Option<NodeId> {
     let msg = message.filter(|m| !m.is_empty())?;
     let t = *ui.theme();
-    let bottom_pad = lowest_obstacle_height.saturating_add(t.toast_bottom_offset);
+    let bottom_pad = if lowest_obstacle_height == 0 {
+        t.toast_edge_offset
+    } else {
+        lowest_obstacle_height.saturating_add(t.toast_bottom_offset)
+    };
     Some(ui.vstack(
         LayoutStyle::fill()
             .with_padding(Edges::new(0, t.margin, bottom_pad, t.margin))
@@ -426,34 +432,78 @@ pub fn toast_overlay<A>(
     ))
 }
 
-/// E4 · Static, non-animated E-ink waiting bar (`2px` dashed border + static
-/// icon + title + optional detail + optional cancel button after timeout).
-pub fn waiting_indicator<A>(
+/// Visual state for E4 [`status_box`]: identical size and placement so waiting
+/// <-> failed switches in one local refresh (`03-components.md` §E4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatusBoxMode {
+    /// Static `2px` dashed `ink` frame + static `Refresh` icon (no animation, no
+    /// elapsed seconds).
+    Waiting,
+    /// `2px` solid `ink` frame + `Warning` icon.
+    Failed,
+}
+
+/// Action button inside E4 [`status_box`]. Primary button (e.g. `重试`) is
+/// placed last on the right.
+#[derive(Clone)]
+pub struct StatusBoxButton<'a, A> {
+    pub label: &'a str,
+    pub primary: bool,
+    pub action: A,
+}
+
+/// E4 · Unified static waiting / failed status box (`03-components.md` §E4,
+/// `06-reader.md` §11): `96 / 80` high (configurable), `28 / 24` static icon,
+/// bold title, optional `meta` detail line, and right-aligned touch-high
+/// buttons (min-width `88 / 72`).
+pub fn status_box<A: Clone>(
     ui: &mut Ui<'_, A>,
+    mode: StatusBoxMode,
     title: &str,
     detail: Option<&str>,
-    cancel: Option<(&str, A)>,
+    buttons: &[StatusBoxButton<'_, A>],
+    fixed_width: Option<u16>,
 ) -> NodeId {
     let t = *ui.theme();
-    ui.panel(
-        LayoutStyle::fill_width()
-            .with_padding(Edges::all(t.gap_md))
-            .with_gap(t.gap_sm),
-        BoxStyle::dashed(Some(t.palette.paper), t.palette.ink, t.control_border),
-        |ui| {
-            ui.hstack(
-                LayoutStyle::fill_width()
-                    .with_align(Align::Center)
-                    .with_justify(Justify::SpaceBetween)
-                    .with_gap(t.gap_md),
-                |ui| {
-                    ui.hstack(
-                        LayoutStyle::fill_width()
-                            .with_align(Align::Center)
-                            .with_gap(t.gap_md),
-                        |ui| {
-                            ui.icon(IconId::Refresh, t.icon_size, t.palette.ink, false);
-                            ui.vstack(LayoutStyle::fill_width().with_gap(4), |ui| {
+    let icon = match mode {
+        StatusBoxMode::Waiting => IconId::Refresh,
+        StatusBoxMode::Failed => IconId::Warning,
+    };
+    let box_style = match mode {
+        StatusBoxMode::Waiting => {
+            BoxStyle::dashed(Some(t.palette.paper), t.palette.ink, t.control_border)
+        }
+        StatusBoxMode::Failed => {
+            BoxStyle::bordered(Some(t.palette.paper), t.palette.ink, t.control_border)
+        }
+    };
+    let icon_px = if t.scribe { 28 } else { 24 };
+    let mut layout = LayoutStyle::default()
+        .with_height(Size::Fixed(t.status_box_height))
+        .with_padding(Edges::vh(0, t.inverted_text_inset));
+    layout.width = match fixed_width {
+        Some(w) => Size::Fixed(w),
+        None => Size::Flex(1),
+    };
+
+    ui.panel(layout, box_style, |ui| {
+        ui.hstack(
+            LayoutStyle::fill()
+                .with_align(Align::Center)
+                .with_justify(Justify::SpaceBetween)
+                .with_gap(t.gap_md),
+            |ui| {
+                ui.hstack(
+                    LayoutStyle::fill_width()
+                        .with_align(Align::Center)
+                        .with_gap(t.gap_md),
+                    |ui| {
+                        ui.icon(icon, icon_px, t.palette.ink, false);
+                        ui.vstack(
+                            LayoutStyle::fill_width()
+                                .with_justify(Justify::Center)
+                                .with_gap(4),
+                            |ui| {
                                 ui.text(
                                     title,
                                     TextStyle::new(t.body_size, t.palette.ink)
@@ -466,16 +516,76 @@ pub fn waiting_indicator<A>(
                                     ui.text(
                                         d,
                                         TextStyle::new(t.meta_size, t.palette.muted)
-                                            .with_max_lines(2),
+                                            .with_max_lines(1),
                                     );
                                 }
-                            });
+                            },
+                        );
+                    },
+                );
+                if !buttons.is_empty() {
+                    ui.hstack(
+                        LayoutStyle::default()
+                            .with_align(Align::Center)
+                            .with_gap(t.gap_md),
+                        |ui| {
+                            for btn in buttons {
+                                action_button_styled(
+                                    ui,
+                                    btn.label,
+                                    None,
+                                    if btn.primary {
+                                        ButtonVariant::Primary
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
+                                    true,
+                                    Some(t.status_box_button_min_width),
+                                    Some(btn.action.clone()),
+                                );
+                            }
                         },
                     );
-                    if let Some((cancel_lbl, on_cancel)) = cancel {
-                        action_button(ui, cancel_lbl, None, false, true, Some(on_cancel));
-                    }
-                },
+                }
+            },
+        );
+    })
+}
+
+/// E4 · Convenience static waiting box (`2px` dashed border + static `Refresh`
+/// icon + title + optional detail + optional cancel button).
+pub fn waiting_indicator<A: Clone>(
+    ui: &mut Ui<'_, A>,
+    title: &str,
+    detail: Option<&str>,
+    cancel: Option<(&str, A)>,
+) -> NodeId {
+    let buttons: Vec<StatusBoxButton<'_, A>> = cancel
+        .into_iter()
+        .map(|(label, action)| StatusBoxButton {
+            label,
+            primary: false,
+            action,
+        })
+        .collect();
+    status_box(ui, StatusBoxMode::Waiting, title, detail, &buttons, None)
+}
+
+/// E5 · Text-only muted empty placeholder (no icon, no button) used for empty
+/// detail chapter / episode / bookmark lists (`03-components.md` §E5).
+pub fn empty_state_text_only<A>(ui: &mut Ui<'_, A>, message: &str) -> NodeId {
+    let t = *ui.theme();
+    ui.vstack(
+        LayoutStyle::fill()
+            .with_padding(Edges::all(t.margin))
+            .with_align(Align::Center)
+            .with_justify(Justify::Center),
+        |ui| {
+            ui.text(
+                message,
+                TextStyle::new(t.body_size, t.palette.muted)
+                    .with_align(TextAlign::Center)
+                    .with_max_lines(2),
             );
         },
     )
@@ -548,9 +658,10 @@ pub fn empty_state<A>(
     empty_state_with_actions(ui, icon, title, description, cta, None)
 }
 
-/// Non-interactive sleep-cover screen (`05-pages.md` §5): full cover image (or
-/// `64px` power icon when absent) with bottom title, reading position subtitle,
-/// and App-injected wake hint.
+/// Non-interactive sleep-cover screen (`05-pages.md` §5, `KS1/KPW6-P3-Sleep`):
+/// full cover image (or `64px` power icon when absent) separated by a full-width
+/// `2px ink` horizontal rule from a two-column bottom info bar (left: bold title
+/// + subtitle left-aligned; right: `Power` icon + wake hint right-aligned).
 pub fn sleep_screen<A>(
     ui: &mut Ui<'_, A>,
     title: &str,
@@ -559,61 +670,98 @@ pub fn sleep_screen<A>(
     cover: Option<GrayImageRef>,
 ) -> NodeId {
     let t = *ui.theme();
+    let bar_h: u16 = if t.scribe { 132 } else { 104 };
     ui.panel(
-        LayoutStyle::fill()
-            .with_padding(Edges::all(t.margin))
-            .with_align(Align::Center)
-            .with_justify(Justify::SpaceBetween)
-            .with_gap(t.gap_md),
+        LayoutStyle::fill(),
         BoxStyle::solid(t.palette.paper),
         |ui| {
-            if let Some(img) = cover {
-                ui.image(img, ImageFit::Contain, LayoutStyle::fill());
-            } else {
-                ui.vstack(
-                    LayoutStyle::fill()
-                        .with_align(Align::Center)
-                        .with_justify(Justify::Center),
+            ui.vstack(LayoutStyle::fill(), |ui| {
+                // Top artwork area aligned to page margins.
+                ui.panel(
+                    LayoutStyle::fill().with_padding(Edges::all(t.margin)),
+                    BoxStyle::solid(t.palette.paper),
                     |ui| {
-                        ui.icon(IconId::Power, 64, t.palette.ink, false);
+                        if let Some(img) = cover {
+                            ui.image(img, ImageFit::Contain, LayoutStyle::fill());
+                        } else {
+                            ui.vstack(
+                                LayoutStyle::fill()
+                                    .with_align(Align::Center)
+                                    .with_justify(Justify::Center),
+                                |ui| {
+                                    ui.icon(IconId::Power, 64, t.palette.ink, false);
+                                },
+                            );
+                        }
                     },
                 );
-            }
 
-            ui.vstack(
-                LayoutStyle::fill_width()
-                    .with_align(Align::Center)
-                    .with_gap(6),
-                |ui| {
-                    ui.text(
-                        title,
-                        TextStyle::new(t.title_size, t.palette.ink)
-                            .with_bold(true)
-                            .with_align(TextAlign::Center)
-                            .with_max_lines(2),
-                    );
-                    if let Some(sub) = subtitle
-                        && !sub.is_empty()
-                    {
-                        ui.text(
-                            sub,
-                            TextStyle::new(t.body_size, t.palette.secondary)
-                                .with_align(TextAlign::Center)
-                                .with_max_lines(2),
+                // Full-width 2px horizontal rule separating cover from bottom info bar.
+                ui.panel(
+                    LayoutStyle::fill_width().with_height(Size::Fixed(t.control_border)),
+                    BoxStyle::solid(t.palette.ink),
+                    |_| {},
+                );
+
+                // Two-column bottom bar: left title + subtitle, right Power icon + wake hint.
+                ui.panel(
+                    LayoutStyle::fill_width()
+                        .with_height(Size::Fixed(bar_h))
+                        .with_padding(Edges::vh(t.gap_md, t.margin)),
+                    BoxStyle::solid(t.palette.paper),
+                    |ui| {
+                        ui.hstack(
+                            LayoutStyle::fill()
+                                .with_align(Align::Center)
+                                .with_justify(Justify::SpaceBetween)
+                                .with_gap(t.gap_md),
+                            |ui| {
+                                ui.vstack(
+                                    LayoutStyle::fill_width()
+                                        .with_justify(Justify::Center)
+                                        .with_gap(6),
+                                    |ui| {
+                                        ui.text(
+                                            title,
+                                            TextStyle::new(t.title_size, t.palette.ink)
+                                                .with_bold(true)
+                                                .with_max_lines(1),
+                                        );
+                                        if let Some(sub) = subtitle
+                                            && !sub.is_empty()
+                                        {
+                                            ui.text(
+                                                sub,
+                                                TextStyle::new(t.body_size, t.palette.secondary)
+                                                    .with_max_lines(1),
+                                            );
+                                        }
+                                    },
+                                );
+                                ui.vstack(
+                                    LayoutStyle::default()
+                                        .with_align(Align::End)
+                                        .with_justify(Justify::Center)
+                                        .with_gap(6),
+                                    |ui| {
+                                        ui.icon(IconId::Power, t.icon_size + 4, t.palette.muted, false);
+                                        if let Some(hint) = wake_hint
+                                            && !hint.is_empty()
+                                        {
+                                            ui.text(
+                                                hint,
+                                                TextStyle::new(t.meta_size, t.palette.muted)
+                                                    .with_align(TextAlign::Right)
+                                                    .with_max_lines(1),
+                                            );
+                                        }
+                                    },
+                                );
+                            },
                         );
-                    }
-                    if let Some(hint) = wake_hint
-                        && !hint.is_empty()
-                    {
-                        ui.text(
-                            hint,
-                            TextStyle::new(t.meta_size, t.palette.muted)
-                                .with_align(TextAlign::Center)
-                                .with_max_lines(1),
-                        );
-                    }
-                },
-            );
+                    },
+                );
+            });
         },
     )
 }

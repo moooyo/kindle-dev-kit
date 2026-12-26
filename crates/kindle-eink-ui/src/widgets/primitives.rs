@@ -30,10 +30,13 @@ pub enum SegmentMode {
 pub enum ButtonVariant {
     /// Solid `accent_bg` fill with bold `accent_fg` text.
     Primary,
-    /// `paper` fill with `2px ink` frame and `ink` text.
+    /// `paper` fill with `2px ink` frame and regular `ink` text.
     Secondary,
-    /// Toggled-active secondary button (`accent_bg` fill + `accent_fg` text,
-    /// preserving the same fixed width as the untoggled state per P15).
+    /// `paper` fill with `2px ink` frame and bold `ink` text (e.g. untoggled
+    /// `加入书架` before changing words to regular `已在书架`, 03 §A1).
+    SecondaryBold,
+    /// Toggled-active button (`accent_bg` fill + `accent_fg` text, preserving
+    /// fixed width per P15).
     Active,
 }
 
@@ -61,6 +64,7 @@ pub fn action_button_styled<A>(
                 true,
             ),
             ButtonVariant::Secondary => (t.palette.paper, t.palette.ink, t.palette.ink, false),
+            ButtonVariant::SecondaryBold => (t.palette.paper, t.palette.ink, t.palette.ink, true),
             ButtonVariant::Active => (
                 t.palette.accent_bg,
                 t.palette.accent_bg,
@@ -70,14 +74,22 @@ pub fn action_button_styled<A>(
         }
     };
 
+    let pad_x = if fixed_width.is_some() {
+        t.gap_sm
+    } else if t.scribe {
+        24
+    } else {
+        18
+    };
+    let min_w = if t.scribe { 96 } else { 80 };
     let mut style = LayoutStyle::default()
         .with_height(Size::Fixed(t.touch))
-        .with_padding(Edges::vh(0, t.gap_md))
+        .with_padding(Edges::vh(0, pad_x))
         .with_align(Align::Center)
         .with_justify(Justify::Center);
     style.width = match fixed_width {
         Some(w) => Size::Fixed(w.max(t.touch)),
-        None => Size::Min(t.touch),
+        None => Size::Min(min_w.max(t.touch)),
     };
 
     let id = ui.panel(
@@ -328,8 +340,8 @@ pub fn square_switch<A>(ui: &mut Ui<'_, A>, on: bool, enabled: bool) -> NodeId {
     )
 }
 
-/// A4 · Full-width switch row (settings / popover). Whole row is the hit area
-/// (`72/60` with sub-line, `60/52` single line) with horizontal inset
+/// A4 · Full-width switch row (settings / managed lists). Whole row is the hit
+/// area (`72/60` operable row height per 03 §F) with horizontal inset
 /// `>= t.inverted_text_inset` (P16).
 pub fn switch_row<A>(
     ui: &mut Ui<'_, A>,
@@ -339,14 +351,25 @@ pub fn switch_row<A>(
     enabled: bool,
     on_toggle: Option<A>,
 ) -> NodeId {
+    let pad = ui.theme().inverted_text_inset;
+    switch_row_with_padding(ui, label, sub, on, enabled, pad, pad, on_toggle)
+}
+
+/// A4 · Full-width switch row with explicit left/right padding (used in KS1
+/// Settings right pane: `28` left, `36` right, so switches end on page margin).
+#[allow(clippy::too_many_arguments)]
+pub fn switch_row_with_padding<A>(
+    ui: &mut Ui<'_, A>,
+    label: &str,
+    sub: Option<&str>,
+    on: bool,
+    enabled: bool,
+    pad_left: u16,
+    pad_right: u16,
+    on_toggle: Option<A>,
+) -> NodeId {
     let t = *ui.theme();
-    let has_sub = sub.is_some_and(|s| !s.is_empty());
-    let row_h = if has_sub {
-        t.row_two_line_height
-    } else {
-        t.row_height
-    }
-    .max(t.touch);
+    let row_h = t.row_two_line_height.max(t.touch);
     let title_color = if enabled {
         t.palette.ink
     } else {
@@ -361,7 +384,7 @@ pub fn switch_row<A>(
     let row = ui.panel(
         LayoutStyle::fill_width()
             .with_height(Size::Fixed(row_h))
-            .with_padding(Edges::vh(0, t.inverted_text_inset)),
+            .with_padding(Edges::new(0, pad_right, 0, pad_left)),
         BoxStyle::solid(t.palette.paper),
         |ui| {
             ui.hstack(
@@ -471,10 +494,9 @@ pub fn keyword_tag<A>(ui: &mut Ui<'_, A>, label: &str, on_tap: A) -> NodeId {
     id
 }
 
-/// A6 · Continuous slider with `−` / `+` buttons, a `1px line` track with `4px
-/// ink` filled bar, the system's sole `24px` round thumb (P4: `paper` fill +
-/// `2px ink` border, solid `ink` while dragging), tappable jump segments along
-/// the track, and a fixed-width (`48px`) value label on the right.
+/// A6 · Continuous slider with vector `−` / `+` step buttons, `2px` unfilled
+/// rule, `4px` filled bar, circular thumb (`24 / 20`), and right-aligned bold
+/// value slot (`48 / 40`).
 #[allow(clippy::too_many_arguments)]
 pub fn continuous_slider<A>(
     ui: &mut Ui<'_, A>,
@@ -487,15 +509,24 @@ pub fn continuous_slider<A>(
     enabled: bool,
     on_change: impl Fn(i32) -> A,
 ) -> NodeId {
-    let vw = ui.theme().slider_value_width;
+    let val_w = ui.theme().slider_value_width;
     continuous_slider_with_value_width(
-        ui, value, min, max, step, value_text, vw, false, dragging, enabled, on_change,
+        ui,
+        value,
+        min,
+        max,
+        step,
+        value_text,
+        val_w,
+        true,
+        dragging,
+        enabled,
+        on_change,
     )
 }
 
 /// Variant of [`continuous_slider`] accepting an explicit fixed value-slot width
-/// and optional bold styling (used by the comic chapter page scrubber for
-/// `"14 / 40"` without truncating in the default `48px` numeric slot).
+/// and optional bold styling (with `−`/`+` step buttons).
 #[allow(clippy::too_many_arguments)]
 pub fn continuous_slider_with_value_width<A>(
     ui: &mut Ui<'_, A>,
@@ -506,6 +537,69 @@ pub fn continuous_slider_with_value_width<A>(
     value_text: &str,
     value_width: u16,
     value_bold: bool,
+    dragging: bool,
+    enabled: bool,
+    on_change: impl Fn(i32) -> A,
+) -> NodeId {
+    continuous_slider_impl(
+        ui,
+        value,
+        min,
+        max,
+        step,
+        value_text,
+        value_width,
+        value_bold,
+        true,
+        dragging,
+        enabled,
+        on_change,
+    )
+}
+
+/// Bare continuous slider without `−`/`+` step buttons (used by the Comic
+/// reader chapter strip `‹ 上一话 · slider · 8 / 12 · 下一话 ›`, `S-*-C1-Menu`).
+#[allow(clippy::too_many_arguments)]
+pub fn continuous_slider_bare<A>(
+    ui: &mut Ui<'_, A>,
+    value: i32,
+    min: i32,
+    max: i32,
+    step: i32,
+    value_text: &str,
+    value_width: u16,
+    value_bold: bool,
+    dragging: bool,
+    enabled: bool,
+    on_change: impl Fn(i32) -> A,
+) -> NodeId {
+    continuous_slider_impl(
+        ui,
+        value,
+        min,
+        max,
+        step,
+        value_text,
+        value_width,
+        value_bold,
+        false,
+        dragging,
+        enabled,
+        on_change,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn continuous_slider_impl<A>(
+    ui: &mut Ui<'_, A>,
+    value: i32,
+    min: i32,
+    max: i32,
+    step: i32,
+    value_text: &str,
+    value_width: u16,
+    value_bold: bool,
+    show_step_buttons: bool,
     dragging: bool,
     enabled: bool,
     on_change: impl Fn(i32) -> A,
@@ -532,7 +626,9 @@ pub fn continuous_slider_with_value_width<A>(
             .with_align(Align::Center)
             .with_gap(t.gap_sm),
         |ui| {
-            slider_step_button(ui, "−", can_dec, can_dec.then(|| on_change(dec_val)));
+            if show_step_buttons {
+                slider_step_button(ui, false, can_dec, can_dec.then(|| on_change(dec_val)));
+            }
 
             // Interactive track composed of quantized tap targets + visual rule + round thumb.
             ui.zstack(
@@ -540,11 +636,11 @@ pub fn continuous_slider_with_value_width<A>(
                     .with_width(Size::Flex(1))
                     .with_height(Size::Fixed(t.touch)),
                 |ui| {
-                    // Underlying 1px rule + 4px filled bar + round thumb positioned via flex.
+                    // Underlying 2px rule + 4px filled bar + round thumb positioned via flex.
                     ui.hstack(
                         LayoutStyle::fill().with_align(Align::Center),
                         |ui| {
-                            let left_flex = (filled_slots as u16).max(0);
+                            let left_flex = filled_slots as u16;
                             let right_flex = (track_slots.saturating_sub(filled_slots)) as u16;
                             if left_flex > 0 {
                                 ui.panel(
@@ -581,8 +677,8 @@ pub fn continuous_slider_with_value_width<A>(
                                 ui.panel(
                                     LayoutStyle::default()
                                         .with_width(Size::Flex(right_flex))
-                                        .with_height(Size::Fixed(t.rule_width)),
-                                    BoxStyle::solid(t.palette.line),
+                                        .with_height(Size::Fixed(2)),
+                                    BoxStyle::solid(t.palette.muted),
                                     |_| {},
                                 );
                             }
@@ -614,7 +710,9 @@ pub fn continuous_slider_with_value_width<A>(
                 },
             );
 
-            slider_step_button(ui, "+", can_inc, can_inc.then(|| on_change(inc_val)));
+            if show_step_buttons {
+                slider_step_button(ui, true, can_inc, can_inc.then(|| on_change(inc_val)));
+            }
 
             ui.panel(
                 LayoutStyle::fixed(value_width, t.touch)
@@ -643,14 +741,24 @@ pub fn continuous_slider_with_value_width<A>(
 }
 
 /// A7 · 24-cell discrete slider (`0..=24`, step `1`) for frontlight brightness
-/// and warmth in both the reader Display panel and Settings.
-///
-/// Tap any cell `1..=24` to jump directly to that level; `−` decrements down to
-/// `0` (off), `+` increments up to `24`.
+/// and warmth in the reader Display panel (`gap = 4 / 3`).
 pub fn cell_slider<A>(
     ui: &mut Ui<'_, A>,
     level: u8,
     enabled: bool,
+    on_change: impl Fn(u8) -> A,
+) -> NodeId {
+    let gap = ui.theme().cell_slider_gap;
+    cell_slider_with_gap(ui, level, enabled, gap, on_change)
+}
+
+/// A7 · 24-cell discrete slider with explicit inter-cell gap (e.g. `3px` in
+/// Settings so KS1 slider cells widen to align with the page margin).
+pub fn cell_slider_with_gap<A>(
+    ui: &mut Ui<'_, A>,
+    level: u8,
+    enabled: bool,
+    cell_gap: u16,
     on_change: impl Fn(u8) -> A,
 ) -> NodeId {
     let t = *ui.theme();
@@ -664,11 +772,11 @@ pub fn cell_slider<A>(
         LayoutStyle::fill_width()
             .with_height(Size::Fixed(t.touch))
             .with_align(Align::Center)
-            .with_gap(t.gap_sm),
+            .with_gap(4),
         |ui| {
             slider_step_button(
                 ui,
-                "−",
+                false,
                 can_dec,
                 can_dec.then(|| on_change(clamped - 1)),
             );
@@ -678,7 +786,7 @@ pub fn cell_slider<A>(
                     .with_width(Size::Flex(1))
                     .with_height(Size::Fixed(t.touch))
                     .with_align(Align::Center)
-                    .with_gap(t.cell_slider_gap),
+                    .with_gap(cell_gap),
                 |ui| {
                     for cell_idx in 1..=count {
                         let lit = cell_idx <= clamped;
@@ -716,7 +824,7 @@ pub fn cell_slider<A>(
 
             slider_step_button(
                 ui,
-                "+",
+                true,
                 can_inc,
                 can_inc.then(|| on_change(clamped + 1)),
             );
@@ -737,6 +845,7 @@ pub fn cell_slider<A>(
                                 t.palette.disabled
                             },
                         )
+                        .with_bold(true)
                         .with_align(TextAlign::Right)
                         .with_max_lines(1),
                     );
@@ -775,25 +884,69 @@ pub fn download_progress_bar<A>(ui: &mut Ui<'_, A>, ratio: f32, label: &str) -> 
     )
 }
 
-fn slider_step_button<A>(ui: &mut Ui<'_, A>, symbol: &str, enabled: bool, action: Option<A>) {
+/// Borderless geometric vector `−` / `+` step button (drawn with crisp `2px`
+/// solid bars so it never depends on font coverage of `U+2212`).
+pub fn vector_step_button<A>(
+    ui: &mut Ui<'_, A>,
+    is_plus: bool,
+    enabled: bool,
+    action: Option<A>,
+) -> NodeId {
+    slider_step_button(ui, is_plus, enabled, action)
+}
+
+fn slider_step_button<A>(
+    ui: &mut Ui<'_, A>,
+    is_plus: bool,
+    enabled: bool,
+    action: Option<A>,
+) -> NodeId {
     let t = *ui.theme();
-    let (border, fg) = if enabled {
-        (t.palette.ink, t.palette.ink)
+    let fg = if enabled {
+        t.palette.ink
     } else {
-        (t.palette.line, t.palette.disabled)
+        t.palette.disabled
     };
+    let bar_len = if t.scribe { 16 } else { 14 };
+    let bar_thick = 2u16;
     let btn = ui.panel(
         LayoutStyle::fixed(t.touch, t.touch)
             .with_align(Align::Center)
             .with_justify(Justify::Center),
-        BoxStyle::bordered(Some(t.palette.paper), border, t.control_border)
-            .with_surface_class(SurfaceClass::Binary),
+        BoxStyle::solid(t.palette.paper).with_surface_class(SurfaceClass::Binary),
         |ui| {
-            ui.text(
-                symbol,
-                TextStyle::new(t.body_size, fg)
-                    .with_bold(true)
-                    .with_align(TextAlign::Center),
+            ui.zstack(
+                LayoutStyle::fixed(bar_len, bar_len)
+                    .with_align(Align::Center)
+                    .with_justify(Justify::Center),
+                |ui| {
+                    ui.vstack(
+                        LayoutStyle::fill()
+                            .with_align(Align::Center)
+                            .with_justify(Justify::Center),
+                        |ui| {
+                            ui.panel(
+                                LayoutStyle::fixed(bar_len, bar_thick),
+                                BoxStyle::solid(fg),
+                                |_| {},
+                            );
+                        },
+                    );
+                    if is_plus {
+                        ui.hstack(
+                            LayoutStyle::fill()
+                                .with_align(Align::Center)
+                                .with_justify(Justify::Center),
+                            |ui| {
+                                ui.panel(
+                                    LayoutStyle::fixed(bar_thick, bar_len),
+                                    BoxStyle::solid(fg),
+                                    |_| {},
+                                );
+                            },
+                        );
+                    }
+                },
             );
         },
     );
@@ -802,4 +955,5 @@ fn slider_step_button<A>(ui: &mut Ui<'_, A>, symbol: &str, enabled: bool, action
     {
         ui.on_touch(btn, act, PressStyle::InvertBinary);
     }
+    btn
 }

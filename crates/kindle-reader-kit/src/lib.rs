@@ -22,9 +22,9 @@ pub mod view;
 pub use control::{
     BookmarkEntry, ChineseScript, ComicControlState, ComicDirection, ComicLayoutMode,
     ControlProfile, DisplaySettings, PanelActionButton, PanelRow, READER_FULL_REFRESH_INTERVALS,
-    ReaderAction, ReaderAppConfig, ReaderAppTab, ReaderControlPanel, ReaderDrawerState,
-    ReaderDrawerTab, ReaderFontEntry, ReaderFontSource, ReaderMode, ReaderPanelTab, TextAlignment,
-    TextControlState, TextOrientation, TocItem,
+    ReaderAction, ReaderAppConfig, ReaderAppTab, ReaderContentStatus, ReaderControlPanel,
+    ReaderDrawerState, ReaderDrawerTab, ReaderFontEntry, ReaderFontSource, ReaderMode,
+    ReaderPanelTab, TextAlignment, TextControlState, TextOrientation, TocItem,
 };
 pub use controller::{
     DisplaySettingsDelta, InkAnchor, NavigationRequest, ReaderController, ReaderEventResult,
@@ -146,6 +146,8 @@ mod tests {
         status: SystemStatusSnapshot,
         fonts: Vec<ReaderFontEntry>,
         strings: ReaderStrings,
+        content_status: ReaderContentStatus,
+        search_highlight: Option<String>,
     }
 
     impl EinkApp for ReaderHarness {
@@ -162,6 +164,8 @@ mod tests {
                 author: Some("沈一舟"),
                 discovered_fonts: &self.fonts,
                 toast_msg: Some("已缓存后续 10 章"),
+                content_status: self.content_status.clone(),
+                search_highlight: self.search_highlight.as_deref(),
             };
             render_reader_view(
                 ui,
@@ -192,6 +196,7 @@ mod tests {
         let weread = ReaderAppConfig {
             search: true,
             script: false,
+            source_label: None,
             tabs: vec![ReaderAppTab {
                 id: "thoughts".to_owned(),
                 label: "想法".to_owned(),
@@ -225,6 +230,7 @@ mod tests {
         let aidoku = ReaderAppConfig {
             search: false,
             script: false,
+            source_label: Some("换图源".to_owned()),
             tabs: vec![
                 ReaderAppTab {
                     id: "download".to_owned(),
@@ -294,6 +300,7 @@ mod tests {
                 text_ctrl.panel.app_config = ReaderAppConfig {
                     search: true,
                     script: true,
+                    source_label: Some("换源".to_owned()),
                     tabs: vec![ReaderAppTab {
                         id: "source".to_owned(),
                         label: "书源".to_owned(),
@@ -346,6 +353,8 @@ mod tests {
                         status: sample_status(),
                         fonts: fonts.clone(),
                         strings: strings.clone(),
+                        content_status: ReaderContentStatus::Ready,
+                        search_highlight: Some("旧书".to_owned()),
                     },
                     backend,
                     theme,
@@ -361,7 +370,22 @@ mod tests {
                     rt.backend().assert_min_touch_targets(rt.arena());
                 }
 
-                // Comic states: Immersive, Menu+ChapterStrip, Scrub->Return, Display(Fast), Comic(Strip), AppTab, Lightbox.
+                // Also verify R14/R15 loading and failure status boxes + C8 bookmark undo.
+                rt.app_mut().controller.set_chrome_visible(false);
+                rt.app_mut().content_status = ReaderContentStatus::Loading {
+                    detail: Some("书海阁".to_owned()),
+                    cancellable: true,
+                };
+                let _ = rt.render_frame(RefreshIntent::UiNormal).unwrap();
+                rt.backend().assert_min_touch_targets(rt.arena());
+
+                rt.app_mut().content_status = ReaderContentStatus::Failed {
+                    detail: Some("书海阁 · 网络超时".to_owned()),
+                };
+                let _ = rt.render_frame(RefreshIntent::UiNormal).unwrap();
+                rt.backend().assert_min_touch_targets(rt.arena());
+
+                // Comic states: Immersive, Menu+ChapterStrip, Scrub->Return, Display(Fast), Comic(Strip), AppTab, Lightbox, C9/C10.
                 let mut comic_ctrl = ReaderController::new(
                     "comic-1",
                     "归航日志",
@@ -373,6 +397,7 @@ mod tests {
                 comic_ctrl.panel.app_config = ReaderAppConfig {
                     search: false,
                     script: false,
+                    source_label: Some("换图源".to_owned()),
                     tabs: vec![ReaderAppTab {
                         id: "download".to_owned(),
                         label: "下载".to_owned(),
@@ -418,6 +443,8 @@ mod tests {
                         status: sample_status(),
                         fonts: fonts.clone(),
                         strings: strings.clone(),
+                        content_status: ReaderContentStatus::Ready,
+                        search_highlight: None,
                     },
                     backend2,
                     theme,
@@ -432,6 +459,17 @@ mod tests {
                     let _ = rt2.render_frame(RefreshIntent::UiNormal).unwrap();
                     rt2.backend().assert_min_touch_targets(rt2.arena());
                 }
+
+                rt2.app_mut().controller.apply_action(
+                    ReaderAction::CloseLightbox,
+                    None,
+                    Instant::now(),
+                );
+                rt2.app_mut().content_status = ReaderContentStatus::Failed {
+                    detail: Some("MangaDex · 网络超时".to_owned()),
+                };
+                let _ = rt2.render_frame(RefreshIntent::UiNormal).unwrap();
+                rt2.backend().assert_min_touch_targets(rt2.arena());
             }
         }
     }

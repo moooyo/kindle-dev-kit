@@ -1,26 +1,32 @@
-//! Shared Bookshelf frame page (`05-pages.md` §1 & `04-app-framework.md`).
+//! Shared Bookshelf frame page (`05-pages.md` §1 & `04-app-framework.md`,
+//! 2026-12-25 handoff).
 //!
-//! - Cover grid only (no grid/list toggle): **KS1 `5 x 3` = 15/page**,
-//!   **KPW6 `3 x 2` = 6/page**, covers `150 x 200` on both devices.
-//! - Single-line underline filter strip with automatic `更多…` overflow popover
-//!   (hidden when 0 filters).
-//! - Three-section `⋯` popover menu (Sort / Display switches / App Manage).
-//! - Tap cover -> open reader directly; long-press cover -> open detail (D3=A).
-//! - Borderless in-list pager (`‹ n / N ›`) + upward jump list under the grid.
+//! - Cover grid only (no grid/list toggle): **KS1 `5 x 3` = 15/page (`154 x 206`)**,
+//!   **KPW6 `3 x 2` = 6/page (`172 x 228`, P8 even-pixel aligned)**; first and
+//!   last columns sit flush on page margins; rows spread evenly over the full
+//!   height down to the bottom nav with top-aligned fixed row heights (`285 / 295`).
+//! - Pager (`‹ n / N ›`) sits in the **page header** left of `Search` & `More`
+//!   (never below the grid, P13); jump list opens **downward** right-aligned to
+//!   the pager.
+//! - Single-line underline filter strip (`64 / 52`) with `更多…` opening a
+//!   full-width `4 / 3`-column drop-down filter panel (no title row, no close
+//!   button).
+//! - Three-section `⋯` popover menu (`排序方式` / `显示` [`阅读进度`, `角标`] /
+//!   App `管理`, `60 / 52` rows, `1px ink` dividers).
 
 use kindle_eink_ui::arena::Ui;
 use kindle_eink_ui::icons::IconId;
 use kindle_eink_ui::theme::ThemeMetrics;
-use kindle_eink_ui::types::{Align, BoxStyle, Edges, GrayImageRef, Justify, LayoutStyle, Size, TextStyle};
+use kindle_eink_ui::types::{
+    Align, BoxStyle, Edges, GrayImageRef, Justify, LayoutStyle, Size, TextStyle,
+};
 use kindle_eink_ui::widgets::{
-    HeaderAction, JumpPageEntry, PopoverItem, cover_card, filter_tab_strip, jump_list,
-    modal_backdrop, pager, popover_menu, square_switch,
+    HeaderAction, HeaderPager, JumpPageEntry, PopoverItem, cover_card, filter_dropdown_panel,
+    filter_tab_strip_with_height, jump_list_overlay, modal_backdrop, square_switch,
 };
 use kindle_hw::status::SystemStatusSnapshot;
 
-use crate::chrome::{
-    ShellHeader, ShellNavTab, render_empty_block, render_shell_frame,
-};
+use crate::chrome::{ShellHeader, ShellNavTab, render_empty_block, render_shell_frame};
 use crate::frame::AppKind;
 use crate::i18n::ShellStrings;
 
@@ -49,21 +55,23 @@ pub enum ShelfSort {
 #[derive(Clone)]
 pub struct ShelfCardItem<'a, A> {
     pub title: &'a str,
-    /// Full subtitle including progress (e.g. `"沈一舟 · 39%"`).
+    /// Full subtitle including progress (e.g. `"沈一舟 · 40%"`, `"哔哩漫画 · 23/42 话"`).
     pub subtitle_with_progress: Option<&'a str>,
     /// Subtitle without progress (used when `show_progress == false`).
     pub subtitle_plain: Option<&'a str>,
     /// At most one top-right square badge (hidden when `show_badge == false`).
     pub badge: Option<&'a str>,
     pub cover: Option<GrayImageRef>,
-    /// Tap opens the reader directly (D3=A).
+    /// Tap action (default: open detail page; when `tap_cover_open_reader` is
+    /// enabled in Settings, host app routes tap to reader).
     pub on_tap: A,
-    /// Optional long-press opens book/comic detail (D3=A).
+    /// Optional long-press action.
     pub on_long_press: Option<A>,
 }
 
-/// Render a responsive monochrome cover grid (`150x200` covers, column gap
-/// `24 / 20`, zero list toggle).
+/// Render a responsive monochrome cover grid (`154x206` KS1 / `172x228` KPW6)
+/// flush with the left and right page margins (`col_gap = 22 / 40`), with
+/// top-aligned fixed row heights spread evenly over the content area.
 pub fn render_cover_grid<A: Clone>(
     ui: &mut Ui<'_, A>,
     cols: u16,
@@ -71,47 +79,49 @@ pub fn render_cover_grid<A: Clone>(
     show_progress: bool,
     show_badge: bool,
 ) {
+    render_cover_grid_with_row_gap(ui, cols, items, show_progress, show_badge, None);
+}
+
+fn render_cover_grid_with_row_gap<A: Clone>(
+    ui: &mut Ui<'_, A>,
+    cols: u16,
+    items: &[ShelfCardItem<'_, A>],
+    show_progress: bool,
+    show_badge: bool,
+    explicit_row_gap: Option<u16>,
+) {
     let t = *ui.theme();
     let cols = cols.max(1);
-    let (col_gap, side_pad_l, side_pad_r) = if t.scribe && cols == 5 {
-        // 858 avail: 2 + 5*150 + 4*26 + 2 = 858 -> covers at x = 38, 214, 390, 566, 742 (all even, P8).
-        (26u16, 2u16, 2u16)
+    let col_gap = if t.scribe && cols == 5 {
+        // 858 avail: 5*154 + 4*22 = 858 -> covers at x = 36, 212, 388, 564, 740 (all even, P8).
+        22u16
     } else if !t.scribe && cols == 3 {
-        // 596 avail: 18 + 3*150 + 2*54 + 20 = 596 -> covers at x = 38, 242, 446 (all even, P8).
-        (54u16, 18u16, 20u16)
+        // 596 avail: 3*172 + 2*40 = 596 -> covers at x = 20, 232, 444 (all even, P8).
+        40u16
     } else {
-        (if t.scribe { 24 } else { 20 }, 0, 0)
+        t.gap_md
     };
-    ui.grid_with_gaps(
-        cols,
-        t.gap_md,
-        col_gap,
-        LayoutStyle::fill_width().with_padding(Edges::new(0, side_pad_r, 0, side_pad_l)),
-        |ui| {
-            for item in items {
-                let subtitle = if show_progress {
-                    item.subtitle_with_progress.or(item.subtitle_plain)
-                } else {
-                    item.subtitle_plain
-                };
-                let badge = if show_badge { item.badge } else { None };
-                ui.vstack(
-                    LayoutStyle::fill_width().with_align(Align::Center),
-                    |ui| {
-                        cover_card(
-                            ui,
-                            item.title,
-                            subtitle,
-                            item.cover.clone(),
-                            badge,
-                            item.on_tap.clone(),
-                            item.on_long_press.clone(),
-                        );
-                    },
-                );
-            }
-        },
-    );
+    let row_gap = explicit_row_gap.unwrap_or(t.gap_md);
+
+    ui.grid_with_gaps(cols, row_gap, col_gap, LayoutStyle::fill_width(), |ui| {
+        for item in items {
+            let subtitle = if show_progress {
+                item.subtitle_with_progress.or(item.subtitle_plain)
+            } else {
+                item.subtitle_plain
+            };
+            let badge = if show_badge { item.badge } else { None };
+            cover_card(
+                ui,
+                item.title,
+                subtitle,
+                item.cover.clone(),
+                badge,
+                item.on_tap.clone(),
+                item.on_long_press.clone(),
+            );
+        }
+    });
 }
 
 /// Model for the three-section Shelf `⋯` menu popover (`04-app-framework.md`).
@@ -122,21 +132,24 @@ pub struct ShelfMoreMenuModel<'a, A> {
     pub on_toggle_progress: A,
     pub show_badge: bool,
     pub on_toggle_badge: A,
-    /// App-provided items under the "管理" section.
+    /// App-provided items under the "管理" section (import / refresh; no batch
+    /// shelf management).
     pub manage_actions: &'a [PopoverItem<'a, A>],
     pub on_dismiss: A,
 }
 
 /// Render the three-section Shelf `⋯` popover anchored beneath the top-right
-/// `More` button (`360 / 300`, 1px `ink` dividers between Sort / Display /
-/// Manage).
+/// `More` button (`360 / 300`, `60 / 52` rows, `1px ink` dividers between Sort /
+/// Display / Manage).
 pub fn render_shelf_more_menu<A: Clone>(
     ui: &mut Ui<'_, A>,
     model: &ShelfMoreMenuModel<'_, A>,
     strings: &ShellStrings,
 ) {
     let t = *ui.theme();
-    let top = t.status_height + t.header_height;
+    // Overlap the header bottom border by `popup_border` so no white seam splits
+    // the active inverted `⋯` button from the popover frame (`S-*-F2-ShelfMenu`).
+    let top = (t.status_height + t.header_height).saturating_sub(t.popup_border);
     let sort_items = [
         PopoverItem::new(
             &strings.shelf.sort_recent,
@@ -182,7 +195,7 @@ pub fn render_shelf_more_menu<A: Clone>(
                                 popover_item_row(ui, item);
                             }
 
-                            // 2. Display section (two square-switch rows).
+                            // 2. Display section (1px ink rule + two 60/52 switch rows).
                             ui.panel(
                                 LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
                                 BoxStyle::solid(t.palette.ink),
@@ -215,6 +228,7 @@ pub fn render_shelf_more_menu<A: Clone>(
                                     popover_item_row(ui, item);
                                 }
                             }
+                            ui.spacer(Size::Fixed(1), Size::Fixed(if t.scribe { 8 } else { 4 }));
                         });
                     },
                 );
@@ -256,8 +270,14 @@ fn popover_switch_row<A: Clone>(ui: &mut Ui<'_, A>, label: &str, on: bool, on_to
 
 fn popover_section_label<A>(ui: &mut Ui<'_, A>, label: &str) {
     let t = *ui.theme();
+    let (pad_top, pad_bot) = if t.scribe { (14, 6) } else { (10, 4) };
     ui.panel(
-        LayoutStyle::fill_width().with_padding(Edges::vh(t.gap_sm, t.inverted_text_inset)),
+        LayoutStyle::fill_width().with_padding(Edges::new(
+            pad_top,
+            t.inverted_text_inset,
+            pad_bot,
+            t.inverted_text_inset,
+        )),
         BoxStyle::solid(t.palette.paper),
         |ui| {
             ui.text(
@@ -363,18 +383,34 @@ pub struct ShelfPageModel<'a, A> {
 }
 
 /// Render the canonical Kindle Suite Bookshelf page (`KS1-P1-Shelf` /
-/// `KPW6-P1-Shelf`).
+/// `KPW6-P1-Shelf`, 2026-12-25 handoff).
 pub fn render_shelf_page<A: Clone>(
     ui: &mut Ui<'_, A>,
     model: &ShelfPageModel<'_, A>,
     strings: &ShellStrings,
 ) {
     let t = *ui.theme();
-    let (cols, _) = shelf_grid_dims(&t);
+    let (cols, max_rows) = shelf_grid_dims(&t);
     let more_open = model.more_menu.is_some();
+    // Hide the filter strip on empty bookshelf (`S-*-F5-ShelfEmpty`).
+    let show_filters = !model.filters.is_empty() && !model.cards.is_empty();
+    let filter_h = if show_filters {
+        t.shelf_filter_strip_height
+    } else {
+        0
+    };
+
     let header = ShellHeader {
         title: &strings.shelf.title,
         left: None,
+        pager: (!model.cards.is_empty() && model.total_pages > 1).then(|| HeaderPager {
+            current_page: model.current_page,
+            total_pages: model.total_pages,
+            jump_open: model.jump_open,
+            on_prev: model.on_prev_page.clone(),
+            on_open_jump: model.on_toggle_jump.clone(),
+            on_next: model.on_next_page.clone(),
+        }),
         right: vec![
             HeaderAction::Icon {
                 icon: IconId::Search,
@@ -391,7 +427,22 @@ pub fn render_shelf_page<A: Clone>(
         ],
     };
 
-    let mut overflow_items: Vec<PopoverItem<'_, A>> = Vec::new();
+    // Spread shelf rows evenly over the full grid area between filter strip and bottom nav.
+    let grid_avail_h = (t.logical_height as u16)
+        .saturating_sub(t.status_height)
+        .saturating_sub(t.header_height)
+        .saturating_sub(filter_h)
+        .saturating_sub(t.bottom_nav_height)
+        .saturating_sub(t.shelf_grid_pad_top)
+        .saturating_sub(t.shelf_grid_pad_bottom);
+    let rows_total_h = t.shelf_row_height.saturating_mul(max_rows as u16);
+    let row_gap = if max_rows > 1 {
+        grid_avail_h.saturating_sub(rows_total_h) / ((max_rows - 1) as u16)
+    } else {
+        0
+    };
+
+    let mut has_overflow = false;
 
     ui.zstack(LayoutStyle::fill(), |ui| {
         render_shell_frame(
@@ -402,31 +453,24 @@ pub fn render_shelf_page<A: Clone>(
             model.toast_msg,
             |ui| {
                 // Optional single-line underline filter strip (hidden when 0 filters).
-                if !model.filters.is_empty() {
+                if show_filters {
                     let avail_w = (t.logical_width as u16).saturating_sub(t.margin * 2);
                     ui.panel(
                         LayoutStyle::fill_width().with_padding(Edges::vh(0, t.margin)),
                         BoxStyle::solid(t.palette.paper),
                         |ui| {
-                            let (_, plan) = filter_tab_strip(
+                            let (_, plan) = filter_tab_strip_with_height(
                                 ui,
                                 model.filters,
                                 model.active_filter,
                                 avail_w,
+                                t.shelf_filter_strip_height,
                                 true,
                                 &strings.ui.list.more_overflow,
                                 model.filter_overflow_open,
                                 model.on_toggle_filter_overflow.clone(),
                             );
-                            for idx in plan.overflow_indices {
-                                overflow_items.push(
-                                    PopoverItem::new(
-                                        model.filters[idx].0,
-                                        model.filters[idx].1.clone(),
-                                    )
-                                    .with_selected(idx == model.active_filter),
-                                );
-                            }
+                            has_overflow = !plan.overflow_indices.is_empty();
                         },
                     );
                 }
@@ -450,27 +494,22 @@ pub fn render_shelf_page<A: Clone>(
                         model.on_empty_cta.clone().map(|a| (cta_lbl, a)),
                     );
                 } else {
+                    // Grid owns the entire height down to the bottom nav (P13).
                     ui.vstack(
-                        LayoutStyle::fill()
-                            .with_padding(Edges::vh(t.gap_md, t.margin))
-                            .with_justify(Justify::SpaceBetween)
-                            .with_gap(t.gap_md),
+                        LayoutStyle::fill().with_padding(Edges::new(
+                            t.shelf_grid_pad_top,
+                            t.margin,
+                            t.shelf_grid_pad_bottom,
+                            t.margin,
+                        )),
                         |ui| {
-                            render_cover_grid(
+                            render_cover_grid_with_row_gap(
                                 ui,
                                 cols,
                                 model.cards,
                                 model.show_progress,
                                 model.show_badge,
-                            );
-                            pager(
-                                ui,
-                                model.current_page,
-                                model.total_pages,
-                                model.jump_open,
-                                model.on_prev_page.clone(),
-                                model.on_toggle_jump.clone(),
-                                model.on_next_page.clone(),
+                                Some(row_gap),
                             );
                         },
                     );
@@ -478,47 +517,47 @@ pub fn render_shelf_page<A: Clone>(
             },
         );
 
-        // Filter `更多…` overflow popover.
-        if model.filter_overflow_open && !overflow_items.is_empty() {
-            let top = t.status_height + t.header_height + t.tab_strip_height;
+        // Full-width drop-down filter panel (`03 §B4`, `S-*-F3-ShelfChips`):
+        // align its top border directly onto the filter strip's bottom rule so
+        // no white seam appears between the strip and the dropdown.
+        if model.filter_overflow_open && has_overflow && !model.filters.is_empty() {
+            let top = (t.status_height + t.header_height + t.shelf_filter_strip_height)
+                .saturating_sub(t.popup_border);
             modal_backdrop(ui, model.on_toggle_filter_overflow.clone(), |ui| {
                 ui.vstack(
                     LayoutStyle::fill()
-                        .with_padding(Edges::new(top, t.margin, 0, t.margin))
-                        .with_align(Align::End)
+                        .with_padding(Edges::new(top, 0, 0, 0))
                         .with_justify(Justify::Start),
                     |ui| {
-                        popover_menu(ui, None, &overflow_items);
+                        filter_dropdown_panel(ui, model.filters, model.active_filter);
                     },
                 );
             });
         }
 
-        // Upward jump list above pager.
+        // Downward jump list aligned to the header pager's right edge (`03 §C4`).
         if model.jump_open && !model.jump_entries.is_empty() {
-            let bottom_pad = t.bottom_nav_height + t.touch + t.gap_md;
-            modal_backdrop(ui, model.on_toggle_jump.clone(), |ui| {
-                ui.vstack(
-                    LayoutStyle::fill()
-                        .with_padding(Edges::new(0, t.margin, bottom_pad, t.margin))
-                        .with_align(Align::Center)
-                        .with_justify(Justify::End),
-                    |ui| {
-                        jump_list(
-                            ui,
-                            model.jump_entries,
-                            model.current_page,
-                            model.jump_group_page,
-                            model.on_jump_prev_group.clone(),
-                            model.on_jump_next_group.clone(),
-                            &strings.ui.list,
-                        );
-                    },
-                );
-            });
+            let anchor_top = t.status_height + t.header_height;
+            // Right of pager: margin + Search(touch) + gap(6) + More(touch) + gap(6).
+            let right_inset = t
+                .margin
+                .saturating_add(t.touch.saturating_mul(2))
+                .saturating_add(12);
+            jump_list_overlay(
+                ui,
+                anchor_top,
+                right_inset,
+                model.jump_entries,
+                model.current_page,
+                model.jump_group_page,
+                model.on_jump_prev_group.clone(),
+                model.on_jump_next_group.clone(),
+                model.on_toggle_jump.clone(),
+                &strings.ui.list,
+            );
         }
 
-        // Three-section `⋯` popover menu.
+        // Three-section `⋯` menu popover.
         if let Some(menu) = &model.more_menu {
             render_shelf_more_menu(ui, menu, strings);
         }

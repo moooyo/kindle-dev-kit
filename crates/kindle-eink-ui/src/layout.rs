@@ -483,6 +483,7 @@ fn measure_node<A>(
         }
         NodeKind::TextPage { .. } => (inner_w + pad_h, inner_h + pad_v),
         NodeKind::ProgressBar { .. } => (inner_w + pad_h, 8 + pad_v),
+        NodeKind::CornerTriangle { .. } => (pad_h, pad_v),
         NodeKind::Spacer => (pad_h, pad_v),
     };
 

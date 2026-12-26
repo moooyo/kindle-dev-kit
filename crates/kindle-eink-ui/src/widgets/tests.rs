@@ -164,7 +164,17 @@ fn state_toggles_never_change_widget_width_p15_on_both_profiles() {
         for (cur, open) in [(1, false), (2, false), (2, true), (3, false)] {
             let mut node = None;
             let (arena, theme, _) = build_and_layout(profile, false, |ui| {
-                node = Some(pager(ui, cur, 3, open, Some(1u8), Some(2u8), Some(3u8)));
+                node = Some(pager(
+                    ui,
+                    &PagerModel {
+                        current_page: cur,
+                        total_pages: 3,
+                        jump_open: open,
+                        on_prev: Some(1u8),
+                        on_open_jump: Some(2u8),
+                        on_next: Some(3u8),
+                    },
+                ));
             });
             assert_touch_floor(&arena, &theme);
             pager_widths.push(arena.rect(node.unwrap()).w);
@@ -218,7 +228,17 @@ fn nav_and_tab_strips_have_no_pressed_state_p18_and_overflow_swaps_active_filter
 fn pager_hides_on_single_page_and_jump_list_paginates_groups() {
     let strings = UiStrings::zh_cn_test_fixture();
     let (arena_single, _, _) = build_and_layout(DeviceProfile::Scribe, false, |ui| {
-        pager(ui, 1, 1, false, Some(1u8), Some(2u8), Some(3u8));
+        pager(
+            ui,
+            &PagerModel {
+                current_page: 1,
+                total_pages: 1,
+                jump_open: false,
+                on_prev: Some(1u8),
+                on_open_jump: Some(2u8),
+                on_next: Some(3u8),
+            },
+        );
     });
     assert!(arena_single.hit_boxes.is_empty(), "single-page pager must be hidden");
 
@@ -243,18 +263,23 @@ fn pager_hides_on_single_page_and_jump_list_paginates_groups() {
 }
 
 #[test]
-fn selection_bar_hides_empty_targets_p17() {
+fn selection_bar_hides_empty_targets_and_single_page_select_p17() {
     let strings = UiStrings::zh_cn_test_fixture();
-    // 0 selected: only Close + SelectPageAll (2 buttons).
+    // 1 page, 0 selected: Close + SelectAll only (`本页全选` hidden with 1 page, 2 buttons).
     let (a0, t0, _) = build_and_layout(DeviceProfile::Scribe, false, |ui| {
         selection_bar(
             ui,
             &SelectionBarModel {
                 selected_count: 0,
+                is_comic: false,
+                total_pages: 1,
+                all_on_page_selected: false,
+                all_in_filter_selected: false,
                 cacheable_count: 0,
                 deletable_count: 0,
                 on_close: 1u8,
                 on_select_page_all: 2,
+                on_select_all: 5,
                 on_delete: Some(3),
                 on_cache: Some(4),
             },
@@ -264,23 +289,129 @@ fn selection_bar_hides_empty_targets_p17() {
     assert_touch_floor(&a0, &t0);
     assert_eq!(a0.hit_boxes.len(), 2);
 
-    // 2 selected, all cached (cacheable=0, deletable=2): Close + SelectAll + Delete (3).
+    // 3 pages, 2 selected, all cached (cacheable=0, deletable=2):
+    // Close + SelectPageAll + SelectAll + Delete = 4 buttons.
     let (a1, _, _) = build_and_layout(DeviceProfile::Scribe, false, |ui| {
         selection_bar(
             ui,
             &SelectionBarModel {
                 selected_count: 2,
+                is_comic: false,
+                total_pages: 3,
+                all_on_page_selected: false,
+                all_in_filter_selected: false,
                 cacheable_count: 0,
                 deletable_count: 2,
                 on_close: 1u8,
                 on_select_page_all: 2,
+                on_select_all: 5,
                 on_delete: Some(3),
                 on_cache: Some(4),
             },
             &strings.list,
         );
     });
-    assert_eq!(a1.hit_boxes.len(), 3);
+    assert_eq!(a1.hit_boxes.len(), 4);
+}
+
+#[test]
+fn status_box_waiting_and_failed_share_identical_geometry_and_new_widgets_render() {
+    let strings = UiStrings::zh_cn_test_fixture();
+    for profile in [DeviceProfile::Scribe, DeviceProfile::Paperwhite6] {
+        let mut wait_node = None;
+        let (wa, wt, _) = build_and_layout(profile, false, |ui| {
+            wait_node = Some(status_box(
+                ui,
+                StatusBoxMode::Waiting,
+                "正在加载这一章",
+                Some("书海阁"),
+                &[StatusBoxButton {
+                    label: "取消",
+                    primary: false,
+                    action: 1u8,
+                }],
+                Some(wt_width(profile)),
+            ));
+        });
+        assert_touch_floor(&wa, &wt);
+
+        let mut fail_node = None;
+        let (fa, ft, _) = build_and_layout(profile, false, |ui| {
+            fail_node = Some(status_box(
+                ui,
+                StatusBoxMode::Failed,
+                "这一章没有加载出来",
+                Some("书海阁 · 网络超时"),
+                &[
+                    StatusBoxButton {
+                        label: "换源",
+                        primary: false,
+                        action: 2u8,
+                    },
+                    StatusBoxButton {
+                        label: "重试",
+                        primary: true,
+                        action: 3u8,
+                    },
+                ],
+                Some(wt_width(profile)),
+            ));
+        });
+        assert_touch_floor(&fa, &ft);
+        assert_eq!(wa.rect(wait_node.unwrap()), fa.rect(fail_node.unwrap()));
+
+        // Verify bookmark undo row, episode downloaded corner triangle, and book search hit row.
+        let (ba, bt, buf) = build_and_layout(profile, false, |ui| {
+            ui.vstack(LayoutStyle::fill(), |ui| {
+                bookmark_row_with_undo(
+                    ui,
+                    &BookmarkRowModel {
+                        excerpt: "城西那片老街区早就该拆了",
+                        location_meta: "第九章 · 第 1 页",
+                        deleted: true,
+                        row_height: None,
+                        on_jump: Some(1u8),
+                        on_delete: Some(2u8),
+                        on_restore: Some(3u8),
+                    },
+                    &strings.list,
+                );
+                episode_cell(
+                    ui,
+                    &EpisodeCellModel {
+                        label: "第 1 话",
+                        is_current: true,
+                        is_read: false,
+                        is_locked: false,
+                        has_bookmark: false,
+                        is_downloaded: true,
+                        download_progress: None,
+                        batch_selected: false,
+                        enabled: true,
+                        on_tap: Some(4u8),
+                    },
+                );
+                book_search_hit_row(
+                    ui,
+                    &BookSearchHitRowModel {
+                        chapter: "第一章 雨季",
+                        page_label: "第 1 页",
+                        prefix: "雨季来得比往年都早。",
+                        matched: "外祖父",
+                        suffix: "把店里的旧书一摞摞垫高。",
+                        on_tap: 5u8,
+                    },
+                );
+                filter_dropdown_panel(ui, &[("全部", 6u8), ("在读", 7u8), ("未读", 8u8)], 0);
+            });
+        });
+        assert_touch_floor(&ba, &bt);
+        assert!(buf.iter().any(|&px| px != bt.palette.paper.luma()));
+    }
+}
+
+fn wt_width(profile: DeviceProfile) -> u16 {
+    ThemeMetrics::for_profile(profile, false).status_box_comic_width
 }
 
 #[test]

@@ -64,6 +64,10 @@ pub enum PaintCmd {
         ink_luma: u8,
         paper_luma: u8,
     },
+    FillCornerTriangle {
+        rect: RectI32,
+        color: Gray,
+    },
 }
 
 /// Paint command bundled with its physical bounding rect, clip rect, and E-ink
@@ -538,6 +542,18 @@ fn emit_node<A>(
                     class: bcolor.surface_class(),
                 });
             }
+        }
+        NodeKind::CornerTriangle { color } => {
+            let draw_color = if binary_invert { Gray::WHITE } else { *color };
+            out.push(TaggedCmd {
+                cmd: PaintCmd::FillCornerTriangle {
+                    rect: phys_rect,
+                    color: draw_color,
+                },
+                bounds: phys_rect,
+                clip,
+                class: SurfaceClass::Binary,
+            });
         }
         NodeKind::Spacer => {}
     }

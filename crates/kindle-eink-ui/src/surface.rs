@@ -318,6 +318,27 @@ impl<'a> PhysicalSurface<'a> {
         }
     }
 
+    /// Fill a crisp solid bottom-right right-triangle inside `rect` clipped to
+    /// `clip` (used for C7 comic downloaded episode corner markers).
+    pub fn fill_corner_triangle(&mut self, rect: RectI32, clip: RectI32, color: Gray) {
+        let vis = rect.intersect(clip).intersect(self.bounds());
+        if vis.is_empty() || rect.w <= 0 || rect.h <= 0 {
+            return;
+        }
+        let h = rect.h;
+        let w = rect.w;
+        for row in 0..h {
+            let y = rect.y + row;
+            if y < vis.y || y >= vis.bottom() {
+                continue;
+            }
+            // Linearly grow horizontal span from 1px at top-right to full `w` at bottom.
+            let span_w = (((row as i64 + 1) * (w as i64)) / (h as i64)).clamp(1, w as i64) as i32;
+            let strip = RectI32::new(rect.right() - span_w, y, span_w, 1);
+            self.fill_rect(strip, vis, color, 0);
+        }
+    }
+
     /// Draw a solid or native dashed rectangle border clipped to `clip`.
     #[allow(clippy::too_many_arguments)]
     pub fn stroke_rect(
@@ -577,6 +598,7 @@ impl<'a> PhysicalSurface<'a> {
             rect.y
         };
 
+        let mut char_cursor = 0usize;
         for (line_idx, line) in lines.iter().enumerate() {
             let line_top = start_y + (line_idx as i32) * line_h;
             let baseline_y = line_top + metrics.ascent.round() as i32;
@@ -593,14 +615,20 @@ impl<'a> PhysicalSurface<'a> {
             };
 
             for ch in line.chars() {
-                if let Some(glyph) = fonts.glyph_styled(style.font, style.bold, px, ch) {
+                let ch_bold = style.bold
+                    || style
+                        .bold_char_range
+                        .is_some_and(|(bs, be)| char_cursor >= usize::from(bs) && char_cursor < usize::from(be));
+                let ch_synth_bold = ch_bold && !has_bold_face;
+                if let Some(glyph) = fonts.glyph_styled(style.font, ch_bold, px, ch) {
                     let ix = pen_x.round() as i32;
                     self.blit_glyph(ix, baseline_y, vis, &glyph, style.color, binary_only);
-                    if synthetic_bold {
+                    if ch_synth_bold || synthetic_bold {
                         self.blit_glyph(ix + 1, baseline_y, vis, &glyph, style.color, binary_only);
                     }
                     pen_x += glyph.advance_x;
                 }
+                char_cursor += 1;
             }
         }
     }
@@ -957,20 +985,52 @@ impl<'a> PhysicalSurface<'a> {
                 continue;
             }
 
-            // Pass 1: paint highlight background bands behind glyphs.
+            // Pass 1: paint merged highlight background bands behind consecutive
+            // highlighted glyphs so justified word spacing never splits a keyword
+            // with 1–2px white vertical slits (`S-*-R16-Hit`), centered vertically
+            // around the CJK ink box.
+            let band_y = baseline_y - ascent_px + (ascent_px / 6);
+            let band_h = (ascent_px + descent_px + (descent_px / 3) - (ascent_px / 6)).max(1);
+            let mut active_band: Option<(i32, i32, Gray)> = None;
             for g in &line_glyphs {
                 let st = resolve_span_style(spans, line.byte_start + g.byte_index);
                 if let Some(hl_bg) = st.highlight_bg {
                     let pen_x = (origin_x + g.x * s).round() as i32;
                     let adv_px = (g.advance * s).ceil().max(1.0) as i32;
-                    let band = RectI32::new(
-                        pen_x,
-                        baseline_y - ascent_px,
-                        adv_px,
-                        (ascent_px + descent_px).max(1),
+                    let end_x = pen_x + adv_px;
+                    match &mut active_band {
+                        Some((_, cur_end, cur_bg)) if *cur_bg == hl_bg => {
+                            *cur_end = (*cur_end).max(end_x);
+                        }
+                        Some((start_x, cur_end, cur_bg)) => {
+                            self.fill_rect(
+                                RectI32::new(*start_x, band_y, (*cur_end - *start_x).max(1), band_h),
+                                glyph_clip,
+                                *cur_bg,
+                                0,
+                            );
+                            active_band = Some((pen_x, end_x, hl_bg));
+                        }
+                        None => {
+                            active_band = Some((pen_x, end_x, hl_bg));
+                        }
+                    }
+                } else if let Some((start_x, cur_end, cur_bg)) = active_band.take() {
+                    self.fill_rect(
+                        RectI32::new(start_x, band_y, (cur_end - start_x).max(1), band_h),
+                        glyph_clip,
+                        cur_bg,
+                        0,
                     );
-                    self.fill_rect(band, glyph_clip, hl_bg, 0);
                 }
+            }
+            if let Some((start_x, cur_end, cur_bg)) = active_band {
+                self.fill_rect(
+                    RectI32::new(start_x, band_y, (cur_end - start_x).max(1), band_h),
+                    glyph_clip,
+                    cur_bg,
+                    0,
+                );
             }
 
             // Pass 2: render styled glyphs and underlines.
@@ -1135,6 +1195,9 @@ impl<'a> PhysicalSurface<'a> {
                             *ink_luma,
                             *paper_luma,
                         );
+                    }
+                    PaintCmd::FillCornerTriangle { rect, color } => {
+                        self.fill_corner_triangle(*rect, cmd_clip, *color);
                     }
                 }
             }
@@ -1302,7 +1365,7 @@ fn wrap_display_lines(
         lines.push(String::new());
     }
     if truncated && ellipsis && let Some(last) = lines.last_mut() {
-        let ell = "...";
+        let ell = "…";
         let ell_w = fonts.measure_text_styled(font, bold, px, ell);
         while !last.is_empty() && fonts.measure_text_styled(font, bold, px, last) + ell_w > max_w {
             last.pop();

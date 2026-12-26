@@ -22,8 +22,8 @@ Nine semantic grays plus a binary accent. Light and dark are full swaps. Covers,
 | Token | Light | Dark | Use |
 |---|---|---|---|
 | `paper` | `#FFFFFF` | `#111111` | Page, card, panel background |
-| `pale` | `#EEEEEE` | `#1A1A1A` | Input fill, unfilled track. **Not** a selection state |
-| `fill` | `#DDDDDD` | `#222222` | Secondary surface (rare; never a state) |
+| `pale` | `#EEEEEE` | `#1A1A1A` | Backdrop of the image lightbox, unfilled part of a progress bar. **Never** a selection or disabled state |
+| `fill` | `#DDDDDD` | `#222222` | Reserved: no designed page uses it. Never a state |
 | `weak_line` | `#D9D9D9` | `#333333` | Row separators, card outline |
 | `line` | `#BBBBBB` | `#555555` | Standard divider, input border, placeholder frame, **disabled frame** |
 | `disabled` | `#999999` | `#777777` | **Disabled** text / icon |
@@ -45,10 +45,12 @@ UI font: **Noto Sans CJK SC**, weights **400 and 700 only**.
 | Role | KS1 | KPW6 | Weight · where |
 |---|---|---|---|
 | `title` | 28 | 22 | 700 · page titles (书架, 设置, 搜索结果…), sleep screen title |
-| `heading` | 22 | 18 | 700 · dialog titles, reader top-bar book title, section headings |
+| `heading` | 22 | 18 | 700 · dialog titles, reader top-bar book title, empty-state title |
 | `body` | 20 | 17 | 400/700 · list titles, settings row titles, book titles, keycaps |
 | `caption` | 17 | 15 | 400/700 · control text: segments, buttons, slider values, popover rows, toast. **Every text in reader panels uses this one size** |
 | `meta` | 15 | 13 | 400 · nav labels, gray sub-lines, chapter meta, status bar |
+
+Only these are off the scale: keyboard letters 22 / 19 and candidates 24 / 20, the `−` / `+` of sliders 26 / 22 (bold), labels inside the tap-zone diagrams 13 / 11, and lettering drawn on generated covers.
 
 Truncation: 1 line with ellipsis for headers, chapter/TOC/bookmark rows, popover items, card subtitle. Cover-card title: 2 lines max. Empty-state description: 4 lines max. Dialog body: 6 lines max.
 
@@ -75,15 +77,15 @@ Other defaults: paragraph spacing 12, first-line indent 2em, justified, CJK prin
 | Tab strip / underline tabs | 56 | 48 | Bottom 1px `ink`; selected = bold + 4px `accent_bg` bar |
 | List row | 60 | 52 | KS1 detail-page chapter rows are 72 |
 | Two-line row | 72 | 60 | |
-| Settings row | 72 with sub-line / 60 single | 60 / 52 | |
-| Pager | arrows 72×56, number 96 wide | arrows 64×48, number 80 wide | No border, no bar |
+| Settings row | 72; read-only value without a sub-line 60 | 60; 52 | See 03 §F |
+| Pager | arrows 56×56, number 72 wide (184 total) | arrows 48×48, number 64 wide (160 total) | In the list's head row; no border, no bar |
 | Touch keyboard | 406 | 344 | |
 | `gap_sm` / `gap_md` | 10 / 16 | 8 / 12 | |
 | Inset inside inverted rows | ≥ 20 | ≥ 16 | P16 |
 | Dialog width | 560 | 596 | Centered, 2px frame plus a paper ring (12 / 8) |
 | Popover width | 360 | 300 | Rows 60 / 52 |
 | Icon | 24 | 22 | Empty-state icon 48 / 44 |
-| Shelf cover | 150 × 200 | 150 × 200 | Grid 5 × 3 vs 3 × 2 |
+| Shelf cover | 154 × 206 | 172 × 229 | Grid 5 × 3 vs 3 × 2; first / last cover sit on the page margins |
 | QR container | 340 | 250 | Quiet zone 24 / 16 |
 | Rules | divider 1, control/popup border 2, radius 0 | same | |
 
@@ -91,11 +93,11 @@ Exact boxes for any element on any device board are in `layout/<board>.json`.
 
 ## Icons
 
-30 monochrome glyphs on a **24×24** grid, stroke **1.9** (active/selected **2.2**), square caps, miter joins, `fill: none` unless noted. Sizes: 24 (KS1) / 22 (KPW6). SVG files are in `icons/`, and path data in `icons/icons.json`.
+26 monochrome glyphs on a **24×24** grid, stroke **1.9** (active/selected **2.2**), square caps, miter joins, `fill: none` unless noted. Sizes: 24 (KS1) / 22 (KPW6). SVG files are in `icons/`, and path data in `icons/icons.json`.
 
-`back` `close` `search` `check` `bookmark` (outline; filled when active) `toc` `more` `refresh` `light` `settings` `download` `source` `prev` `next` `sliders` `trash` `plus` `menu` `grid` `list` `lock` `warning` `book` `power` `wifi` `battery` `shift` `backspace` `profile` `sort`
+`back` `close` `search` `bookmark` (outline; filled when active) `toc` `more` `refresh` `light` `settings` `download` `source` `prev` `next` `sliders` `trash` `grid` `list` `lock` `warning` `book` `power` `wifi` `battery` `shift` `backspace` `sort`
 
-New compared with `kindle-eink-ui::icons::IconId` (27): **`profile`** (我的), **`sort`** (正序/倒序 button) and **`source`** (globe, used by the reader App tabs 书源 / 图源). `check` stays in the set for non-selection uses only (e.g. "done" confirmations), never for selection.
+Compared with `kindle-eink-ui::icons::IconId` (27): **new** are `sort` (正序/倒序 button) and `source` (globe, used by the reader App tabs 书源 / 图源). `check`, `menu` and `plus` are **not used by any designed page**; remove them, or keep them only if a phase-2 App page needs them. `check` must never mark a selection (P14).
 
 Icon use by place:
 
@@ -106,3 +108,5 @@ Icon use by place:
 | Reader top bar | `back`, `search` (书内搜索, only if the App supports it), `bookmark` |
 | Settings | `power` (exit app, top-right of 设置), `next` (›) on rows that open something, `back` on KPW6 level-2 |
 | Lists | `sort` (正序/倒序), `download`, `lock`, `bookmark` (small, filled), `trash` |
+| Waiting / failed box | `refresh` (waiting, static), `warning` (failed) |
+| Shelf ⋯ menu | `download` (导入…), `refresh` (刷新书架 / 检查更新) |

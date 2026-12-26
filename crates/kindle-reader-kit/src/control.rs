@@ -346,8 +346,30 @@ pub struct ReaderAppConfig {
     pub search: bool,
     /// Show the `简繁` row inside the Text panel (Legado only).
     pub script: bool,
+    /// Optional secondary source-switch button label shown inside the in-page
+    /// failure `status_box` (`"换源"` for Legado, `"换图源"` for Aidoku, `None`
+    /// for single-source WeRead / BiliComics; `06-reader.md` §10 / `R15` / `C10`).
+    pub source_label: Option<String>,
     /// `0..=2` App tabs appended after the 3 kit tabs (`3..=5` total).
     pub tabs: Vec<ReaderAppTab>,
+}
+
+/// In-page content loading / failure state rendered in place inside the reader
+/// viewport via E4 `status_box` (`06-reader.md` §10, `R14`/`R15`/`C9`/`C10`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum ReaderContentStatus {
+    #[default]
+    Ready,
+    Loading {
+        /// Optional source/network detail (e.g. `"书海阁"`).
+        detail: Option<String>,
+        /// Show `取消` button (text chapter load `R14`: true; comic image load `C9`: false).
+        cancellable: bool,
+    },
+    Failed {
+        /// Optional source + reason (e.g. `"书海阁 · 网络超时"`).
+        detail: Option<String>,
+    },
 }
 
 impl ReaderAppConfig {
@@ -526,7 +548,8 @@ impl TocItem {
     }
 }
 
-/// Saved bookmark entry rendered by the left drawer Bookmarks tab.
+/// Saved bookmark entry rendered by the left drawer Bookmarks tab, with C8
+/// in-place soft-delete / undo support (`S-*-R4-Bm`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BookmarkEntry {
     pub chapter_index: usize,
@@ -534,6 +557,9 @@ pub struct BookmarkEntry {
     pub byte_offset: usize,
     pub label: String,
     pub location_meta: String,
+    /// Pending soft-delete awaiting undo (`已删除 · 恢复`); committed when leaving
+    /// the Bookmarks tab or closing the drawer.
+    pub deleted: bool,
 }
 
 /// Declarative state model for the unified reader chrome, panels, and drawer.
@@ -620,6 +646,12 @@ pub enum ReaderAction {
     ToggleBookmark,
     JumpToBookmark(usize),
     RemoveBookmark(usize),
+    RestoreBookmark(usize),
+
+    // In-page loading / failure status-box actions (`R14`/`R15`/`C9`/`C10`)
+    CancelLoading,
+    RetryLoad,
+    SwitchSource,
 
     // Shared display / hardware controls
     ToggleDarkMode,

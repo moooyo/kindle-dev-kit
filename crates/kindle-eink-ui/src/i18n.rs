@@ -76,12 +76,19 @@ pub struct ListKitStrings {
     pub sort_desc: String,
     pub select: String,
     pub select_page_all: String,
+    pub deselect_page_all: String,
+    pub select_all: String,
+    pub deselect_all: String,
     pub selected_count_fmt: String,
+    pub selected_episodes_fmt: String,
     pub cache_count_fmt: String,
+    pub download_count_fmt: String,
     pub delete_count_fmt: String,
     pub jump_page_fmt: String,
     pub episode_num_fmt: String,
     pub bookmark_count_fmt: String,
+    pub bookmark_deleted: String,
+    pub bookmark_restore: String,
     pub more_overflow: String,
 }
 
@@ -92,12 +99,19 @@ impl ListKitStrings {
         "suite.list.sort_desc",
         "suite.list.select",
         "suite.list.select_page_all",
+        "suite.list.deselect_page_all",
+        "suite.list.select_all",
+        "suite.list.deselect_all",
         "suite.list.selected_count_fmt",
+        "suite.list.selected_episodes_fmt",
         "suite.list.cache_count_fmt",
+        "suite.list.download_count_fmt",
         "suite.list.delete_count_fmt",
         "suite.list.jump_page_fmt",
         "suite.list.episode_num_fmt",
         "suite.list.bookmark_count_fmt",
+        "suite.list.bookmark_deleted",
+        "suite.list.bookmark_restore",
         "suite.list.more_overflow",
     ];
 
@@ -110,12 +124,19 @@ impl ListKitStrings {
             sort_desc: require_key(&mut get, "suite.list.sort_desc")?,
             select: require_key(&mut get, "suite.list.select")?,
             select_page_all: require_key(&mut get, "suite.list.select_page_all")?,
+            deselect_page_all: require_key(&mut get, "suite.list.deselect_page_all")?,
+            select_all: require_key(&mut get, "suite.list.select_all")?,
+            deselect_all: require_key(&mut get, "suite.list.deselect_all")?,
             selected_count_fmt: require_key(&mut get, "suite.list.selected_count_fmt")?,
+            selected_episodes_fmt: require_key(&mut get, "suite.list.selected_episodes_fmt")?,
             cache_count_fmt: require_key(&mut get, "suite.list.cache_count_fmt")?,
+            download_count_fmt: require_key(&mut get, "suite.list.download_count_fmt")?,
             delete_count_fmt: require_key(&mut get, "suite.list.delete_count_fmt")?,
             jump_page_fmt: require_key(&mut get, "suite.list.jump_page_fmt")?,
             episode_num_fmt: require_key(&mut get, "suite.list.episode_num_fmt")?,
             bookmark_count_fmt: require_key(&mut get, "suite.list.bookmark_count_fmt")?,
+            bookmark_deleted: require_key(&mut get, "suite.list.bookmark_deleted")?,
+            bookmark_restore: require_key(&mut get, "suite.list.bookmark_restore")?,
             more_overflow: require_key(&mut get, "suite.list.more_overflow")?,
         })
     }
@@ -125,9 +146,19 @@ impl ListKitStrings {
         format_template(&self.selected_count_fmt, &[("count", &s)])
     }
 
+    pub fn selected_episodes(&self, count: usize) -> String {
+        let s = count.to_string();
+        format_template(&self.selected_episodes_fmt, &[("count", &s)])
+    }
+
     pub fn cache_count(&self, count: usize) -> String {
         let s = count.to_string();
         format_template(&self.cache_count_fmt, &[("count", &s)])
+    }
+
+    pub fn download_count(&self, count: usize) -> String {
+        let s = count.to_string();
+        format_template(&self.download_count_fmt, &[("count", &s)])
     }
 
     pub fn delete_count(&self, count: usize) -> String {

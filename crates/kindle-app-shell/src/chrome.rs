@@ -11,8 +11,8 @@ use kindle_eink_ui::arena::Ui;
 use kindle_eink_ui::icons::IconId;
 use kindle_eink_ui::types::{Align, BoxStyle, Edges, Justify, LayoutStyle};
 use kindle_eink_ui::widgets::{
-    HeaderAction, bottom_nav, empty_state, empty_state_with_actions, page_header_multi, status_bar,
-    toast_overlay, waiting_indicator,
+    HeaderAction, HeaderPager, bottom_nav, empty_state, empty_state_with_actions,
+    page_header_with_pager, status_bar, toast_overlay, waiting_indicator,
 };
 use kindle_hw::status::SystemStatusSnapshot;
 
@@ -20,6 +20,7 @@ use kindle_hw::status::SystemStatusSnapshot;
 pub struct ShellHeader<'a, A> {
     pub title: &'a str,
     pub left: Option<(IconId, A)>,
+    pub pager: Option<HeaderPager<A>>,
     pub right: Vec<HeaderAction<'a, A>>,
 }
 
@@ -37,8 +38,14 @@ impl<'a, A> ShellHeader<'a, A> {
         Self {
             title,
             left,
+            pager: None,
             right: right_vec,
         }
+    }
+
+    pub fn with_pager(mut self, pager: HeaderPager<A>) -> Self {
+        self.pager = Some(pager);
+        self
     }
 }
 
@@ -92,7 +99,7 @@ pub fn render_toast_overlay<A>(
 }
 
 /// Render a centered, strictly non-animated dashed waiting card (E4).
-pub fn render_waiting_overlay<A>(
+pub fn render_waiting_overlay<A: Clone>(
     ui: &mut Ui<'_, A>,
     title: &str,
     detail: Option<&str>,
@@ -154,7 +161,7 @@ pub fn render_shell_frame<A: Clone>(
                 status_bar(ui, st);
             }
             if let Some(hdr) = header {
-                page_header_multi(ui, hdr.title, hdr.left, &hdr.right);
+                page_header_with_pager(ui, hdr.title, hdr.left, hdr.pager, &hdr.right);
             }
 
             ui.vstack(LayoutStyle::fill(), body);

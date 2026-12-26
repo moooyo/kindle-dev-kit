@@ -84,6 +84,11 @@ pub(crate) enum NodeKind {
         bg: Gray,
         border: Option<Gray>,
     },
+    /// Solid bottom-right right-triangle marker (C7 comic downloaded episode
+    /// corner indicator, `18 / 14` logical px legs).
+    CornerTriangle {
+        color: Gray,
+    },
     Spacer,
 }
 
@@ -557,6 +562,14 @@ impl<'a, A> Ui<'a, A> {
                 border,
             },
             layout,
+        )
+    }
+
+    pub fn corner_triangle(&mut self, side_px: u16, color: Gray) -> NodeId {
+        self.arena.push_node(
+            self.current_parent(),
+            NodeKind::CornerTriangle { color },
+            LayoutStyle::fixed(side_px, side_px),
         )
     }
 

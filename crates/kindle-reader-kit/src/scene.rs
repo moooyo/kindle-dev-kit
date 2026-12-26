@@ -7,7 +7,8 @@ use std::sync::Arc;
 use kindle_comic_kit::ZoomPanState;
 use kindle_eink_ui::stylus::StylusTool;
 use kindle_eink_ui::types::{
-    FontFamily, GrayImageRef, InlineImageSlot, RectI32, RichTextSpan, SurfaceClass,
+    FontFamily, Gray, GrayImageRef, InlineImageSlot, RectI32, RichTextSpan, SurfaceClass,
+    TextSpanStyle,
 };
 use kindle_imaging::{SpatialDither, apply_spatial_dither, resize_gray_triangle_q15};
 use kindle_text_layout::{LaidOutPage, LayoutConfig};
@@ -130,6 +131,86 @@ impl CompositePageScene {
     pub fn with_ink_strokes(mut self, ink_strokes: Vec<ReflowableInkStroke>) -> Self {
         self.ink_strokes = ink_strokes;
         self
+    }
+
+    /// Return a cloned scene with inverted search-hit [`RichTextSpan`]s overlaid
+    /// on every case-insensitive occurrence of `keyword` inside this page's
+    /// visible byte range (`S-*-R16-Hit`, zero reflow).
+    pub fn with_search_highlight(
+        &self,
+        keyword: &str,
+        highlight_bg: Gray,
+        highlight_fg: Gray,
+    ) -> Self {
+        let kw = keyword.trim();
+        if kw.is_empty() || self.page.lines.is_empty() {
+            return self.clone();
+        }
+        let page_start = self
+            .page
+            .lines
+            .first()
+            .map_or(0, |l| l.byte_start)
+            .min(self.source.len());
+        let page_end = self
+            .page
+            .lines
+            .last()
+            .map_or(0, |l| l.byte_end)
+            .min(self.source.len());
+        if page_start >= page_end {
+            return self.clone();
+        }
+        let slice = &self.source[page_start..page_end];
+        let mut extra = Vec::new();
+        let style = TextSpanStyle {
+            highlight_bg: Some(highlight_bg),
+            fg_override: Some(highlight_fg),
+            ..TextSpanStyle::default()
+        };
+
+        // Fast exact UTF-8 search (handles CJK & case-sensitive ASCII directly),
+        // with ASCII case-insensitive fallback when keyword contains ASCII letters.
+        if kw.bytes().any(|b| b.is_ascii_alphabetic()) {
+            let kw_lc: Vec<char> = kw.chars().map(|c| c.to_ascii_lowercase()).collect();
+            let char_offsets: Vec<(usize, char)> = slice
+                .char_indices()
+                .map(|(i, c)| (i, c.to_ascii_lowercase()))
+                .collect();
+            let mut idx = 0;
+            while idx + kw_lc.len() <= char_offsets.len() {
+                if (0..kw_lc.len()).all(|j| char_offsets[idx + j].1 == kw_lc[j]) {
+                    let s = page_start + char_offsets[idx].0;
+                    let e = if idx + kw_lc.len() < char_offsets.len() {
+                        page_start + char_offsets[idx + kw_lc.len()].0
+                    } else {
+                        page_end
+                    };
+                    extra.push(RichTextSpan::new(s, e, style));
+                    idx += kw_lc.len();
+                } else {
+                    idx += 1;
+                }
+            }
+        } else {
+            let mut pos = 0;
+            while let Some(found) = slice[pos..].find(kw) {
+                let s = page_start + pos + found;
+                let e = s + kw.len();
+                extra.push(RichTextSpan::new(s, e, style));
+                pos += found + kw.len();
+            }
+        }
+
+        if extra.is_empty() {
+            return self.clone();
+        }
+        let mut merged = Vec::with_capacity(self.spans.len() + extra.len());
+        merged.extend_from_slice(&self.spans);
+        merged.extend(extra);
+        let mut out = self.clone();
+        out.spans = Arc::from(merged);
+        out
     }
 
     /// Hit-test a logical page coordinate `(x, y)` against [`Self::inline_images`].

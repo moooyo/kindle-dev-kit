@@ -97,18 +97,32 @@ pub fn render_qr_action_card<A: Clone>(
             .with_justify(Justify::Center)
             .with_gap(t.gap_md)
     } else {
+        // Top-weighted layout matching `KS1/KPW6-P4-ScanQR` so the QR block sits
+        // cleanly in the upper-middle optical zone instead of sagging toward the bottom.
+        let top_pad = if compact_landscape {
+            t.gap_sm
+        } else if t.scribe {
+            72
+        } else {
+            48
+        };
         LayoutStyle::fill()
-            .with_padding(if compact_landscape {
-                Edges::vh(t.gap_sm, t.margin)
-            } else {
-                Edges::all(t.margin)
-            })
+            .with_padding(Edges::new(top_pad, t.margin, t.margin, t.margin))
             .with_align(Align::Center)
-            .with_justify(Justify::Center)
-            .with_gap(if compact_landscape { t.gap_sm } else { t.gap_md })
+            .with_justify(Justify::Start)
+            .with_gap(if compact_landscape {
+                t.gap_sm
+            } else if t.scribe {
+                24
+            } else {
+                18
+            })
     };
 
     let render_inner = |ui: &mut Ui<'_, A>| {
+        // 05 §7 (`KS1/KPW6-P4-ScanQR`): no duplicate second bold title when the
+        // page header already says `扫码登录`. Show the instruction (`status`)
+        // above the QR container and the expiry note (`substatus`) below it.
         if !model.heading.is_empty() {
             ui.text(
                 model.heading,
@@ -118,20 +132,20 @@ pub fn render_qr_action_card<A: Clone>(
             );
         }
 
-        if let Some(slot) = custom_center_slot {
-            slot(ui);
-        } else {
-            render_white_backed_qr(ui, model.qr_image, qr_side, model.placeholder_icon);
-        }
-
         if !model.status.is_empty() {
             ui.text_with_layout(
                 model.status,
-                TextStyle::new(t.body_size, t.palette.secondary)
+                TextStyle::new(t.body_size, t.palette.ink)
                     .with_align(TextAlign::Center)
                     .with_max_lines(2),
                 LayoutStyle::fill_width(),
             );
+        }
+
+        if let Some(slot) = custom_center_slot {
+            slot(ui);
+        } else {
+            render_white_backed_qr(ui, model.qr_image, qr_side, model.placeholder_icon);
         }
 
         if let Some(sub) = model.substatus
@@ -139,7 +153,7 @@ pub fn render_qr_action_card<A: Clone>(
         {
             ui.text(
                 sub,
-                TextStyle::new(t.caption_size, t.palette.muted).with_align(TextAlign::Center),
+                TextStyle::new(t.meta_size, t.palette.muted).with_align(TextAlign::Center),
             );
         }
 

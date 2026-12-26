@@ -458,9 +458,10 @@ fn next_char_boundary(s: &str, byte_idx: usize) -> usize {
     clamped + ch.len_utf8()
 }
 
-/// Crisp single-line monochrome E-ink text input widget (A8) with focus ring,
-/// cursor indicator, placeholder, optional leading icon, focused character
-/// counter (`len/max`), and a fixed reserved clear-button slot (P15).
+/// Crisp single-line monochrome E-ink text input widget (A8): permanent `2px
+/// ink` frame (the open keyboard is the focus feedback), caret when focused,
+/// placeholder, optional leading icon, no character counter, and a fixed
+/// reserved clear-button slot (P15).
 pub fn text_input<A>(
     ui: &mut Ui<'_, A>,
     state: &TextInputState,
@@ -470,11 +471,8 @@ pub fn text_input<A>(
     on_clear: Option<A>,
 ) -> NodeId {
     let t = *ui.theme();
-    let (border_color, border_w) = if state.is_focused() {
-        (t.palette.ink, t.control_border)
-    } else {
-        (t.palette.line, t.rule_width)
-    };
+    let border_color = t.palette.ink;
+    let border_w = t.control_border;
     let comp = composition.unwrap_or("");
     let show_placeholder = state.is_empty() && comp.is_empty() && !state.is_focused();
     let display = if show_placeholder {
@@ -492,14 +490,6 @@ pub fn text_input<A>(
         t.palette.muted
     } else {
         t.palette.ink
-    };
-    let counter_label = if state.is_focused() {
-        state.policy().max_scalars.map(|max_s| {
-            let cur_chars = state.scalar_len() + comp.chars().count();
-            format!("{cur_chars}/{max_s}")
-        })
-    } else {
-        None
     };
 
     ui.panel(
@@ -543,13 +533,6 @@ pub fn text_input<A>(
                                         TextStyle::new(t.body_size, text_color).with_max_lines(1),
                                         LayoutStyle::fill_width(),
                                     );
-                                    if let Some(counter) = counter_label.as_deref() {
-                                        ui.text(
-                                            counter,
-                                            TextStyle::new(t.meta_size, t.palette.muted)
-                                                .with_max_lines(1),
-                                        );
-                                    }
                                 },
                             );
                         },

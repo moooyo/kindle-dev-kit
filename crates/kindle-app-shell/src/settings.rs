@@ -1,15 +1,19 @@
 //! Kindle Suite Settings Kit (`03-components.md` §F, `04-app-framework.md`,
-//! `05-pages.md` §2).
+//! `05-pages.md` §2, 2026-12-25 handoff).
 //!
 //! - Strictly 4 declarative row types: `Switch`, `Value`, `Slider` (24-cell),
 //!   and `Segmented` (`Normal` / `Disabled` / `Fixed`).
+//! - Operable rows (`Switch`, `Value::{RunNow,Open,Danger}`, `Slider`,
+//!   `Segmented`) are uniformly `72 / 60` high; only `Value::ReadOnly` without
+//!   a sub-line uses `60 / 52`.
 //! - **KS1 (`Expanded`)**: Two panes — left `300px` group index (`72px` rows,
-//!   selected inverted) + `1px ink` divider + right `629px` full selected group.
+//!   left pad `36` aligned to title, right pad `20`, selected inverted) + `1px
+//!   ink` divider + right `629px` pane (left pad `28`, right pad `36` so right-
+//!   side controls sit flush on the page margin).
 //! - **KPW6 (`Compact`)**: Two levels — Level 1 group list (`64px` rows with
-//!   summary + `›`), Level 2 single group (`← 组名`), bottom nav persistent on
-//!   both levels, zero paging across groups.
-//! - Fixed 5 shared kit groups appended after App groups, with `关于本机`
-//!   always last, plus the centered 5-preset tap-zone diagram dialog.
+//!   summary + `›`), Level 2 single group (`← 组名`, optional header pager when
+//!   a single group overflows vertically), bottom nav persistent on both levels.
+//! - Centered `3 + 2` tile grid Tap-Zone dialog (`S-*-F11-Zones`, no legend).
 
 use kindle_eink_ui::arena::Ui;
 use kindle_eink_ui::icons::IconId;
@@ -18,8 +22,8 @@ use kindle_eink_ui::types::{
     TextStyle,
 };
 use kindle_eink_ui::widgets::{
-    HeaderAction, SegmentMode, action_button, cell_slider, modal_backdrop,
-    segmented_control_with_mode, switch_row,
+    HeaderAction, HeaderPager, SegmentMode, action_button, cell_slider_with_gap, modal_backdrop,
+    segmented_control_with_mode, switch_row_with_padding,
 };
 use kindle_hw::gestures::TapZonePreset;
 use kindle_hw::refresh_policy::RefreshPreset;
@@ -344,7 +348,7 @@ pub fn build_shared_settings_groups<'a, A: Clone>(
         disabled: false,
         on_toggle: state.on_toggle_tap_cover_open_reader.clone(),
     });
-    match state.kind {
+    let reading_summary = match state.kind {
         AppKind::Text => {
             if let Some((font_val, on_open)) = &state.font_dir_summary {
                 reading_rows.push(SettingRow::Value {
@@ -354,6 +358,7 @@ pub fn build_shared_settings_groups<'a, A: Clone>(
                     kind: ValueKind::Open(on_open.clone()),
                 });
             }
+            None
         }
         AppKind::Comic => {
             reading_rows.push(SettingRow::Switch {
@@ -370,8 +375,9 @@ pub fn build_shared_settings_groups<'a, A: Clone>(
                 disabled: state.comic_split_spread_disabled,
                 on_toggle: state.on_toggle_comic_split_spread.clone(),
             });
+            Some(s.group_reading_comic_summary.clone())
         }
-    }
+    };
 
     // 3. Power & Sleep
     let sleep_sub = match state.kind {
@@ -454,7 +460,7 @@ pub fn build_shared_settings_groups<'a, A: Clone>(
         },
         SettingsGroup {
             title: &s.group_reading,
-            summary: None,
+            summary: reading_summary,
             rows: reading_rows,
         },
         SettingsGroup {
@@ -475,29 +481,36 @@ pub fn build_shared_settings_groups<'a, A: Clone>(
     ]
 }
 
-/// Render a list of [`SettingRow`] items with `1px weak_line` separators and
-/// horizontal padding `row_pad_x` (`28` KS1 right pane / `20` KPW6 level 2).
+/// Render a list of [`SettingRow`] items with symmetric horizontal padding
+/// (`row_pad_x`).
 pub fn render_setting_rows<A: Clone>(
     ui: &mut Ui<'_, A>,
     rows: &[SettingRow<'_, A>],
     row_pad_x: u16,
 ) {
+    render_setting_rows_with_padding(ui, rows, row_pad_x, row_pad_x);
+}
+
+/// Render a list of [`SettingRow`] items with explicit left/right padding
+/// (`28 / 36` on KS1 right pane, `20 / 20` on KPW6 level 2) so right-side
+/// controls sit flush on the page margin (`05-pages.md` §2).
+pub fn render_setting_rows_with_padding<A: Clone>(
+    ui: &mut Ui<'_, A>,
+    rows: &[SettingRow<'_, A>],
+    pad_left: u16,
+    pad_right: u16,
+) {
     let t = *ui.theme();
+    let row_edges = Edges::new(0, pad_right, 0, pad_left);
+    let operable_h = t.row_two_line_height.max(t.touch);
+
     ui.vstack(LayoutStyle::fill_width(), |ui| {
         for (idx, row) in rows.iter().enumerate() {
             if idx > 0 {
                 ui.panel(
-                    LayoutStyle::fill_width()
-                        .with_padding(Edges::vh(0, row_pad_x))
-                        .with_height(Size::Fixed(t.rule_width)),
-                    BoxStyle::solid(t.palette.paper),
-                    |ui| {
-                        ui.panel(
-                            LayoutStyle::fill(),
-                            BoxStyle::solid(t.palette.weak_line),
-                            |_| {},
-                        );
-                    },
+                    LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
+                    BoxStyle::solid(t.palette.weak_line),
+                    |_| {},
                 );
             }
 
@@ -509,22 +522,15 @@ pub fn render_setting_rows<A: Clone>(
                     disabled,
                     on_toggle,
                 } => {
-                    ui.panel(
-                        LayoutStyle::fill_width().with_padding(Edges::vh(
-                            0,
-                            row_pad_x.saturating_sub(t.inverted_text_inset),
-                        )),
-                        BoxStyle::solid(t.palette.paper),
-                        |ui| {
-                            switch_row(
-                                ui,
-                                title,
-                                *sub,
-                                *on,
-                                !*disabled,
-                                (!*disabled).then(|| on_toggle.clone()),
-                            );
-                        },
+                    switch_row_with_padding(
+                        ui,
+                        title,
+                        *sub,
+                        *on,
+                        !*disabled,
+                        pad_left,
+                        pad_right,
+                        (!*disabled).then(|| on_toggle.clone()),
                     );
                 }
                 SettingRow::Value {
@@ -534,12 +540,12 @@ pub fn render_setting_rows<A: Clone>(
                     kind,
                 } => {
                     let has_sub = sub.is_some_and(|s| !s.is_empty());
-                    let row_h = if has_sub {
-                        t.row_two_line_height
-                    } else {
-                        t.row_height
-                    }
-                    .max(t.touch);
+                    // Operable rows (`RunNow`/`Open`/`Danger`) are uniformly `72 / 60`;
+                    // only `ReadOnly` without sub-line uses `60 / 52` (`03 §F`).
+                    let row_h = match kind {
+                        ValueKind::ReadOnly if !has_sub => t.row_height,
+                        _ => operable_h,
+                    };
                     let (val_color, show_chevron, action) = match kind {
                         ValueKind::ReadOnly => (t.palette.ink, false, None),
                         ValueKind::RunNow(a) => (t.palette.secondary, false, Some(a.clone())),
@@ -551,7 +557,7 @@ pub fn render_setting_rows<A: Clone>(
                     let node = ui.panel(
                         LayoutStyle::fill_width()
                             .with_height(Size::Fixed(row_h))
-                            .with_padding(Edges::vh(0, row_pad_x)),
+                            .with_padding(row_edges),
                         BoxStyle::solid(t.palette.paper),
                         |ui| {
                             ui.hstack(
@@ -565,18 +571,20 @@ pub fn render_setting_rows<A: Clone>(
                                             .with_justify(Justify::Center)
                                             .with_gap(2),
                                         |ui| {
-                                            ui.text(
+                                            ui.text_with_layout(
                                                 title,
                                                 TextStyle::new(t.body_size, t.palette.ink)
                                                     .with_max_lines(1),
+                                                LayoutStyle::fill_width(),
                                             );
                                             if let Some(sub_txt) = sub
                                                 && !sub_txt.is_empty()
                                             {
-                                                ui.text(
+                                                ui.text_with_layout(
                                                     sub_txt,
                                                     TextStyle::new(t.meta_size, t.palette.muted)
                                                         .with_max_lines(1),
+                                                    LayoutStyle::fill_width(),
                                                 );
                                             }
                                         },
@@ -620,13 +628,14 @@ pub fn render_setting_rows<A: Clone>(
                 } => {
                     ui.panel(
                         LayoutStyle::fill_width()
-                            .with_height(Size::Fixed(t.row_two_line_height.max(t.touch)))
-                            .with_padding(Edges::vh(0, row_pad_x)),
+                            .with_height(Size::Fixed(operable_h))
+                            .with_padding(row_edges),
                         BoxStyle::solid(t.palette.paper),
                         |ui| {
                             ui.hstack(
                                 LayoutStyle::fill()
                                     .with_align(Align::Center)
+                                    .with_justify(Justify::SpaceBetween)
                                     .with_gap(t.gap_md),
                                 |ui| {
                                     ui.panel(
@@ -652,7 +661,13 @@ pub fn render_setting_rows<A: Clone>(
                                             );
                                         },
                                     );
-                                    cell_slider(ui, *level, *enabled, *on_change);
+                                    cell_slider_with_gap(
+                                        ui,
+                                        *level,
+                                        *enabled,
+                                        t.cell_slider_gap_settings,
+                                        *on_change,
+                                    );
                                 },
                             );
                         },
@@ -666,7 +681,7 @@ pub fn render_setting_rows<A: Clone>(
                     mode,
                     on_select,
                 } => {
-                    let row_h = (t.row_two_line_height + 4).max(t.touch + 16);
+                    let row_h = operable_h;
                     let interactive = *mode == SegmentMode::Normal;
                     let title_fg = if interactive {
                         t.palette.ink
@@ -682,7 +697,7 @@ pub fn render_setting_rows<A: Clone>(
                     ui.panel(
                         LayoutStyle::fill_width()
                             .with_height(Size::Fixed(row_h))
-                            .with_padding(Edges::vh(0, row_pad_x)),
+                            .with_padding(row_edges),
                         BoxStyle::solid(t.palette.paper),
                         |ui| {
                             ui.hstack(
@@ -726,6 +741,13 @@ pub fn render_setting_rows<A: Clone>(
                 }
             }
         }
+        if !rows.is_empty() {
+            ui.panel(
+                LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
+                BoxStyle::solid(t.palette.weak_line),
+                |_| {},
+            );
+        }
     });
 }
 
@@ -749,8 +771,8 @@ pub struct SettingsPageModel<'a, A> {
 }
 
 /// Render the canonical Kindle Suite Settings page:
-/// - **KS1**: Two panes (left `300px` index + `1px ink` divider + right `629px`
-///   group rows).
+/// - **KS1**: Two panes (left `300px` index with `36/20` padding + `1px ink`
+///   divider + right `629px` group rows with `28/36` padding).
 /// - **KPW6**: Two levels (Level 1 group list -> Level 2 single group, bottom
 ///   nav persistent on both).
 pub fn render_settings_page<A: Clone>(
@@ -758,10 +780,23 @@ pub fn render_settings_page<A: Clone>(
     model: &SettingsPageModel<'_, A>,
     strings: &ShellStrings,
 ) {
+    render_settings_page_with_pager(ui, model, None, strings);
+}
+
+/// Variant of [`render_settings_page`] accepting an optional KPW6 Level-2
+/// header pager when an individual settings group overflows a single screen
+/// (`04-app-framework.md`).
+pub fn render_settings_page_with_pager<A: Clone>(
+    ui: &mut Ui<'_, A>,
+    model: &SettingsPageModel<'_, A>,
+    level2_pager: Option<HeaderPager<A>>,
+    strings: &ShellStrings,
+) {
     let t = *ui.theme();
     let skip_summary = [
         strings.settings.warmth.as_str(),
         strings.settings.full_refresh_interval.as_str(),
+        strings.settings.tap_cover_open_reader.as_str(),
     ];
 
     if t.scribe {
@@ -773,6 +808,7 @@ pub fn render_settings_page<A: Clone>(
         let header = ShellHeader {
             title: &strings.settings.title,
             left: None,
+            pager: None,
             right: vec![HeaderAction::Icon {
                 icon: IconId::Power,
                 active: false,
@@ -789,7 +825,8 @@ pub fn render_settings_page<A: Clone>(
             model.toast_msg,
             |ui| {
                 ui.hstack(LayoutStyle::fill(), |ui| {
-                    // Left pane: 300px group index (`72px` rows, selected inverted).
+                    // Left pane: 300px group index (`72px` rows, left pad `36`
+                    // aligned with page title, right pad `20`, selected inverted).
                     ui.panel(
                         LayoutStyle::default()
                             .with_width(Size::Fixed(300))
@@ -820,7 +857,7 @@ pub fn render_settings_page<A: Clone>(
                                     let row = ui.panel(
                                         LayoutStyle::fill_width()
                                             .with_height(Size::Fixed(72))
-                                            .with_padding(Edges::vh(0, 20)),
+                                            .with_padding(Edges::new(0, 20, 0, t.margin)),
                                         BoxStyle::solid(bg)
                                             .with_surface_class(SurfaceClass::Binary),
                                         |ui| {
@@ -852,6 +889,14 @@ pub fn render_settings_page<A: Clone>(
                                         PressStyle::InvertBinary,
                                     );
                                 }
+                                if !model.groups.is_empty() {
+                                    ui.panel(
+                                        LayoutStyle::fill_width()
+                                            .with_height(Size::Fixed(t.rule_width)),
+                                        BoxStyle::solid(t.palette.weak_line),
+                                        |_| {},
+                                    );
+                                }
                             });
                         },
                     );
@@ -865,13 +910,13 @@ pub fn render_settings_page<A: Clone>(
                         |_| {},
                     );
 
-                    // Right pane: whole selected group (`28px` row padding).
+                    // Right pane: whole selected group (`28px` left, `36px` right).
                     ui.panel(
                         LayoutStyle::fill(),
                         BoxStyle::solid(t.palette.paper),
                         |ui| {
                             if let Some(group) = model.groups.get(selected_idx) {
-                                render_setting_rows(ui, &group.rows, 28);
+                                render_setting_rows_with_padding(ui, &group.rows, 28, t.margin);
                             }
                         },
                     );
@@ -879,11 +924,12 @@ pub fn render_settings_page<A: Clone>(
             },
         );
     } else if let Some(group_idx) = model.active_group.filter(|&i| i < model.groups.len()) {
-        // KPW6 Level 2: single group page (`← 组名`, no power icon, persistent bottom nav).
+        // KPW6 Level 2: single group page (`← 组名`, optional header pager, persistent bottom nav).
         let group = &model.groups[group_idx];
         let header = ShellHeader {
             title: group.title,
             left: Some((IconId::Back, model.on_back_to_index.clone())),
+            pager: level2_pager,
             right: Vec::new(),
         };
         render_shell_frame(
@@ -893,7 +939,7 @@ pub fn render_settings_page<A: Clone>(
             Some((model.nav_tabs, model.settings_nav_idx)),
             model.toast_msg,
             |ui| {
-                render_setting_rows(ui, &group.rows, t.margin);
+                render_setting_rows_with_padding(ui, &group.rows, t.margin, t.margin);
             },
         );
     } else {
@@ -901,6 +947,7 @@ pub fn render_settings_page<A: Clone>(
         let header = ShellHeader {
             title: &strings.settings.title,
             left: None,
+            pager: None,
             right: vec![HeaderAction::Icon {
                 icon: IconId::Power,
                 active: false,
@@ -919,17 +966,9 @@ pub fn render_settings_page<A: Clone>(
                     for (idx, group) in model.groups.iter().enumerate() {
                         if idx > 0 {
                             ui.panel(
-                                LayoutStyle::fill_width()
-                                    .with_padding(Edges::vh(0, t.margin))
-                                    .with_height(Size::Fixed(t.rule_width)),
-                                BoxStyle::solid(t.palette.paper),
-                                |ui| {
-                                    ui.panel(
-                                        LayoutStyle::fill(),
-                                        BoxStyle::solid(t.palette.weak_line),
-                                        |_| {},
-                                    );
-                                },
+                                LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
+                                BoxStyle::solid(t.palette.weak_line),
+                                |_| {},
                             );
                         }
                         let summary = group.resolved_summary(&skip_summary);
@@ -983,14 +1022,27 @@ pub fn render_settings_page<A: Clone>(
                             PressStyle::InvertBinary,
                         );
                     }
+                    if !model.groups.is_empty() {
+                        ui.panel(
+                            LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
+                            BoxStyle::solid(t.palette.weak_line),
+                            |_| {},
+                        );
+                    }
                 });
             },
         );
     }
 }
 
-/// Render the centered 5-preset tap-zone selection modal (`S-*-F11-Zones`) with
-/// monochrome mini-diagrams, inverted selection (P14), legend, and Done button.
+/// Render the centered `3 + 2` grid tap-zone selection modal (`S-*-F11-Zones`,
+/// 2026-12-25 handoff):
+/// - 5 tiles in a 3-column grid (`161x202` KS1 / `180x188` KPW6), whole
+///   selected tile inverted without resizing (P14/P15).
+/// - Inner page diagram always keeps crisp white paper ground with direct zone
+///   labels (`上` / `下` / `菜单` / `滑动`); no separate legend.
+/// - Single description line of the currently selected preset + primary `完成`
+///   button at bottom.
 pub fn render_tap_zone_dialog<A: Clone>(
     ui: &mut Ui<'_, A>,
     selected: TapZonePreset,
@@ -1028,8 +1080,19 @@ pub fn render_tap_zone_dialog<A: Clone>(
         ),
     ];
 
-    let ring = t.dialog_paper_ring;
-    let total_w = t.dialog_width.saturating_add(ring * 2);
+    let active_desc = presets
+        .iter()
+        .find(|(p, _, _)| *p == selected)
+        .map(|(_, _, d)| *d)
+        .unwrap_or(tz.std_three_desc.as_str());
+
+    let (dialog_w, pad, grid_gap, tile_h, diag_w, diag_h) = if t.scribe {
+        (560u16, 24u16, 12u16, 202u16, 120u16, 146u16)
+    } else {
+        (596u16, 16u16, 10u16, 188u16, 118u16, 134u16)
+    };
+    let ring = if t.scribe { t.dialog_paper_ring } else { 10 };
+    let total_w = dialog_w.saturating_add(ring * 2);
 
     modal_backdrop(ui, Some(on_done.clone()), |ui| {
         ui.panel(
@@ -1040,7 +1103,7 @@ pub fn render_tap_zone_dialog<A: Clone>(
             |ui| {
                 ui.panel(
                     LayoutStyle::fill_width()
-                        .with_padding(Edges::all(t.gap_md * 2))
+                        .with_padding(Edges::all(pad))
                         .with_gap(t.gap_md),
                     BoxStyle::bordered(
                         Some(t.palette.paper),
@@ -1055,91 +1118,77 @@ pub fn render_tap_zone_dialog<A: Clone>(
                                 .with_max_lines(1),
                         );
 
-                        ui.vstack(LayoutStyle::fill_width(), |ui| {
-                            for (idx, (preset, name, desc)) in presets.iter().enumerate() {
-                                if idx > 0 {
-                                    ui.panel(
+                        // 3 + 2 tile grid.
+                        ui.grid_with_gaps(
+                            3,
+                            grid_gap,
+                            grid_gap,
+                            LayoutStyle::fill_width(),
+                            |ui| {
+                                for (preset, name, _) in presets {
+                                    let is_sel = preset == selected;
+                                    let (bg, fg, border) = if is_sel {
+                                        (t.palette.accent_bg, t.palette.accent_fg, t.palette.accent_bg)
+                                    } else {
+                                        (t.palette.paper, t.palette.ink, t.palette.ink)
+                                    };
+                                    let tile = ui.panel(
                                         LayoutStyle::fill_width()
-                                            .with_height(Size::Fixed(t.rule_width)),
-                                        BoxStyle::solid(t.palette.weak_line),
-                                        |_| {},
+                                            .with_height(Size::Fixed(tile_h))
+                                            .with_padding(Edges::vh(10, 8))
+                                            .with_align(Align::Center)
+                                            .with_justify(Justify::SpaceBetween),
+                                        BoxStyle::bordered(Some(bg), border, t.control_border)
+                                            .with_surface_class(SurfaceClass::Binary),
+                                        |ui| {
+                                            render_tap_zone_tile_diagram(
+                                                ui,
+                                                preset,
+                                                diag_w,
+                                                diag_h,
+                                                is_sel,
+                                                strings,
+                                            );
+                                            ui.text(
+                                                name,
+                                                TextStyle::new(t.caption_size, fg)
+                                                    .with_bold(is_sel)
+                                                    .with_align(TextAlign::Center)
+                                                    .with_max_lines(1),
+                                            );
+                                        },
+                                    );
+                                    ui.on_touch(
+                                        tile,
+                                        on_select(preset),
+                                        PressStyle::InvertBinary,
                                     );
                                 }
-                                let is_sel = *preset == selected;
-                                let (bg, fg, sub_fg) = if is_sel {
-                                    (
-                                        t.palette.accent_bg,
-                                        t.palette.accent_fg,
-                                        t.palette.accent_fg,
-                                    )
-                                } else {
-                                    (t.palette.paper, t.palette.ink, t.palette.muted)
-                                };
-                                let row = ui.panel(
-                                    LayoutStyle::fill_width()
-                                        .with_height(Size::Fixed(t.row_two_line_height))
-                                        .with_padding(Edges::vh(0, t.inverted_text_inset)),
-                                    BoxStyle::solid(bg).with_surface_class(SurfaceClass::Binary),
-                                    |ui| {
-                                        ui.hstack(
-                                            LayoutStyle::fill()
-                                                .with_align(Align::Center)
-                                                .with_gap(t.gap_md),
-                                            |ui| {
-                                                render_tap_zone_mini_diagram(ui, *preset, is_sel);
-                                                ui.vstack(
-                                                    LayoutStyle::fill_width()
-                                                        .with_justify(Justify::Center)
-                                                        .with_gap(2),
-                                                    |ui| {
-                                                        ui.text(
-                                                            name,
-                                                            TextStyle::new(t.body_size, fg)
-                                                                .with_bold(is_sel)
-                                                                .with_max_lines(1),
-                                                        );
-                                                        ui.text(
-                                                            desc,
-                                                            TextStyle::new(t.meta_size, sub_fg)
-                                                                .with_max_lines(1),
-                                                        );
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
-                                ui.on_touch(row, on_select(*preset), PressStyle::InvertBinary);
-                            }
-                        });
-
-                        // Legend row (`■ 上一页  □ 下一页  ⬚ 菜单`) + Done button.
-                        ui.hstack(
-                            LayoutStyle::fill_width()
-                                .with_align(Align::Center)
-                                .with_justify(Justify::SpaceBetween)
-                                .with_gap(t.gap_sm),
-                            |ui| {
-                                ui.hstack(
-                                    LayoutStyle::default()
-                                        .with_align(Align::Center)
-                                        .with_gap(t.gap_md),
-                                    |ui| {
-                                        legend_swatch(ui, t.palette.ink, false, &tz.legend_prev);
-                                        legend_swatch(ui, t.palette.paper, false, &tz.legend_next);
-                                        legend_swatch(ui, t.palette.paper, true, &tz.legend_menu);
-                                    },
-                                );
-                                action_button(
-                                    ui,
-                                    &strings.common.done,
-                                    None,
-                                    true,
-                                    true,
-                                    Some(on_done.clone()),
-                                );
                             },
                         );
+
+                        // Full-width description line above right-aligned Done button (`S-*-F11-Zones`).
+                        ui.vstack(LayoutStyle::fill_width().with_gap(t.gap_md), |ui| {
+                            ui.text_with_layout(
+                                active_desc,
+                                TextStyle::new(t.caption_size, t.palette.secondary)
+                                    .with_max_lines(2),
+                                LayoutStyle::fill_width(),
+                            );
+                            ui.hstack(
+                                LayoutStyle::fill_width().with_justify(Justify::End),
+                                |ui| {
+                                    action_button(
+                                        ui,
+                                        &strings.common.done,
+                                        None,
+                                        true,
+                                        true,
+                                        Some(on_done.clone()),
+                                    );
+                                },
+                            );
+                        });
                     },
                 );
             },
@@ -1147,138 +1196,239 @@ pub fn render_tap_zone_dialog<A: Clone>(
     });
 }
 
-fn legend_swatch<A>(ui: &mut Ui<'_, A>, fill: kindle_eink_ui::Gray, dashed: bool, label: &str) {
+fn stack_vertical_if_narrow(label: &str) -> String {
+    let mut chars = label.chars();
+    let Some(a) = chars.next() else {
+        return String::new();
+    };
+    let Some(b) = chars.next() else {
+        return label.to_owned();
+    };
+    if chars.next().is_none() {
+        format!("{a}\n{b}")
+    } else {
+        label.to_owned()
+    }
+}
+
+fn zone_box<A>(
+    ui: &mut Ui<'_, A>,
+    layout: LayoutStyle,
+    label: &str,
+    dashed: bool,
+    solid_dark: bool,
+    stack_narrow: bool,
+) {
     let t = *ui.theme();
-    ui.hstack(
-        LayoutStyle::default()
+    let (bg, fg, border_w) = if solid_dark {
+        (t.palette.accent_bg, t.palette.accent_fg, 1u16)
+    } else if dashed {
+        (t.palette.paper, t.palette.ink, 2u16)
+    } else {
+        (t.palette.paper, t.palette.ink, 1u16)
+    };
+    let style = if dashed {
+        BoxStyle::dashed(Some(bg), t.palette.ink, border_w).with_dash(4, 3)
+    } else {
+        BoxStyle::bordered(Some(bg), t.palette.ink, border_w)
+    };
+    let font_px = if t.scribe { 14 } else { 13 };
+    let display = if stack_narrow {
+        stack_vertical_if_narrow(label)
+    } else {
+        label.to_owned()
+    };
+    ui.panel(
+        layout
             .with_align(Align::Center)
-            .with_gap(6),
+            .with_justify(Justify::Center),
+        style,
         |ui| {
-            let box_style = if dashed {
-                BoxStyle::dashed(Some(fill), t.palette.ink, 1).with_dash(3, 2)
-            } else {
-                BoxStyle::bordered(Some(fill), t.palette.ink, 1)
-            };
-            ui.panel(LayoutStyle::fixed(14, 14), box_style, |_| {});
             ui.text(
-                label,
-                TextStyle::new(t.meta_size, t.palette.secondary).with_max_lines(1),
+                &display,
+                TextStyle::new(font_px, fg)
+                    .with_bold(solid_dark)
+                    .with_align(TextAlign::Center)
+                    .with_max_lines(2),
             );
         },
     );
 }
 
-fn render_tap_zone_mini_diagram<A>(ui: &mut Ui<'_, A>, preset: TapZonePreset, inverted: bool) {
+fn render_tap_zone_tile_diagram<A>(
+    ui: &mut Ui<'_, A>,
+    preset: TapZonePreset,
+    w: u16,
+    h: u16,
+    tile_inverted: bool,
+    strings: &ShellStrings,
+) {
     let t = *ui.theme();
-    // Always preserve legend polarity (`■ prev`, `□ next`, `⬚ menu`) even inside
-    // an inverted selected row by framing the diagram with a crisp paper halo.
-    let (prev_fill, next_fill, border) = (t.palette.ink, t.palette.paper, t.palette.ink);
-    let draw_inner = |ui: &mut Ui<'_, A>| {
-        ui.panel(
-            LayoutStyle::fixed(36, 48),
-            BoxStyle::bordered(Some(next_fill), border, 1),
-            |ui| match preset {
-                TapZonePreset::StandardThreeZone => {
-                    ui.hstack(LayoutStyle::fill(), |ui| {
-                        ui.panel(
-                            LayoutStyle::default()
-                                .with_width(Size::Fixed(10))
-                                .with_height(Size::Flex(1)),
-                            BoxStyle::solid(prev_fill),
-                            |_| {},
-                        );
-                        ui.panel(
-                            LayoutStyle::default()
-                                .with_width(Size::Fixed(14))
-                                .with_height(Size::Flex(1)),
-                            BoxStyle::dashed(Some(next_fill), border, 1).with_dash(3, 2),
-                            |_| {},
-                        );
-                        ui.spacer(Size::Flex(1), Size::Flex(1));
-                    });
-                }
-                TapZonePreset::AsymmetricRightHanded => {
-                    ui.hstack(LayoutStyle::fill(), |ui| {
-                        ui.panel(
-                            LayoutStyle::default()
-                                .with_width(Size::Fixed(8))
-                                .with_height(Size::Flex(1)),
-                            BoxStyle::solid(prev_fill),
-                            |_| {},
-                        );
+    let tz = &strings.tap_zone;
+    let prev = tz.diag_prev.as_str();
+    let next = tz.diag_next.as_str();
+    let menu = tz.diag_menu.as_str();
+    let swipe = tz.diag_swipe.as_str();
+
+    // Inner diagram always sits on crisp white paper ground with a clean 2px
+    // frame (paper halo on inverted selected tile so black `上` zone never
+    // blends into the black tile background, `S-*-F11-Zones`).
+    let outer_border = if tile_inverted {
+        t.palette.paper
+    } else {
+        t.palette.ink
+    };
+    ui.panel(
+        LayoutStyle::fixed(w, h),
+        BoxStyle::bordered(Some(t.palette.paper), outer_border, 2),
+        |ui| match preset {
+            TapZonePreset::StandardThreeZone => {
+                // Left 30% prev (solid dark), center 40% menu (dashed), right 30% next (white).
+                let side_w = (w * 30) / 100;
+                let mid_w = w.saturating_sub(side_w * 2);
+                ui.hstack(LayoutStyle::fill(), |ui| {
+                    zone_box(
+                        ui,
+                        LayoutStyle::default()
+                            .with_width(Size::Fixed(side_w))
+                            .with_height(Size::Flex(1)),
+                        prev,
+                        false,
+                        true,
+                        false,
+                    );
+                    zone_box(
+                        ui,
+                        LayoutStyle::default()
+                            .with_width(Size::Fixed(mid_w))
+                            .with_height(Size::Flex(1)),
+                        menu,
+                        true,
+                        false,
+                        true,
+                    );
+                    zone_box(ui, LayoutStyle::fill(), next, false, false, false);
+                });
+            }
+            TapZonePreset::AsymmetricRightHanded => {
+                // Left 24% prev (solid dark), right 76% next with centered portrait 3:5 menu box.
+                let left_w = (w * 24) / 100;
+                ui.hstack(LayoutStyle::fill(), |ui| {
+                    zone_box(
+                        ui,
+                        LayoutStyle::default()
+                            .with_width(Size::Fixed(left_w))
+                            .with_height(Size::Flex(1)),
+                        prev,
+                        false,
+                        true,
+                        false,
+                    );
+                    ui.zstack(LayoutStyle::fill(), |ui| {
+                        zone_box(ui, LayoutStyle::fill(), next, false, false, false);
                         ui.vstack(
                             LayoutStyle::fill()
                                 .with_align(Align::Center)
                                 .with_justify(Justify::Center),
                             |ui| {
-                                ui.panel(
-                                    LayoutStyle::fixed(14, 22),
-                                    BoxStyle::dashed(Some(next_fill), border, 1).with_dash(3, 2),
-                                    |_| {},
+                                zone_box(
+                                    ui,
+                                    LayoutStyle::fixed((w * 28) / 100, (h * 46) / 100),
+                                    menu,
+                                    true,
+                                    false,
+                                    true,
                                 );
                             },
                         );
                     });
-                }
-                TapZonePreset::FullScreenAdvance => {
-                    ui.vstack(LayoutStyle::fill().with_align(Align::Center), |ui| {
-                        ui.panel(
-                            LayoutStyle::fixed(18, 14),
-                            BoxStyle::dashed(Some(next_fill), border, 1).with_dash(3, 2),
-                            |_| {},
-                        );
-                    });
-                }
-                TapZonePreset::LShaped => {
-                    ui.vstack(LayoutStyle::fill(), |ui| {
-                        ui.hstack(
-                            LayoutStyle::fill_width().with_height(Size::Fixed(30)),
-                            |ui| {
-                                ui.panel(
-                                    LayoutStyle::default()
-                                        .with_width(Size::Fixed(10))
-                                        .with_height(Size::Flex(1)),
-                                    BoxStyle::solid(prev_fill),
-                                    |_| {},
-                                );
-                                ui.panel(
-                                    LayoutStyle::default()
-                                        .with_width(Size::Fixed(14))
-                                        .with_height(Size::Flex(1)),
-                                    BoxStyle::dashed(Some(next_fill), border, 1).with_dash(3, 2),
-                                    |_| {},
-                                );
-                            },
-                        );
-                        ui.spacer(Size::Flex(1), Size::Flex(1));
-                    });
-                }
-                TapZonePreset::SwipeOnly => {
-                    ui.hstack(
+                });
+            }
+            TapZonePreset::FullScreenAdvance => {
+                // Full screen next with top-center dashed menu box.
+                ui.zstack(LayoutStyle::fill(), |ui| {
+                    zone_box(ui, LayoutStyle::fill(), next, false, false, false);
+                    ui.vstack(
                         LayoutStyle::fill()
+                            .with_padding(Edges::new(4, 0, 0, 0))
                             .with_align(Align::Center)
-                            .with_justify(Justify::Center),
+                            .with_justify(Justify::Start),
                         |ui| {
-                            ui.panel(
-                                LayoutStyle::fixed(14, 44),
-                                BoxStyle::dashed(Some(next_fill), border, 1).with_dash(3, 2),
-                                |_| {},
+                            zone_box(
+                                ui,
+                                LayoutStyle::fixed((w * 54) / 100, (h * 26) / 100),
+                                menu,
+                                true,
+                                false,
+                                false,
                             );
                         },
                     );
-                }
-            },
-        );
-    };
-    if inverted {
-        ui.panel(
-            LayoutStyle::fixed(40, 52)
-                .with_align(Align::Center)
-                .with_justify(Justify::Center),
-            BoxStyle::solid(t.palette.paper),
-            draw_inner,
-        );
-    } else {
-        draw_inner(ui);
-    }
+                });
+            }
+            TapZonePreset::LShaped => {
+                // Top 62%: left prev (solid dark) + center menu (dashed) + right next; Bottom 38%: next.
+                let top_h = (h * 62) / 100;
+                let side_w = (w * 30) / 100;
+                let mid_w = w.saturating_sub(side_w * 2);
+                ui.vstack(LayoutStyle::fill(), |ui| {
+                    ui.hstack(
+                        LayoutStyle::fill_width().with_height(Size::Fixed(top_h)),
+                        |ui| {
+                            zone_box(
+                                ui,
+                                LayoutStyle::default()
+                                    .with_width(Size::Fixed(side_w))
+                                    .with_height(Size::Flex(1)),
+                                prev,
+                                false,
+                                true,
+                                false,
+                            );
+                            zone_box(
+                                ui,
+                                LayoutStyle::default()
+                                    .with_width(Size::Fixed(mid_w))
+                                    .with_height(Size::Flex(1)),
+                                menu,
+                                true,
+                                false,
+                                true,
+                            );
+                            zone_box(ui, LayoutStyle::fill(), next, false, false, false);
+                        },
+                    );
+                    zone_box(ui, LayoutStyle::fill(), next, false, false, false);
+                });
+            }
+            TapZonePreset::SwipeOnly => {
+                // Left swipe + center dashed menu + right swipe (narrow columns stacked vertically).
+                let side_w = (w * 30) / 100;
+                let mid_w = w.saturating_sub(side_w * 2);
+                ui.hstack(LayoutStyle::fill(), |ui| {
+                    zone_box(
+                        ui,
+                        LayoutStyle::default()
+                            .with_width(Size::Fixed(side_w))
+                            .with_height(Size::Flex(1)),
+                        swipe,
+                        false,
+                        false,
+                        true,
+                    );
+                    zone_box(
+                        ui,
+                        LayoutStyle::default()
+                            .with_width(Size::Fixed(mid_w))
+                            .with_height(Size::Flex(1)),
+                        menu,
+                        true,
+                        false,
+                        true,
+                    );
+                    zone_box(ui, LayoutStyle::fill(), swipe, false, false, true);
+                });
+            }
+        },
+    );
 }

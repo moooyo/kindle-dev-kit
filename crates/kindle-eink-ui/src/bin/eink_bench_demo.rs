@@ -341,7 +341,7 @@ impl EinkApp for DemoApp {
                     page_header(
                         ui,
                         "Kindle Library",
-                        Some((IconId::Menu, DemoAction::Noop)),
+                        Some((IconId::List, DemoAction::Noop)),
                         Some((IconId::Search, DemoAction::OpenSearch)),
                     );
                     if self.suite == SuiteMode::Full {
@@ -403,7 +403,17 @@ impl EinkApp for DemoApp {
                             0,
                         );
                     } else {
-                        pager(ui, 1, 3, false, None, None, Some(DemoAction::Noop));
+                        pager(
+                            ui,
+                            &kindle_eink_ui::widgets::PagerModel {
+                                current_page: 1,
+                                total_pages: 3,
+                                jump_open: false,
+                                on_prev: None,
+                                on_open_jump: None,
+                                on_next: Some(DemoAction::Noop),
+                            },
+                        );
                     }
                 });
             }
@@ -588,18 +598,29 @@ impl EinkApp for DemoApp {
                                     &ChapterRowModel {
                                         index_label: num,
                                         title,
-                                        sub_line: None,
+                                        progress_label: None,
                                         is_current: self.current_chapter == idx,
                                         is_read: idx < self.current_chapter,
                                         has_bookmark: false,
                                         trailing: ChapterTrailing::Text(meta),
                                         batch_selected: None,
                                         enabled: true,
+                                        row_height: None,
                                         on_tap: Some(DemoAction::SelectChapter(idx)),
                                     },
                                 );
                             }
-                            pager(ui, 1, 4, false, None, None, Some(DemoAction::Noop));
+                            pager(
+                                ui,
+                                &kindle_eink_ui::widgets::PagerModel {
+                                    current_page: 1,
+                                    total_pages: 4,
+                                    jump_open: false,
+                                    on_prev: None,
+                                    on_open_jump: None,
+                                    on_next: Some(DemoAction::Noop),
+                                },
+                            );
                         },
                     );
                 });

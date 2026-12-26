@@ -69,6 +69,18 @@ pub fn status_bar<A>(ui: &mut Ui<'_, A>, status: &SystemStatusSnapshot) -> NodeI
     )
 }
 
+/// Optional head-row pager embedded inside [`page_header_with_pager`] directly
+/// left of the header's right-side action buttons (`03-components.md` §B2 & §C3).
+#[derive(Clone)]
+pub struct HeaderPager<A> {
+    pub current_page: usize,
+    pub total_pages: usize,
+    pub jump_open: bool,
+    pub on_prev: Option<A>,
+    pub on_open_jump: Option<A>,
+    pub on_next: Option<A>,
+}
+
 /// One right-hand action slot inside [`page_header_multi`].
 #[derive(Clone)]
 pub enum HeaderAction<'a, A> {
@@ -88,14 +100,17 @@ pub enum HeaderAction<'a, A> {
 }
 
 /// B2 · Page header (`72 / 60`) with `2px ink` bottom border, bold `title`
-/// text, optional left icon button (e.g. `Back`), and 0..N right actions.
-pub fn page_header_multi<A: Clone>(
+/// text, optional left icon button (e.g. `Back`), optional inline head-row
+/// [`HeaderPager`] directly left of `right_actions`, and `0..=2` right actions.
+pub fn page_header_with_pager<A: Clone>(
     ui: &mut Ui<'_, A>,
     title: &str,
     left_action: Option<(IconId, A)>,
+    header_pager: Option<HeaderPager<A>>,
     right_actions: &[HeaderAction<'_, A>],
 ) -> NodeId {
     let t = *ui.theme();
+    let show_pager = header_pager.as_ref().is_some_and(|p| p.total_pages > 1);
     ui.vstack(
         LayoutStyle::fill_width().with_height(Size::Fixed(t.header_height)),
         |ui| {
@@ -128,12 +143,27 @@ pub fn page_header_multi<A: Clone>(
                                 },
                             );
 
-                            if !right_actions.is_empty() {
+                            if show_pager || !right_actions.is_empty() {
                                 ui.hstack(
                                     LayoutStyle::default()
                                         .with_align(Align::Center)
-                                        .with_gap(t.gap_sm),
+                                        .with_gap(6),
                                     |ui| {
+                                        if let Some(hp) = header_pager
+                                            && hp.total_pages > 1
+                                        {
+                                            crate::widgets::list_kit::pager(
+                                                ui,
+                                                &crate::widgets::list_kit::PagerModel {
+                                                    current_page: hp.current_page,
+                                                    total_pages: hp.total_pages,
+                                                    jump_open: hp.jump_open,
+                                                    on_prev: hp.on_prev,
+                                                    on_open_jump: hp.on_open_jump,
+                                                    on_next: hp.on_next,
+                                                },
+                                            );
+                                        }
                                         for act in right_actions {
                                             match act {
                                                 HeaderAction::Icon {
@@ -239,6 +269,17 @@ pub fn page_header_multi<A: Clone>(
             );
         },
     )
+}
+
+/// B2 · Page header (`72 / 60`) with `2px ink` bottom border, bold `title`
+/// text, optional left icon button (e.g. `Back`), and 0..N right actions.
+pub fn page_header_multi<A: Clone>(
+    ui: &mut Ui<'_, A>,
+    title: &str,
+    left_action: Option<(IconId, A)>,
+    right_actions: &[HeaderAction<'_, A>],
+) -> NodeId {
+    page_header_with_pager(ui, title, left_action, None, right_actions)
 }
 
 /// B2 · Convenience single-right-action page header.
@@ -412,9 +453,15 @@ fn tab_strip_inner<A: Clone>(
                             } else {
                                 t.palette.secondary
                             };
+                            // Hug label width cleanly for active underline bar AND size each
+                            // left-aligned tab by its own label width + uniform 24dp gap so
+                            // 3-char labels (`已缓存`/`已下载`) never crowd adjacent tabs (`书签`),
+                            // while preserving P15 zero-shift across active/inactive states.
+                            let bar_w = estimate_text_width(label, t.caption_size).max(28);
+                            let align_left = fixed_tab_width.is_some();
                             let mut tab_layout = LayoutStyle::default().with_height(Size::Flex(1));
                             tab_layout.width = match fixed_tab_width {
-                                Some(w) => Size::Fixed(w.max(t.touch)),
+                                Some(_) => Size::Fixed(bar_w.saturating_add(24).max(t.touch)),
                                 None => Size::Flex(1),
                             };
                             let tab = ui.panel(
@@ -423,30 +470,43 @@ fn tab_strip_inner<A: Clone>(
                                     .with_surface_class(SurfaceClass::Binary),
                                 |ui| {
                                     ui.vstack(
-                                        LayoutStyle::fill().with_align(Align::Center),
+                                        LayoutStyle::fill().with_align(if align_left {
+                                            Align::Start
+                                        } else {
+                                            Align::Center
+                                        }),
                                         |ui| {
                                             ui.vstack(
                                                 LayoutStyle::fill()
-                                                    .with_align(Align::Center)
+                                                    .with_align(if align_left {
+                                                        Align::Start
+                                                    } else {
+                                                        Align::Center
+                                                    })
                                                     .with_justify(Justify::Center),
                                                 |ui| {
                                                     ui.text(
                                                         label,
                                                         TextStyle::new(t.caption_size, fg)
                                                             .with_bold(active)
-                                                            .with_align(TextAlign::Center)
+                                                            .with_align(if align_left {
+                                                                TextAlign::Left
+                                                            } else {
+                                                                TextAlign::Center
+                                                            })
                                                             .with_max_lines(1),
                                                     );
                                                 },
                                             );
                                             ui.panel(
-                                                LayoutStyle::fill_width().with_height(Size::Fixed(
+                                                LayoutStyle::fixed(
+                                                    if active { bar_w } else { 0 },
                                                     if active {
                                                         t.selected_bar_width
                                                     } else {
                                                         0
                                                     },
-                                                )),
+                                                ),
                                                 if active {
                                                     BoxStyle::solid(t.palette.accent_bg)
                                                 } else {
@@ -486,7 +546,15 @@ pub struct FilterOverflowPlan {
     pub tab_width: u16,
 }
 
-/// Compute single-line fixed-width filter slots without horizontal scrolling
+fn estimate_text_width(s: &str, font_px: u16) -> u16 {
+    let mut units = 0u32;
+    for ch in s.chars() {
+        units += if ch.is_ascii() { 6 } else { 10 };
+    }
+    (units * u32::from(font_px)).div_ceil(10) as u16
+}
+
+/// Compute single-line compact filter slots without horizontal scrolling
 /// (B4 / `05-pages.md` §1). When the active filter lives in the overflow set,
 /// it is swapped into the last visible slot so exactly one tab shows selected.
 pub fn plan_filter_tabs(
@@ -504,25 +572,23 @@ pub fn plan_filter_tabs(
             tab_width: min_touch,
         };
     }
-    let estimate_w = |s: &str| -> u16 {
-        let mut units = 0u32;
-        for ch in s.chars() {
-            units += if ch.is_ascii() { 6 } else { 11 };
-        }
-        let px = (units * u32::from(caption_px)).div_ceil(10) as u16;
-        px.saturating_add(24).max(min_touch)
+    let slot_w = |s: &str| -> u16 {
+        estimate_text_width(s, caption_px)
+            .saturating_add(30)
+            .max(min_touch)
     };
+    let more_w = slot_w(more_label);
+    let total_natural: u16 = labels.iter().map(|s| slot_w(s)).sum();
     let max_label_w = labels
         .iter()
         .copied()
         .chain(std::iter::once(more_label))
-        .map(estimate_w)
+        .map(slot_w)
         .max()
         .unwrap_or(min_touch);
     let tab_width = max_label_w.min(available_width.max(min_touch));
-    let max_slots = ((available_width / tab_width) as usize).max(1);
 
-    if labels.len() <= max_slots {
+    if total_natural <= available_width {
         return FilterOverflowPlan {
             visible_indices: (0..labels.len()).collect(),
             overflow_indices: Vec::new(),
@@ -530,9 +596,20 @@ pub fn plan_filter_tabs(
         };
     }
 
-    // Reserve the final slot for `more_overflow` (`更多…`).
-    let visible_slots = max_slots.saturating_sub(1).max(1);
-    let mut visible: Vec<usize> = (0..visible_slots).collect();
+    // Reserve space for `more_overflow` (`更多…`) flush right.
+    let budget = available_width.saturating_sub(more_w);
+    let mut visible = Vec::new();
+    let mut used = 0u16;
+    for (idx, lbl) in labels.iter().enumerate() {
+        let w = slot_w(lbl);
+        if visible.is_empty() || used.saturating_add(w) <= budget {
+            visible.push(idx);
+            used = used.saturating_add(w);
+        } else {
+            break;
+        }
+    }
+    let visible_slots = visible.len().max(1);
     let mut overflow: Vec<usize> = (visible_slots..labels.len()).collect();
 
     if active_idx < labels.len() && !visible.contains(&active_idx) {
@@ -563,6 +640,34 @@ pub fn filter_tab_strip<A: Clone>(
     more_open: bool,
     on_open_more: Option<A>,
 ) -> (NodeId, FilterOverflowPlan) {
+    let strip_h = ui.theme().tab_strip_height;
+    filter_tab_strip_with_height(
+        ui,
+        filters,
+        active_idx,
+        available_width,
+        strip_h,
+        weak_bottom_rule,
+        more_label,
+        more_open,
+        on_open_more,
+    )
+}
+
+/// Variant of [`filter_tab_strip`] accepting an explicit strip height (e.g.
+/// `64 / 52` on the Shelf per `05-pages.md` §1).
+#[allow(clippy::too_many_arguments)]
+pub fn filter_tab_strip_with_height<A: Clone>(
+    ui: &mut Ui<'_, A>,
+    filters: &[(&str, A)],
+    active_idx: usize,
+    available_width: u16,
+    strip_height: u16,
+    weak_bottom_rule: bool,
+    more_label: &str,
+    more_open: bool,
+    on_open_more: Option<A>,
+) -> (NodeId, FilterOverflowPlan) {
     let t = *ui.theme();
     let labels: Vec<&str> = filters.iter().map(|(l, _)| *l).collect();
     let plan = plan_filter_tabs(
@@ -586,7 +691,7 @@ pub fn filter_tab_strip<A: Clone>(
         .unwrap_or(0);
 
     let has_more = !plan.overflow_indices.is_empty();
-    let strip_h = t.tab_strip_height.max(t.touch);
+    let strip_h = strip_height.max(t.touch);
     let rule_color = if weak_bottom_rule {
         t.palette.weak_line
     } else {
@@ -597,77 +702,105 @@ pub fn filter_tab_strip<A: Clone>(
         LayoutStyle::fill_width().with_height(Size::Fixed(strip_h)),
         |ui| {
             ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
-                ui.hstack(LayoutStyle::fill(), |ui| {
-                    for (pos, (label, action)) in rendered.drain(..).enumerate() {
-                        let active = pos == active_pos;
-                        let fg = if active {
-                            t.palette.ink
-                        } else {
-                            t.palette.secondary
-                        };
-                        let tab = ui.panel(
-                            LayoutStyle::fixed(plan.tab_width, strip_h.saturating_sub(t.rule_width)),
-                            BoxStyle::solid(t.palette.paper)
-                                .with_surface_class(SurfaceClass::Binary),
-                            |ui| {
-                                ui.vstack(LayoutStyle::fill().with_align(Align::Center), |ui| {
-                                    ui.vstack(
-                                        LayoutStyle::fill()
-                                            .with_align(Align::Center)
-                                            .with_justify(Justify::Center),
-                                        |ui| {
-                                            ui.text(
-                                                label,
-                                                TextStyle::new(t.caption_size, fg)
-                                                    .with_bold(active)
-                                                    .with_align(TextAlign::Center)
-                                                    .with_max_lines(1),
-                                            );
-                                        },
-                                    );
-                                    ui.panel(
-                                        LayoutStyle::fill_width().with_height(Size::Fixed(
-                                            if active { t.selected_bar_width } else { 0 },
-                                        )),
-                                        if active {
-                                            BoxStyle::solid(t.palette.accent_bg)
-                                        } else {
-                                            BoxStyle::default()
-                                        },
-                                        |_| {},
-                                    );
-                                });
-                            },
-                        );
-                        ui.on_touch(tab, action, PressStyle::None);
-                    }
-
-                    if has_more
-                        && let Some(more_act) = on_open_more
-                    {
-                        let (bg, fg) = if more_open {
-                            (t.palette.accent_bg, t.palette.accent_fg)
-                        } else {
-                            (t.palette.paper, t.palette.secondary)
-                        };
-                        let more_btn = ui.panel(
-                            LayoutStyle::fixed(plan.tab_width, strip_h.saturating_sub(t.rule_width))
-                                .with_align(Align::Center)
-                                .with_justify(Justify::Center),
-                            BoxStyle::solid(bg).with_surface_class(SurfaceClass::Binary),
-                            |ui| {
-                                ui.text(
-                                    more_label,
-                                    TextStyle::new(t.caption_size, fg)
-                                        .with_bold(more_open)
-                                        .with_align(TextAlign::Center)
-                                        .with_max_lines(1),
+                ui.hstack(
+                    LayoutStyle::fill().with_justify(Justify::SpaceBetween),
+                    |ui| {
+                        ui.hstack(LayoutStyle::default().with_height(Size::Flex(1)), |ui| {
+                            for (pos, (label, action)) in rendered.drain(..).enumerate() {
+                                let active = pos == active_pos;
+                                let fg = if active {
+                                    t.palette.ink
+                                } else {
+                                    t.palette.secondary
+                                };
+                                let txt_w = estimate_text_width(label, t.caption_size).max(28);
+                                let slot_w = txt_w.saturating_add(30).max(t.touch);
+                                let tab = ui.panel(
+                                    LayoutStyle::fixed(
+                                        slot_w,
+                                        strip_h.saturating_sub(t.rule_width),
+                                    ),
+                                    BoxStyle::solid(t.palette.paper)
+                                        .with_surface_class(SurfaceClass::Binary),
+                                    |ui| {
+                                        ui.vstack(
+                                            LayoutStyle::fill().with_align(Align::Start),
+                                            |ui| {
+                                                ui.vstack(
+                                                    LayoutStyle::fill()
+                                                        .with_align(Align::Start)
+                                                        .with_justify(Justify::Center),
+                                                    |ui| {
+                                                        ui.text(
+                                                            label,
+                                                            TextStyle::new(t.caption_size, fg)
+                                                                .with_bold(active)
+                                                                .with_align(TextAlign::Left)
+                                                                .with_max_lines(1),
+                                                        );
+                                                    },
+                                                );
+                                                ui.panel(
+                                                    LayoutStyle::fixed(
+                                                        if active { txt_w } else { 0 },
+                                                        if active {
+                                                            t.selected_bar_width
+                                                        } else {
+                                                            0
+                                                        },
+                                                    ),
+                                                    if active {
+                                                        BoxStyle::solid(t.palette.accent_bg)
+                                                    } else {
+                                                        BoxStyle::default()
+                                                    },
+                                                    |_| {},
+                                                );
+                                            },
+                                        );
+                                    },
                                 );
-                            },
-                        );
-                        ui.on_touch(more_btn, more_act, PressStyle::InvertBinary);
-                    }
-                });
+                                ui.on_touch(tab, action, PressStyle::None);
+                            }
+                        });
+
+                        if has_more
+                            && let Some(more_act) = on_open_more
+                        {
+                            let (bg, fg) = if more_open {
+                                (t.palette.accent_bg, t.palette.accent_fg)
+                            } else {
+                                (t.palette.paper, t.palette.secondary)
+                            };
+                            let more_w = estimate_text_width(more_label, t.caption_size)
+                                .saturating_add(16)
+                                .max(t.touch);
+                            let more_btn = ui.panel(
+                                LayoutStyle::fixed(
+                                    more_w,
+                                    strip_h.saturating_sub(t.rule_width),
+                                )
+                                .with_align(if more_open { Align::Center } else { Align::End })
+                                .with_justify(Justify::Center),
+                                BoxStyle::solid(bg).with_surface_class(SurfaceClass::Binary),
+                                |ui| {
+                                    ui.text(
+                                        more_label,
+                                        TextStyle::new(t.caption_size, fg)
+                                            .with_bold(more_open)
+                                            .with_align(if more_open {
+                                                TextAlign::Center
+                                            } else {
+                                                TextAlign::Right
+                                            })
+                                            .with_max_lines(1),
+                                    );
+                                },
+                            );
+                            ui.on_touch(more_btn, more_act, PressStyle::InvertBinary);
+                        }
+                    },
+                );
             });
             ui.panel(
                 LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
@@ -677,4 +810,73 @@ pub fn filter_tab_strip<A: Clone>(
         },
     );
     (id, plan)
+}
+
+/// B4 · Full-width drop-down filter panel opened by `更多…` (`03-components.md`
+/// §B4, `S-*-F3-ShelfChips`): displays **all** filters in a `4 / 3` column grid
+/// of touch-height `2px`-framed cells with selected inverted, no title row, and
+/// no close button (tapping `更多…` or outside dismisses it).
+pub fn filter_dropdown_panel<A: Clone>(
+    ui: &mut Ui<'_, A>,
+    filters: &[(&str, A)],
+    active_idx: usize,
+) -> NodeId {
+    let t = *ui.theme();
+    let cols: u16 = if t.scribe { 4 } else { 3 };
+    let gap: u16 = if t.scribe { 12 } else { 8 };
+    let pad_v: u16 = if t.scribe { 18 } else { 14 };
+
+    // Full-width band with top & bottom horizontal rules only (no left/right
+    // vertical side borders, `S-*-F3-ShelfChips`).
+    ui.vstack(LayoutStyle::fill_width(), |ui| {
+        ui.panel(
+            LayoutStyle::fill_width().with_height(Size::Fixed(t.popup_border)),
+            BoxStyle::solid(t.palette.accent_bg),
+            |_| {},
+        );
+        ui.panel(
+            LayoutStyle::fill_width().with_padding(Edges::vh(pad_v, t.margin)),
+            BoxStyle::solid(t.palette.paper),
+            |ui| {
+                ui.grid_with_gaps(cols, gap, gap, LayoutStyle::fill_width(), |ui| {
+                    for (idx, (label, action)) in filters.iter().enumerate() {
+                        let selected = idx == active_idx;
+                        let (bg, border, fg) = if selected {
+                            (
+                                t.palette.accent_bg,
+                                t.palette.accent_bg,
+                                t.palette.accent_fg,
+                            )
+                        } else {
+                            (t.palette.paper, t.palette.ink, t.palette.ink)
+                        };
+                        let cell = ui.panel(
+                            LayoutStyle::fill_width()
+                                .with_height(Size::Fixed(t.touch))
+                                .with_padding(Edges::vh(0, t.gap_sm))
+                                .with_align(Align::Center)
+                                .with_justify(Justify::Center),
+                            BoxStyle::bordered(Some(bg), border, t.control_border)
+                                .with_surface_class(SurfaceClass::Binary),
+                            |ui| {
+                                ui.text(
+                                    label,
+                                    TextStyle::new(t.caption_size, fg)
+                                        .with_bold(selected)
+                                        .with_align(TextAlign::Center)
+                                        .with_max_lines(1),
+                                );
+                            },
+                        );
+                        ui.on_touch(cell, action.clone(), PressStyle::InvertBinary);
+                    }
+                });
+            },
+        );
+        ui.panel(
+            LayoutStyle::fill_width().with_height(Size::Fixed(t.popup_border)),
+            BoxStyle::solid(t.palette.accent_bg),
+            |_| {},
+        );
+    })
 }

@@ -9,3 +9,9 @@ description = "Compile-time shared Kindle E-ink non-reader application shell tem
 [dependencies]
 kindle-eink-ui = { path = "../kindle-eink-ui" }
 kindle-hw = { path = "../kindle-hw" }
+
+[dev-dependencies]
+kindle-book-kit = { path = "../kindle-book-kit" }
+kindle-ime = { path = "../kindle-ime" }
+kindle-reader-kit = { path = "../kindle-reader-kit" }
+kindle-text-layout = { path = "../kindle-text-layout" }

@@ -1,9 +1,10 @@
-//! Strict App-injected UI string tables for `kindle-reader-kit` (Decision D1=C).
+//! Strict App-injected UI string tables for `kindle-reader-kit` (Decision D1=C,
+//! 2026-12-25 handoff).
 //!
 //! Zero hardcoded user-visible UI strings exist in production reader chrome,
-//! panels, drawers, chapter strip, or lightbox code.
+//! panels, drawers, chapter strip, status boxes, or lightbox code.
 
-use kindle_eink_ui::i18n::ListKitStrings;
+use kindle_eink_ui::i18n::{ListKitStrings, format_template};
 
 fn require_key(
     get: &mut impl FnMut(&'static str) -> Option<String>,
@@ -22,6 +23,8 @@ fn require_key(
 pub struct ReaderStrings {
     pub list: ListKitStrings,
     pub back: String,
+    pub cancel: String,
+    pub retry: String,
 
     // Bottom bar kit tabs
     pub tab_toc: String,
@@ -33,7 +36,7 @@ pub struct ReaderStrings {
     pub drawer_toc: String,
     pub drawer_bookmarks: String,
     pub drawer_bookmarks_empty_title: String,
-    pub drawer_bookmarks_empty_desc: String,
+    pub drawer_add_bookmark: String,
 
     // Display panel (shared with Settings -> Display & Refresh)
     pub display_frontlight: String,
@@ -64,6 +67,7 @@ pub struct ReaderStrings {
     pub text_font_hei: String,
     pub text_font_system: String,
     pub text_font_more: String,
+    pub text_font_picker_title_fmt: String,
     pub text_font_import: String,
     pub text_font_src_builtin: String,
     pub text_font_src_system: String,
@@ -121,6 +125,12 @@ pub struct ReaderStrings {
 
     // Lightbox
     pub lightbox_reset: String,
+
+    // In-page loading & failure status boxes (`R14`, `R15`, `C9`, `C10`)
+    pub loading_chapter: String,
+    pub loading_page_fmt: String,
+    pub failed_chapter: String,
+    pub failed_page_fmt: String,
 }
 
 impl ReaderStrings {
@@ -130,6 +140,8 @@ impl ReaderStrings {
         Ok(Self {
             list: ListKitStrings::from_lookup(&mut get)?,
             back: require_key(&mut get, "suite.common.back")?,
+            cancel: require_key(&mut get, "suite.common.cancel")?,
+            retry: require_key(&mut get, "suite.common.retry")?,
 
             tab_toc: require_key(&mut get, "suite.reader.tab_toc")?,
             tab_display: require_key(&mut get, "suite.reader.tab_display")?,
@@ -142,10 +154,7 @@ impl ReaderStrings {
                 &mut get,
                 "suite.reader.drawer_bookmarks_empty_title",
             )?,
-            drawer_bookmarks_empty_desc: require_key(
-                &mut get,
-                "suite.reader.drawer_bookmarks_empty_desc",
-            )?,
+            drawer_add_bookmark: require_key(&mut get, "suite.reader.drawer_add_bookmark")?,
 
             display_frontlight: require_key(&mut get, "suite.reader.display_frontlight")?,
             display_warmth: require_key(&mut get, "suite.reader.display_warmth")?,
@@ -180,6 +189,10 @@ impl ReaderStrings {
             text_font_hei: require_key(&mut get, "suite.reader.text_font_hei")?,
             text_font_system: require_key(&mut get, "suite.reader.text_font_system")?,
             text_font_more: require_key(&mut get, "suite.reader.text_font_more")?,
+            text_font_picker_title_fmt: require_key(
+                &mut get,
+                "suite.reader.text_font_picker_title_fmt",
+            )?,
             text_font_import: require_key(&mut get, "suite.reader.text_font_import")?,
             text_font_src_builtin: require_key(&mut get, "suite.reader.text_font_src_builtin")?,
             text_font_src_system: require_key(&mut get, "suite.reader.text_font_src_system")?,
@@ -240,7 +253,27 @@ impl ReaderStrings {
             strip_next: require_key(&mut get, "suite.reader.strip_next")?,
 
             lightbox_reset: require_key(&mut get, "suite.reader.lightbox_reset")?,
+
+            loading_chapter: require_key(&mut get, "suite.reader.loading_chapter")?,
+            loading_page_fmt: require_key(&mut get, "suite.reader.loading_comic_page_fmt")?,
+            failed_chapter: require_key(&mut get, "suite.reader.failed_chapter")?,
+            failed_page_fmt: require_key(&mut get, "suite.reader.failed_comic_page_fmt")?,
         })
+    }
+
+    pub fn font_picker_title(&self, count: usize) -> String {
+        let s = count.to_string();
+        format_template(&self.text_font_picker_title_fmt, &[("count", &s)])
+    }
+
+    pub fn loading_page(&self, page_1based: usize) -> String {
+        let s = page_1based.max(1).to_string();
+        format_template(&self.loading_page_fmt, &[("page", &s)])
+    }
+
+    pub fn failed_page(&self, page_1based: usize) -> String {
+        let s = page_1based.max(1).to_string();
+        format_template(&self.failed_page_fmt, &[("page", &s)])
     }
 }
 

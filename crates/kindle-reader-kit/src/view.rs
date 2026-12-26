@@ -19,10 +19,12 @@ use kindle_eink_ui::types::{
     SurfaceClass, TextAlign, TextStyle,
 };
 use kindle_eink_ui::widgets::{
-    ButtonVariant, ChapterRowModel, ChapterTrailing, JumpPageEntry, SegmentMode, action_button,
-    action_button_styled, bar_button, bookmark_row, cell_slider, chapter_row, continuous_slider,
-    continuous_slider_with_value_width, empty_state, icon_button, inline_switch, jump_list, pager,
-    segmented_control_with_mode, status_bar, tab_strip_borderless, toast_overlay,
+    BookmarkRowModel, ButtonVariant, ChapterRowModel, ChapterTrailing, JumpPageEntry, PagerModel,
+    SegmentMode, StatusBoxButton, StatusBoxMode, action_button, action_button_styled,
+    bar_button_fixed, bookmark_row_with_undo_padding, cell_slider, chapter_row_with_padding,
+    continuous_slider, continuous_slider_bare, empty_state, icon_button, inline_switch,
+    jump_list_overlay, pager, segmented_control_with_mode, status_bar, status_box,
+    tab_strip_borderless, toast_overlay, vector_step_button,
 };
 use kindle_hw::refresh_policy::RefreshPreset;
 use kindle_hw::status::SystemStatusSnapshot;
@@ -30,18 +32,18 @@ use kindle_imaging::SpatialDither;
 
 use crate::control::{
     ChineseScript, ComicControlState, ComicDirection, ComicLayoutMode, ControlProfile, PanelRow,
-    READER_FULL_REFRESH_INTERVALS, ReaderAction, ReaderAppTab, ReaderDrawerState, ReaderDrawerTab,
-    ReaderFontEntry, ReaderFontSource, ReaderMode, ReaderPanelTab, TextAlignment, TextControlState,
-    TextOrientation, TocItem,
+    READER_FULL_REFRESH_INTERVALS, ReaderAction, ReaderAppTab, ReaderContentStatus,
+    ReaderDrawerState, ReaderDrawerTab, ReaderFontEntry, ReaderFontSource, ReaderMode,
+    ReaderPanelTab, TextAlignment, TextControlState, TextOrientation, TocItem,
 };
 use crate::controller::ReaderController;
 use crate::i18n::ReaderStrings;
 use crate::scene::{ImageLightboxState, PageScene};
 
-/// Canonical rows per page in the left TOC / Bookmarks drawer (`16` KS1 / `12`
-/// KPW6, `06-reader.md` §6).
+/// Canonical rows per page in the left TOC / Bookmarks drawer (`17` KS1 / `13`
+/// KPW6, 2026-12-25 handoff `06-reader.md` §6).
 pub const fn reader_drawer_rows_per_page(theme: &ThemeMetrics) -> usize {
-    if theme.scribe { 16 } else { 12 }
+    if theme.scribe { 17 } else { 13 }
 }
 
 /// Optional contextual data passed into [`render_reader_view_mapped`].
@@ -51,8 +53,14 @@ pub struct ReaderRenderExtras<'a> {
     pub author: Option<&'a str>,
     /// Optional discovered fonts rendered when the in-panel font picker is open.
     pub discovered_fonts: &'a [ReaderFontEntry],
-    /// Optional transient toast message (floats 24px above lowest chrome).
+    /// Optional transient toast message (`40px` above bottom edge when no bar,
+    /// `24px` above lowest chrome otherwise).
     pub toast_msg: Option<&'a str>,
+    /// In-page content loading / failure status (`R14`, `R15`, `C9`, `C10`).
+    pub content_status: ReaderContentStatus,
+    /// Optional active search keyword highlighted in place with inverted black
+    /// ground / white ink (`S-*-R16-Hit`, zero reflow).
+    pub search_highlight: Option<&'a str>,
 }
 
 /// Render the unified reader view when the host app's `EinkApp::Action` is
@@ -94,15 +102,24 @@ where
 
     // 2. Pure immersive reading: zero-overhead direct scanout for comics,
     //    clean content + muted footer for text (no status bar, P23).
+    //    In-page loading/failure status boxes (`R14/R15/C9/C10`) and toasts
+    //    overlay cleanly without locking gestures.
     if !controller.is_any_menu_open() {
-        let base = render_content_layer(ui, controller, scene, true);
-        if extras.toast_msg.is_some() {
-            return ui.zstack(LayoutStyle::fill(), |ui| {
-                render_content_layer(ui, controller, scene, true);
-                toast_overlay(ui, extras.toast_msg, 0);
-            });
+        let has_status = extras.content_status != ReaderContentStatus::Ready;
+        if !has_status && extras.toast_msg.is_none() {
+            return render_content_layer(ui, controller, scene, extras.search_highlight, true);
         }
-        return base;
+        return ui.zstack(LayoutStyle::fill(), |ui| {
+            if has_status {
+                // R14/R15/C9/C10: do NOT paint stale page content behind the
+                // loading/failure status box; render a clean paper canvas
+                // (+ chapter header & footer for Text mode).
+                render_status_paper_canvas(ui, controller, &extras.content_status, strings, map_action);
+            } else {
+                render_content_layer(ui, controller, scene, extras.search_highlight, true);
+            }
+            toast_overlay(ui, extras.toast_msg, 0);
+        });
     }
 
     // 3. Menu / Panel / Left-Drawer state: status bar stays visible (P23).
@@ -112,8 +129,12 @@ where
     let toast_obstacle = compute_toast_obstacle_height(&t, controller, show_comic_strip);
 
     ui.zstack(LayoutStyle::fill(), |ui| {
-        // Content layer behind chrome.
-        render_content_layer(ui, controller, scene, false);
+        // Content layer behind chrome (or clean status canvas when loading/failed).
+        if extras.content_status != ReaderContentStatus::Ready {
+            render_status_paper_canvas(ui, controller, &extras.content_status, strings, map_action);
+        } else {
+            render_content_layer(ui, controller, scene, extras.search_highlight, false);
+        }
 
         // Full-screen transparent backdrop behind chrome: tapping page closes
         // bars, panel, and drawer in one step without turning the page (06 §1).
@@ -121,9 +142,15 @@ where
         ui.on_touch(backdrop, map_action(ReaderAction::CloseChrome), PressStyle::None);
 
         if drawer_open {
-            // Left drawer mode: status bar stays; top & bottom bars are hidden (06 §6).
+            // Left drawer mode: status bar stays with a crisp bottom hairline;
+            // top & bottom bars are hidden (06 §6, `S-*-R3-Toc`).
             ui.vstack(LayoutStyle::fill(), |ui| {
                 status_bar(ui, extras.status);
+                ui.panel(
+                    LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
+                    BoxStyle::solid(t.palette.weak_line),
+                    |_| {},
+                );
                 match controller.panel.drawer {
                     ReaderDrawerState::Open(ReaderDrawerTab::Toc) => {
                         render_toc_bookmark_drawer(
@@ -188,10 +215,11 @@ where
     })
 }
 
-/// Reusable left-docked reader drawer shell (`463px` KS1 / `538px` KPW6, `2px
-/// accent_bg` right border, transparent right dismiss strip). Shared by the
-/// built-in `目录 | 书签` drawer and app-specific drawers such as WeRead's
-/// "本章想法" drawer (`D2=C`).
+/// Reusable left-docked reader drawer shell (`463px` KS1 / `538px` KPW6, inner
+/// margin `24 / 20`, `2px accent_bg` right border, transparent right dismiss
+/// strip). Outer container is full-bleed so tab hairlines, row dividers, and
+/// the `6px` current-chapter bar span edge-to-edge (`x=0..drawer_w`), while
+/// header and row contents align to `pad_x`.
 pub fn render_reader_left_drawer<A: Clone>(
     ui: &mut Ui<'_, A>,
     title: &str,
@@ -201,6 +229,7 @@ pub fn render_reader_left_drawer<A: Clone>(
 ) -> NodeId {
     let t = *ui.theme();
     let drawer_w = t.reader_drawer_width();
+    let pad_x = if t.scribe { 24 } else { t.margin };
 
     ui.hstack(LayoutStyle::fill(), |ui| {
         ui.panel(
@@ -210,41 +239,41 @@ pub fn render_reader_left_drawer<A: Clone>(
             BoxStyle::solid(t.palette.paper),
             |ui| {
                 ui.hstack(LayoutStyle::fill(), |ui| {
-                    ui.vstack(
-                        LayoutStyle::fill().with_padding(Edges::vh(t.gap_md, t.margin)),
-                        |ui| {
-                            // Drawer header: title + subtitle + close `×`.
-                            ui.hstack(
-                                LayoutStyle::fill_width()
-                                    .with_align(Align::Center)
-                                    .with_justify(Justify::SpaceBetween)
-                                    .with_gap(t.gap_sm),
-                                |ui| {
-                                    ui.vstack(LayoutStyle::fill_width().with_gap(4), |ui| {
+                    ui.vstack(LayoutStyle::fill(), |ui| {
+                        // Drawer header: title + subtitle + close `×` aligned to `pad_x`.
+                        ui.hstack(
+                            LayoutStyle::fill_width()
+                                .with_padding(Edges::new(
+                                    t.gap_md,
+                                    pad_x.saturating_sub(10),
+                                    t.gap_sm,
+                                    pad_x,
+                                ))
+                                .with_align(Align::Center)
+                                .with_justify(Justify::SpaceBetween)
+                                .with_gap(t.gap_sm),
+                            |ui| {
+                                ui.vstack(LayoutStyle::fill_width().with_gap(4), |ui| {
+                                    ui.text(
+                                        title,
+                                        TextStyle::new(t.title_size, t.palette.ink)
+                                            .with_bold(true)
+                                            .with_max_lines(1),
+                                    );
+                                    if !subtitle.is_empty() {
                                         ui.text(
-                                            title,
-                                            TextStyle::new(t.title_size, t.palette.ink)
-                                                .with_bold(true)
+                                            subtitle,
+                                            TextStyle::new(t.caption_size, t.palette.secondary)
                                                 .with_max_lines(1),
                                         );
-                                        if !subtitle.is_empty() {
-                                            ui.text(
-                                                subtitle,
-                                                TextStyle::new(
-                                                    t.caption_size,
-                                                    t.palette.secondary,
-                                                )
-                                                .with_max_lines(1),
-                                            );
-                                        }
-                                    });
-                                    icon_button(ui, IconId::Close, false, on_close.clone());
-                                },
-                            );
+                                    }
+                                });
+                                icon_button(ui, IconId::Close, false, on_close.clone());
+                            },
+                        );
 
-                            body(ui);
-                        },
-                    );
+                        body(ui);
+                    });
                     // 2px `accent_bg` right edge separating drawer from visible page strip.
                     ui.panel(
                         LayoutStyle::default()
@@ -269,7 +298,8 @@ fn compute_toast_obstacle_height(
     show_comic_strip: bool,
 ) -> u16 {
     if controller.panel.drawer.is_open() {
-        return t.touch;
+        // Drawer uses head-row paging (no bottom pager), so toast floats 40px from edge.
+        return 0;
     }
     match controller.panel.active_tab {
         ReaderPanelTab::None => {
@@ -293,10 +323,167 @@ fn compute_toast_obstacle_height(
     }
 }
 
+fn render_status_paper_canvas<A, F>(
+    ui: &mut Ui<'_, A>,
+    controller: &ReaderController,
+    status: &ReaderContentStatus,
+    strings: &ReaderStrings,
+    map_action: F,
+) where
+    A: Clone,
+    F: Fn(ReaderAction) -> A + Copy,
+{
+    let t = *ui.theme();
+    let is_comic = controller.mode() == ReaderMode::Comic;
+    let page_num = controller.page_index() + 1;
+
+    let (mode, title, detail, buttons): (
+        StatusBoxMode,
+        String,
+        Option<&str>,
+        Vec<StatusBoxButton<'_, A>>,
+    ) = match status {
+        ReaderContentStatus::Ready => return,
+        ReaderContentStatus::Loading {
+            detail,
+            cancellable,
+        } => {
+            let title = if is_comic {
+                strings.loading_page(page_num)
+            } else {
+                strings.loading_chapter.clone()
+            };
+            let mut btns = Vec::new();
+            if *cancellable {
+                btns.push(StatusBoxButton {
+                    label: &strings.cancel,
+                    primary: false,
+                    action: map_action(ReaderAction::CancelLoading),
+                });
+            }
+            (StatusBoxMode::Waiting, title, detail.as_deref(), btns)
+        }
+        ReaderContentStatus::Failed { detail } => {
+            let title = if is_comic {
+                strings.failed_page(page_num)
+            } else {
+                strings.failed_chapter.clone()
+            };
+            let mut btns = Vec::new();
+            if let Some(src_lbl) = controller.panel.app_config.source_label.as_deref()
+                && !src_lbl.is_empty()
+            {
+                btns.push(StatusBoxButton {
+                    label: src_lbl,
+                    primary: false,
+                    action: map_action(ReaderAction::SwitchSource),
+                });
+            }
+            btns.push(StatusBoxButton {
+                label: &strings.retry,
+                primary: true,
+                action: map_action(ReaderAction::RetryLoad),
+            });
+            (StatusBoxMode::Failed, title, detail.as_deref(), btns)
+        }
+    };
+
+    ui.panel(
+        LayoutStyle::fill(),
+        BoxStyle::solid(t.palette.paper),
+        |ui| {
+            if is_comic {
+                // Comic `C9`/`C10`: pure paper ground + centered status box (`560 / 556` wide).
+                ui.vstack(
+                    LayoutStyle::fill()
+                        .with_align(Align::Center)
+                        .with_justify(Justify::Center),
+                    |ui| {
+                        status_box(
+                            ui,
+                            mode,
+                            &title,
+                            detail,
+                            &buttons,
+                            Some(t.status_box_comic_width),
+                        );
+                    },
+                );
+            } else {
+                // Text `R14`/`R15`: pure paper ground + chapter heading at top
+                // + status box at `(64, 168)` KS1 / `(40, 136)` KPW6 + quiet footer.
+                let margins = match &controller.panel.profile {
+                    ControlProfile::Text(txt) => txt.margins,
+                    ControlProfile::Comic(_) => ReaderMargins::for_profile(t.profile),
+                };
+                let box_w = (t.logical_width as u16)
+                    .saturating_sub(margins.left)
+                    .saturating_sub(margins.right);
+                let footer_pct = format!("{}%", controller.progress_percent());
+                let footer_pad_bottom: u16 = if t.scribe { 14 } else { 10 };
+
+                ui.vstack(
+                    LayoutStyle::fill().with_justify(Justify::SpaceBetween),
+                    |ui| {
+                        ui.vstack(
+                            LayoutStyle::fill_width()
+                                .with_padding(Edges::new(
+                                    margins.top,
+                                    margins.right,
+                                    0,
+                                    margins.left,
+                                ))
+                                .with_gap(if t.scribe { 40 } else { 28 }),
+                            |ui| {
+                                if !controller.chapter_title().is_empty() {
+                                    ui.text(
+                                        controller.chapter_title(),
+                                        TextStyle::new(t.title_size, t.palette.ink)
+                                            .with_bold(true)
+                                            .with_max_lines(1),
+                                    );
+                                }
+                                status_box(ui, mode, &title, detail, &buttons, Some(box_w));
+                            },
+                        );
+
+                        ui.hstack(
+                            LayoutStyle::fill_width()
+                                .with_height(Size::Fixed(24 + footer_pad_bottom))
+                                .with_padding(Edges::new(
+                                    0,
+                                    margins.right,
+                                    footer_pad_bottom,
+                                    margins.left,
+                                ))
+                                .with_align(Align::Center)
+                                .with_justify(Justify::SpaceBetween),
+                            |ui| {
+                                ui.text_with_layout(
+                                    controller.chapter_title(),
+                                    TextStyle::new(t.meta_size, t.palette.muted).with_max_lines(1),
+                                    LayoutStyle::fill_width(),
+                                );
+                                ui.text(
+                                    &footer_pct,
+                                    TextStyle::new(t.meta_size, t.palette.muted)
+                                        .with_align(TextAlign::Right)
+                                        .with_max_lines(1),
+                                );
+                            },
+                        );
+                    },
+                );
+            }
+        },
+    );
+}
+
 fn render_content_layer<A>(
     ui: &mut Ui<'_, A>,
     controller: &ReaderController,
     scene: &PageScene,
+    search_highlight: Option<&str>,
     show_immersive_footer: bool,
 ) -> NodeId {
     let t = *ui.theme();
@@ -304,7 +491,11 @@ fn render_content_layer<A>(
         PageScene::FullBleedRaster(img) => {
             ui.image(img.clone(), ImageFit::Stretch, LayoutStyle::fill())
         }
-        PageScene::Composite(comp) => {
+        PageScene::Composite(orig_comp) => {
+            let highlighted_owned = search_highlight
+                .filter(|kw| !kw.trim().is_empty())
+                .map(|kw| orig_comp.with_search_highlight(kw, t.palette.accent_bg, t.palette.accent_fg));
+            let comp = highlighted_owned.as_ref().unwrap_or(orig_comp);
             let margins = match &controller.panel.profile {
                 ControlProfile::Text(txt) => txt.margins,
                 ControlProfile::Comic(_) => ReaderMargins::for_profile(t.profile),
@@ -367,13 +558,19 @@ fn render_content_layer<A>(
                     },
                 );
                 if show_immersive_footer {
+                    let footer_pad_bottom: u16 = if t.scribe { 14 } else { 10 };
                     ui.vstack(
                         LayoutStyle::fill().with_justify(Justify::End),
                         |ui| {
                             ui.hstack(
                                 LayoutStyle::fill_width()
-                                    .with_height(Size::Fixed(24))
-                                    .with_padding(Edges::vh(0, margins.left))
+                                    .with_height(Size::Fixed(24 + footer_pad_bottom))
+                                    .with_padding(Edges::new(
+                                        0,
+                                        margins.right,
+                                        footer_pad_bottom,
+                                        margins.left,
+                                    ))
                                     .with_align(Align::Center)
                                     .with_justify(Justify::SpaceBetween),
                                 |ui| {
@@ -627,7 +824,7 @@ fn render_comic_chapter_strip<A, F>(
     F: Fn(ReaderAction) -> A + Copy,
 {
     let t = *ui.theme();
-    let strip_h = if t.scribe { 70 } else { 56 };
+    let strip_h = if t.scribe { 64 } else { 56 };
     let side_btn_w: u16 = if t.scribe { 104 } else { 84 };
     let value_w: u16 = if t.scribe { 84 } else { 72 };
     let total_pages = controller.page_count().max(1);
@@ -638,14 +835,6 @@ fn render_comic_chapter_strip<A, F>(
     ui.vstack(
         LayoutStyle::fill_width().with_height(Size::Fixed(strip_h)),
         |ui| {
-            // Subtle paper separation band on KS1 (KPW6 stays within 56px so total chrome = 208 < 212 per P12).
-            if t.scribe {
-                ui.panel(
-                    LayoutStyle::fill_width().with_height(Size::Fixed(6)),
-                    BoxStyle::solid(t.palette.paper),
-                    |_| {},
-                );
-            }
             ui.panel(
                 LayoutStyle::fill_width().with_height(Size::Fixed(t.control_border)),
                 BoxStyle::solid(t.palette.accent_bg),
@@ -660,13 +849,12 @@ fn render_comic_chapter_strip<A, F>(
                             .with_align(Align::Center)
                             .with_gap(t.gap_sm),
                         |ui| {
-                            // Left slot: fixed width for both `上一话` and `返回` (P15).
+                            // Left slot: borderless text button, fixed width for both `上一话` and `返回` (P15).
                             let left_lbl = if has_return {
                                 strings.strip_return.as_str()
                             } else {
                                 strings.strip_prev.as_str()
                             };
-                            let left_enabled = has_return || controller.chapter_index() > 0;
                             let left_act = if has_return {
                                 Some(map_action(ReaderAction::ReturnFromComicJump))
                             } else if controller.chapter_index() > 0 {
@@ -674,17 +862,17 @@ fn render_comic_chapter_strip<A, F>(
                             } else {
                                 None
                             };
-                            action_button_styled(
+                            bar_button_fixed(
                                 ui,
                                 left_lbl,
-                                None,
-                                ButtonVariant::Secondary,
-                                left_enabled,
+                                Some(IconId::Prev),
+                                false,
                                 Some(side_btn_w),
                                 left_act,
                             );
 
-                            continuous_slider_with_value_width(
+                            // Bare continuous scrubber (no `−`/`+` step buttons, `S-*-C2-Menu`).
+                            continuous_slider_bare(
                                 ui,
                                 cur_1based as i32,
                                 1,
@@ -704,15 +892,41 @@ fn render_comic_chapter_strip<A, F>(
 
                             let can_next =
                                 controller.chapter_index() + 1 < controller.chapter_count();
-                            action_button_styled(
-                                ui,
-                                &strings.strip_next,
-                                None,
-                                ButtonVariant::Secondary,
-                                can_next,
-                                Some(side_btn_w),
-                                can_next.then(|| map_action(ReaderAction::NextChapter)),
+                            // Borderless `下一话 ›` button (`S-*-C2-Menu`).
+                            let next_fg = if can_next {
+                                t.palette.ink
+                            } else {
+                                t.palette.disabled
+                            };
+                            let next_node = ui.panel(
+                                LayoutStyle::fixed(side_btn_w, t.touch)
+                                    .with_align(Align::Center)
+                                    .with_justify(Justify::Center),
+                                BoxStyle::solid(t.palette.paper)
+                                    .with_surface_class(SurfaceClass::Binary),
+                                |ui| {
+                                    ui.hstack(
+                                        LayoutStyle::default()
+                                            .with_align(Align::Center)
+                                            .with_gap(4),
+                                        |ui| {
+                                            ui.text(
+                                                &strings.strip_next,
+                                                TextStyle::new(t.caption_size, next_fg)
+                                                    .with_max_lines(1),
+                                            );
+                                            ui.icon(IconId::Next, t.icon_size, next_fg, false);
+                                        },
+                                    );
+                                },
                             );
+                            if can_next {
+                                ui.on_touch(
+                                    next_node,
+                                    map_action(ReaderAction::NextChapter),
+                                    PressStyle::InvertBinary,
+                                );
+                            }
                         },
                     );
                 },
@@ -1312,9 +1526,11 @@ fn render_text_panel<A, F>(
     }
 }
 
-/// In-panel font picker (`06-reader.md` §4.2, `S-*-R12-Fonts`): header `← 返回`
-/// + `导入字体`, grid of font cells (`4 cols` KS1 / `2 cols` KPW6), inverted
-/// selected cell, and in-list pager.
+/// In-panel font picker (`06-reader.md` §4.2, `S-*-R12-Fonts`, 2026-12-25):
+/// - Head row: `← 返回` (`112 / 96`) · `选择字体 · 共 N 款` · inline `pager` ·
+///   `导入字体` (`112 / 96`, text-only, no `Plus` icon).
+/// - Grid: KS1 `4 x 3 = 12/page` (`206x76`, gap `12`), KPW6 `3 x 3 = 9/page`
+///   (`193x64`, gap `8`), inverted selected cell, NO bottom pager (P13).
 fn render_font_picker_panel<A, F>(
     ui: &mut Ui<'_, A>,
     txt: &TextControlState,
@@ -1327,55 +1543,166 @@ fn render_font_picker_panel<A, F>(
     F: Fn(ReaderAction) -> A + Copy,
 {
     let t = *ui.theme();
-    let cols: u16 = if t.scribe { 4 } else { 2 };
-    let per_page: usize = if t.scribe { 8 } else { 6 };
+    let (cols, per_page, gap, side_btn_w, cell_h): (u16, usize, u16, u16, u16) = if t.scribe {
+        (4, 12, 12, 112, 76)
+    } else {
+        (3, 9, 8, 96, 64)
+    };
     let total_pages = fonts.len().div_ceil(per_page).max(1);
     let page = page_idx.min(total_pages - 1);
     let start = page * per_page;
     let end = (start + per_page).min(fonts.len());
+    let title_full = strings.font_picker_title(fonts.len());
+    let (title_lead, title_count) = match title_full.split_once(" · ") {
+        Some((a, b)) => (a, Some(format!(" · {b}"))),
+        None => (title_full.as_str(), None),
+    };
 
     ui.hstack(
         LayoutStyle::fill_width()
             .with_height(Size::Fixed(t.touch))
             .with_align(Align::Center)
-            .with_justify(Justify::SpaceBetween),
+            .with_justify(Justify::SpaceBetween)
+            .with_gap(t.gap_sm),
         |ui| {
-            bar_button(
-                ui,
-                &strings.back,
-                Some(IconId::Back),
-                false,
-                map_action(ReaderAction::ToggleFontPicker),
+            ui.hstack(
+                LayoutStyle::fill_width()
+                    .with_align(Align::Center)
+                    .with_gap(t.gap_sm),
+                |ui| {
+                    // Flush-left `← 返回` button aligned cleanly with the font grid left edge.
+                    let back_btn = ui.panel(
+                        LayoutStyle::default()
+                            .with_height(Size::Fixed(t.touch))
+                            .with_width(Size::Min(side_btn_w.min(92)))
+                            .with_align(Align::Start)
+                            .with_justify(Justify::Center),
+                        BoxStyle::solid(t.palette.paper)
+                            .with_surface_class(SurfaceClass::Binary),
+                        |ui| {
+                            ui.hstack(
+                                LayoutStyle::default()
+                                    .with_align(Align::Center)
+                                    .with_gap(4),
+                                |ui| {
+                                    ui.icon(IconId::Back, t.icon_size, t.palette.ink, false);
+                                    ui.text(
+                                        &strings.back,
+                                        TextStyle::new(t.caption_size, t.palette.ink)
+                                            .with_max_lines(1),
+                                    );
+                                },
+                            );
+                        },
+                    );
+                    ui.on_touch(
+                        back_btn,
+                        map_action(ReaderAction::ToggleFontPicker),
+                        PressStyle::InvertBinary,
+                    );
+
+                    ui.hstack(
+                        LayoutStyle::fill_width().with_align(Align::Center),
+                        |ui| {
+                            ui.text(
+                                title_lead,
+                                TextStyle::new(t.caption_size, t.palette.ink)
+                                    .with_bold(true)
+                                    .with_max_lines(1),
+                            );
+                            if let Some(cnt) = &title_count {
+                                ui.text(
+                                    cnt,
+                                    TextStyle::new(t.meta_size, t.palette.secondary)
+                                        .with_max_lines(1),
+                                );
+                            }
+                        },
+                    );
+                },
             );
-            bar_button(
-                ui,
-                &strings.text_font_import,
-                Some(IconId::Plus),
-                false,
-                map_action(ReaderAction::ImportFont),
+            ui.hstack(
+                LayoutStyle::default()
+                    .with_align(Align::Center)
+                    .with_gap(t.gap_sm),
+                |ui| {
+                    pager(
+                        ui,
+                        &PagerModel {
+                            current_page: page + 1,
+                            total_pages,
+                            jump_open: false,
+                            on_prev: (page > 0)
+                                .then(|| map_action(ReaderAction::FontPickerPageStep(-1))),
+                            on_open_jump: None,
+                            on_next: (page + 1 < total_pages)
+                                .then(|| map_action(ReaderAction::FontPickerPageStep(1))),
+                        },
+                    );
+                    // Flush-right `导入字体` button aligned with the font grid right edge.
+                    let import_btn = ui.panel(
+                        LayoutStyle::default()
+                            .with_height(Size::Fixed(t.touch))
+                            .with_width(Size::Min(side_btn_w.min(96)))
+                            .with_align(Align::End)
+                            .with_justify(Justify::Center),
+                        BoxStyle::solid(t.palette.paper)
+                            .with_surface_class(SurfaceClass::Binary),
+                        |ui| {
+                            ui.text(
+                                &strings.text_font_import,
+                                TextStyle::new(t.caption_size, t.palette.ink)
+                                    .with_align(TextAlign::Right)
+                                    .with_max_lines(1),
+                            );
+                        },
+                    );
+                    ui.on_touch(
+                        import_btn,
+                        map_action(ReaderAction::ImportFont),
+                        PressStyle::InvertBinary,
+                    );
+                },
             );
         },
     );
 
     ui.grid_with_gaps(
         cols,
-        t.gap_sm,
-        t.gap_sm,
+        gap,
+        gap,
         LayoutStyle::fill_width(),
         |ui| {
             for entry in &fonts[start..end] {
+                // Exact canonical built-in matching so `FontChoice::Songti` selects
+                // ONLY the built-in Songti cell and never double-selects NotoSerif.
                 let id_lc = entry.id.to_ascii_lowercase();
-                let name_lc = entry.display_name.to_ascii_lowercase();
                 let selected = match &txt.font_choice {
                     FontChoice::Custom(id) => entry.id == *id,
-                    FontChoice::Songti => {
-                        id_lc.contains("serif") || id_lc.contains("song") || name_lc.contains("serif")
+                    FontChoice::Songti | FontChoice::Serif => {
+                        entry.source == ReaderFontSource::BuiltIn
+                            && (id_lc == "song"
+                                || id_lc == "songti"
+                                || id_lc == "serif"
+                                || entry.display_name == strings.text_font_song)
                     }
-                    FontChoice::Heiti | FontChoice::SystemSans => {
-                        id_lc.contains("sans") || id_lc.contains("hei") || name_lc.contains("sans")
+                    FontChoice::Heiti => {
+                        entry.source == ReaderFontSource::BuiltIn
+                            && (id_lc == "hei"
+                                || id_lc == "heiti"
+                                || entry.display_name == strings.text_font_hei)
                     }
-                    FontChoice::Kaiti => id_lc.contains("kai") || name_lc.contains("kai"),
-                    _ => false,
+                    FontChoice::SystemSans => {
+                        entry.source == ReaderFontSource::System
+                            || id_lc == "sys"
+                            || id_lc == "system"
+                    }
+                    FontChoice::Kaiti => {
+                        entry.source == ReaderFontSource::BuiltIn
+                            && (id_lc == "kai"
+                                || id_lc == "kaiti"
+                                || entry.display_name == strings.text_font_kai)
+                    }
                 };
                 let (bg, fg, sub_fg) = if selected {
                     (
@@ -1394,24 +1721,33 @@ fn render_font_picker_panel<A, F>(
                 };
                 let cell = ui.panel(
                     LayoutStyle::fill_width()
-                        .with_height(Size::Fixed(if t.scribe { 76 } else { 64 }))
+                        .with_height(Size::Fixed(cell_h))
                         .with_padding(Edges::vh(0, t.inverted_text_inset))
+                        .with_align(Align::Center)
                         .with_justify(Justify::Center),
                     BoxStyle::bordered(Some(bg), t.palette.ink, t.control_border)
                         .with_surface_class(SurfaceClass::Binary),
                     |ui| {
-                        ui.vstack(LayoutStyle::fill_width().with_gap(2), |ui| {
-                            ui.text(
-                                &entry.display_name,
-                                TextStyle::new(t.caption_size, fg)
-                                    .with_bold(selected)
-                                    .with_max_lines(1),
-                            );
-                            ui.text(
-                                src_lbl,
-                                TextStyle::new(t.meta_size, sub_fg).with_max_lines(1),
-                            );
-                        });
+                        ui.vstack(
+                            LayoutStyle::fill_width()
+                                .with_align(Align::Center)
+                                .with_gap(2),
+                            |ui| {
+                                ui.text(
+                                    &entry.display_name,
+                                    TextStyle::new(t.caption_size, fg)
+                                        .with_bold(selected)
+                                        .with_align(TextAlign::Center)
+                                        .with_max_lines(1),
+                                );
+                                ui.text(
+                                    src_lbl,
+                                    TextStyle::new(t.meta_size, sub_fg)
+                                        .with_align(TextAlign::Center)
+                                        .with_max_lines(1),
+                                );
+                            },
+                        );
                     },
                 );
                 ui.on_touch(
@@ -1421,16 +1757,6 @@ fn render_font_picker_panel<A, F>(
                 );
             }
         },
-    );
-
-    pager(
-        ui,
-        page + 1,
-        total_pages,
-        false,
-        (page > 0).then(|| map_action(ReaderAction::FontPickerPageStep(-1))),
-        None,
-        (page + 1 < total_pages).then(|| map_action(ReaderAction::FontPickerPageStep(1))),
     );
 }
 
@@ -1549,7 +1875,8 @@ fn render_comic_panel<A, F>(
     ];
 
     if t.scribe {
-        // KS1 paired short rows: (版式 | 方向), (适配 | 抖动).
+        // KS1 paired short rows: equal 1:1 column splits + fixed 44px labels
+        // so `方向` and `抖动` align vertically down to the pixel (`KS1-C4-ComicPanel`).
         ui.hstack(
             LayoutStyle::fill_width()
                 .with_height(Size::Fixed(t.touch))
@@ -1558,7 +1885,7 @@ fn render_comic_panel<A, F>(
             |ui| {
                 ui.hstack(
                     LayoutStyle::default()
-                        .with_width(Size::Flex(3))
+                        .with_width(Size::Flex(1))
                         .with_height(Size::Fixed(t.touch))
                         .with_align(Align::Center)
                         .with_gap(t.gap_md),
@@ -1587,22 +1914,30 @@ fn render_comic_panel<A, F>(
                 );
                 ui.hstack(
                     LayoutStyle::default()
-                        .with_width(Size::Flex(2))
+                        .with_width(Size::Flex(1))
                         .with_height(Size::Fixed(t.touch))
                         .with_align(Align::Center)
                         .with_gap(t.gap_md),
                     |ui| {
-                        ui.text(
-                            &strings.comic_direction,
-                            TextStyle::new(
-                                t.caption_size,
-                                if is_strip {
-                                    t.palette.disabled
-                                } else {
-                                    t.palette.secondary
-                                },
-                            )
-                            .with_max_lines(1),
+                        ui.panel(
+                            LayoutStyle::fixed(44, t.touch)
+                                .with_align(Align::Start)
+                                .with_justify(Justify::Center),
+                            BoxStyle::default(),
+                            |ui| {
+                                ui.text(
+                                    &strings.comic_direction,
+                                    TextStyle::new(
+                                        t.caption_size,
+                                        if is_strip {
+                                            t.palette.disabled
+                                        } else {
+                                            t.palette.secondary
+                                        },
+                                    )
+                                    .with_max_lines(1),
+                                );
+                            },
                         );
                         segmented_control_with_mode(
                             ui,
@@ -1615,6 +1950,7 @@ fn render_comic_panel<A, F>(
                 );
             },
         );
+        panel_row_sep(ui);
         ui.hstack(
             LayoutStyle::fill_width()
                 .with_height(Size::Fixed(t.touch))
@@ -1623,7 +1959,7 @@ fn render_comic_panel<A, F>(
             |ui| {
                 ui.hstack(
                     LayoutStyle::default()
-                        .with_width(Size::Flex(3))
+                        .with_width(Size::Flex(1))
                         .with_height(Size::Fixed(t.touch))
                         .with_align(Align::Center)
                         .with_gap(t.gap_md),
@@ -1652,14 +1988,23 @@ fn render_comic_panel<A, F>(
                 );
                 ui.hstack(
                     LayoutStyle::default()
-                        .with_width(Size::Flex(4))
+                        .with_width(Size::Flex(1))
                         .with_height(Size::Fixed(t.touch))
                         .with_align(Align::Center)
                         .with_gap(t.gap_md),
                     |ui| {
-                        ui.text(
-                            &strings.comic_dither,
-                            TextStyle::new(t.caption_size, t.palette.secondary).with_max_lines(1),
+                        ui.panel(
+                            LayoutStyle::fixed(44, t.touch)
+                                .with_align(Align::Start)
+                                .with_justify(Justify::Center),
+                            BoxStyle::default(),
+                            |ui| {
+                                ui.text(
+                                    &strings.comic_dither,
+                                    TextStyle::new(t.caption_size, t.palette.secondary)
+                                        .with_max_lines(1),
+                                );
+                            },
                         );
                         segmented_control_with_mode(
                             ui,
@@ -1935,8 +2280,15 @@ where
     }
 }
 
-/// Built-in left TOC / Bookmarks drawer (`06-reader.md` §6, `16 / 12` rows per
-/// page, sort button hidden under Bookmarks, pager + upward jump list).
+/// Built-in left TOC / Bookmarks drawer (`06-reader.md` §6, `S-*-R3-Toc`,
+/// `S-*-R4-Bm`, `S-*-R5-BmEmpty`, 2026-12-25):
+/// - `17` KS1 (`60px` rows) / `13` KPW6 (`52px` rows) per page; KS1 inner
+///   margin `24px`, KPW6 `20px`.
+/// - Head row carries `目录 | 书签` + inline `pager` + `sort` (hidden under
+///   Bookmarks); NO bottom pager (P13); downward `jump_list_overlay` right-
+///   aligned to the pager.
+/// - Bookmarks empty state (`R5`) has primary `添加书签` CTA and NO desc line.
+/// - Bookmark rows support C8 in-place soft-delete `已删除 · 恢复` undo.
 fn render_toc_bookmark_drawer<A, F>(
     ui: &mut Ui<'_, A>,
     controller: &ReaderController,
@@ -1964,191 +2316,262 @@ fn render_toc_bookmark_drawer<A, F>(
         ),
     };
     let is_toc = active_tab == ReaderDrawerTab::Toc;
+    let tab_w = if t.scribe { 72 } else { 64 };
+    let sort_w = if t.scribe { 74 } else { 66 };
+    let pad_x = if t.scribe { 24 } else { t.margin };
 
-    render_reader_left_drawer(
-        ui,
-        controller.title(),
-        &subtitle,
-        map_action(ReaderAction::CloseDrawer),
-        |ui| {
-            // Underline tabs `目录 | 书签` + sort toggle (hidden under Bookmarks),
-            // anchored by a full-width 1px `ink` rule across the entire drawer width.
-            ui.vstack(LayoutStyle::fill_width(), |ui| {
-                ui.hstack(
-                    LayoutStyle::fill_width()
-                        .with_align(Align::Center)
-                        .with_justify(Justify::SpaceBetween),
-                    |ui| {
-                        tab_strip_borderless(
-                            ui,
-                            &[
-                                (
-                                    &strings.drawer_toc,
-                                    map_action(ReaderAction::OpenDrawer(ReaderDrawerTab::Toc)),
-                                ),
-                                (
-                                    &strings.drawer_bookmarks,
-                                    map_action(ReaderAction::OpenDrawer(
-                                        ReaderDrawerTab::Bookmarks,
-                                    )),
-                                ),
-                            ],
-                            if is_toc { 0 } else { 1 },
-                            Some(if t.scribe { 96 } else { 84 }),
-                        );
-                        if is_toc {
-                            let sort_lbl = if controller.panel.toc_ascending {
-                                strings.list.sort_asc.as_str()
-                            } else {
-                                strings.list.sort_desc.as_str()
-                            };
-                            bar_button(
+    let mut ordered: Vec<&TocItem> = toc.iter().collect();
+    if !controller.panel.toc_ascending {
+        ordered.reverse();
+    }
+    let bms = controller.bookmarks();
+    let (cur_page_0, total_pages) = if is_toc {
+        let total = ordered.len().div_ceil(per_page).max(1);
+        (controller.panel.toc_page.min(total - 1), total)
+    } else {
+        let total = bms.len().div_ceil(per_page).max(1);
+        (controller.panel.bookmarks_page.min(total - 1), total)
+    };
+
+    ui.zstack(LayoutStyle::fill(), |ui| {
+        render_reader_left_drawer(
+            ui,
+            controller.title(),
+            &subtitle,
+            map_action(ReaderAction::CloseDrawer),
+            |ui| {
+                // Full-bleed head row (`目录 | 书签` + inline `pager` + `sort`)
+                // with inner horizontal padding `pad_x` and edge-to-edge bottom rule.
+                ui.vstack(LayoutStyle::fill_width(), |ui| {
+                    ui.hstack(
+                        LayoutStyle::fill_width()
+                            .with_height(Size::Fixed(t.touch))
+                            .with_padding(Edges::vh(0, pad_x))
+                            .with_align(Align::Center)
+                            .with_justify(Justify::SpaceBetween),
+                        |ui| {
+                            tab_strip_borderless(
                                 ui,
-                                sort_lbl,
-                                Some(IconId::Sort),
-                                false,
-                                map_action(ReaderAction::ToggleTocSort),
+                                &[
+                                    (
+                                        &strings.drawer_toc,
+                                        map_action(ReaderAction::OpenDrawer(ReaderDrawerTab::Toc)),
+                                    ),
+                                    (
+                                        &strings.drawer_bookmarks,
+                                        map_action(ReaderAction::OpenDrawer(
+                                            ReaderDrawerTab::Bookmarks,
+                                        )),
+                                    ),
+                                ],
+                                if is_toc { 0 } else { 1 },
+                                Some(tab_w),
                             );
-                        }
-                    },
-                );
-                ui.panel(
-                    LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
-                    BoxStyle::solid(t.palette.ink),
-                    |_| {},
-                );
-            });
-
-            if is_toc {
-                let mut ordered: Vec<&TocItem> = toc.iter().collect();
-                if !controller.panel.toc_ascending {
-                    ordered.reverse();
-                }
-                let total_pages = ordered.len().div_ceil(per_page).max(1);
-                let page = controller.panel.toc_page.min(total_pages - 1);
-                let start = page * per_page;
-                let end = (start + per_page).min(ordered.len());
-
-                ui.vstack(LayoutStyle::fill(), |ui| {
-                    for item in &ordered[start..end] {
-                        let trailing = if item.is_locked {
-                            ChapterTrailing::LockWithPrice(item.meta.as_deref().unwrap_or(""))
-                        } else if let Some(m) = item.meta.as_deref() {
-                            ChapterTrailing::Text(m)
-                        } else {
-                            ChapterTrailing::None
-                        };
-                        chapter_row(
-                            ui,
-                            &ChapterRowModel {
-                                index_label: "",
-                                title: &item.title,
-                                sub_line: None,
-                                is_current: item.chapter_index == controller.chapter_index(),
-                                is_read: item.is_read,
-                                has_bookmark: item.has_bookmark,
-                                trailing,
-                                batch_selected: None,
-                                enabled: true,
-                                on_tap: Some(map_action(ReaderAction::SelectChapter(
-                                    item.chapter_index,
-                                ))),
-                            },
-                        );
-                    }
+                            ui.hstack(
+                                LayoutStyle::default().with_align(Align::Center),
+                                |ui| {
+                                    if total_pages > 1 {
+                                        let (on_prev, on_next) = if is_toc {
+                                            (
+                                                (cur_page_0 > 0)
+                                                    .then(|| map_action(ReaderAction::TocPageStep(-1))),
+                                                (cur_page_0 + 1 < total_pages)
+                                                    .then(|| map_action(ReaderAction::TocPageStep(1))),
+                                            )
+                                        } else {
+                                            (
+                                                (cur_page_0 > 0).then(|| {
+                                                    map_action(ReaderAction::BookmarksPageStep(-1))
+                                                }),
+                                                (cur_page_0 + 1 < total_pages).then(|| {
+                                                    map_action(ReaderAction::BookmarksPageStep(1))
+                                                }),
+                                            )
+                                        };
+                                        pager(
+                                            ui,
+                                            &PagerModel {
+                                                current_page: cur_page_0 + 1,
+                                                total_pages,
+                                                jump_open: controller.panel.drawer_jump_open,
+                                                on_prev,
+                                                on_open_jump: Some(map_action(
+                                                    ReaderAction::ToggleDrawerJump,
+                                                )),
+                                                on_next,
+                                            },
+                                        );
+                                    }
+                                    if is_toc {
+                                        let sort_lbl = if controller.panel.toc_ascending {
+                                            strings.list.sort_asc.as_str()
+                                        } else {
+                                            strings.list.sort_desc.as_str()
+                                        };
+                                        bar_button_fixed(
+                                            ui,
+                                            sort_lbl,
+                                            Some(IconId::Sort),
+                                            false,
+                                            Some(sort_w),
+                                            Some(map_action(ReaderAction::ToggleTocSort)),
+                                        );
+                                    }
+                                },
+                            );
+                        },
+                    );
+                    ui.panel(
+                        LayoutStyle::fill_width().with_height(Size::Fixed(t.rule_width)),
+                        BoxStyle::solid(t.palette.ink),
+                        |_| {},
+                    );
                 });
 
-                if controller.panel.drawer_jump_open && total_pages > 1 {
-                    let ranges: Vec<String> = (0..total_pages)
-                        .map(|p| {
-                            let s = p * per_page;
-                            let e = ((p + 1) * per_page).min(ordered.len()).saturating_sub(1);
-                            format!(
-                                "{}–{}",
-                                ordered[s].chapter_index + 1,
-                                ordered[e].chapter_index + 1
-                            )
-                        })
-                        .collect();
-                    let entries: Vec<JumpPageEntry<'_, A>> = ranges
-                        .iter()
-                        .enumerate()
-                        .map(|(p, r)| JumpPageEntry {
-                            page: p + 1,
-                            range_label: r.as_str(),
-                            on_select: map_action(ReaderAction::TocJumpToPage(p + 1)),
-                        })
-                        .collect();
-                    jump_list(
-                        ui,
-                        &entries,
-                        page + 1,
-                        controller.panel.drawer_jump_group_page,
-                        (controller.panel.drawer_jump_group_page > 1)
-                            .then(|| map_action(ReaderAction::DrawerJumpGroupStep(-1))),
-                        Some(map_action(ReaderAction::DrawerJumpGroupStep(1))),
-                        &strings.list,
-                    );
-                }
+                if is_toc {
+                    let start = cur_page_0 * per_page;
+                    let end = (start + per_page).min(ordered.len());
 
-                pager(
-                    ui,
-                    page + 1,
-                    total_pages,
-                    controller.panel.drawer_jump_open,
-                    (page > 0).then(|| map_action(ReaderAction::TocPageStep(-1))),
-                    Some(map_action(ReaderAction::ToggleDrawerJump)),
-                    (page + 1 < total_pages).then(|| map_action(ReaderAction::TocPageStep(1))),
-                );
-            } else {
-                let bms = controller.bookmarks();
-                if bms.is_empty() {
+                    ui.vstack(LayoutStyle::fill(), |ui| {
+                        for item in &ordered[start..end] {
+                            let idx_str = (item.chapter_index + 1).to_string();
+                            let trailing = if item.is_locked {
+                                ChapterTrailing::LockWithPrice(item.meta.as_deref().unwrap_or(""))
+                            } else if let Some(m) = item.meta.as_deref()
+                                && !m.is_empty()
+                            {
+                                ChapterTrailing::Text(m)
+                            } else {
+                                ChapterTrailing::None
+                            };
+                            chapter_row_with_padding(
+                                ui,
+                                &ChapterRowModel {
+                                    index_label: &idx_str,
+                                    title: &item.title,
+                                    progress_label: None,
+                                    is_current: item.chapter_index == controller.chapter_index(),
+                                    is_read: item.is_read,
+                                    has_bookmark: item.has_bookmark,
+                                    trailing,
+                                    batch_selected: None,
+                                    enabled: true,
+                                    row_height: None,
+                                    on_tap: Some(map_action(ReaderAction::SelectChapter(
+                                        item.chapter_index,
+                                    ))),
+                                },
+                                pad_x,
+                            );
+                        }
+                    });
+                } else if bms.is_empty() {
+                    // `R5-BmEmpty`: icon + title + primary `添加书签` button, no description line.
                     empty_state(
                         ui,
                         IconId::Bookmark,
                         &strings.drawer_bookmarks_empty_title,
-                        Some(&strings.drawer_bookmarks_empty_desc),
                         None,
+                        Some((
+                            strings.drawer_add_bookmark.as_str(),
+                            map_action(ReaderAction::ToggleBookmark),
+                        )),
                     );
                 } else {
-                    let bm_per_page = (per_page / 2).max(6);
-                    let total_pages = bms.len().div_ceil(bm_per_page).max(1);
-                    let page = controller.panel.bookmarks_page.min(total_pages - 1);
-                    let start = page * bm_per_page;
-                    let end = (start + bm_per_page).min(bms.len());
+                    let start = cur_page_0 * per_page;
+                    let end = (start + per_page).min(bms.len());
 
                     ui.vstack(LayoutStyle::fill(), |ui| {
                         for (idx, bm) in bms[start..end].iter().enumerate() {
                             let global_idx = start + idx;
-                            bookmark_row(
+                            bookmark_row_with_undo_padding(
                                 ui,
-                                &bm.label,
-                                &bm.location_meta,
-                                true,
-                                map_action(ReaderAction::JumpToBookmark(global_idx)),
-                                map_action(ReaderAction::RemoveBookmark(global_idx)),
+                                &BookmarkRowModel {
+                                    excerpt: &bm.label,
+                                    location_meta: &bm.location_meta,
+                                    deleted: bm.deleted,
+                                    row_height: None,
+                                    on_jump: (!bm.deleted).then(|| {
+                                        map_action(ReaderAction::JumpToBookmark(global_idx))
+                                    }),
+                                    on_delete: (!bm.deleted).then(|| {
+                                        map_action(ReaderAction::RemoveBookmark(global_idx))
+                                    }),
+                                    on_restore: bm.deleted.then(|| {
+                                        map_action(ReaderAction::RestoreBookmark(global_idx))
+                                    }),
+                                },
+                                pad_x,
+                                &strings.list,
                             );
                         }
                     });
-
-                    pager(
-                        ui,
-                        page + 1,
-                        total_pages,
-                        controller.panel.drawer_jump_open,
-                        (page > 0).then(|| map_action(ReaderAction::BookmarksPageStep(-1))),
-                        Some(map_action(ReaderAction::ToggleDrawerJump)),
-                        (page + 1 < total_pages)
-                            .then(|| map_action(ReaderAction::BookmarksPageStep(1))),
-                    );
                 }
-            }
-        },
-    );
+            },
+        );
+
+        // Downward jump list aligned to the drawer head-row pager (`S-*-R3-Toc`).
+        if controller.panel.drawer_jump_open && total_pages > 1 {
+            let ranges: Vec<String> = if is_toc {
+                (0..total_pages)
+                    .map(|p| {
+                        let s = p * per_page;
+                        let e = ((p + 1) * per_page).min(ordered.len()).saturating_sub(1);
+                        format!(
+                            "{}–{}",
+                            ordered[s].chapter_index + 1,
+                            ordered[e].chapter_index + 1
+                        )
+                    })
+                    .collect()
+            } else {
+                (0..total_pages)
+                    .map(|p| {
+                        let s = p * per_page + 1;
+                        let e = ((p + 1) * per_page).min(bms.len());
+                        format!("{s}–{e}")
+                    })
+                    .collect()
+            };
+            let entries: Vec<JumpPageEntry<'_, A>> = ranges
+                .iter()
+                .enumerate()
+                .map(|(p, r)| JumpPageEntry {
+                    page: p + 1,
+                    range_label: r.as_str(),
+                    on_select: map_action(if is_toc {
+                        ReaderAction::TocJumpToPage(p + 1)
+                    } else {
+                        ReaderAction::BookmarksJumpToPage(p + 1)
+                    }),
+                })
+                .collect();
+            let drawer_w = t.reader_drawer_width();
+            let right_strip = (t.logical_width as u16).saturating_sub(drawer_w);
+            let right_inset = right_strip
+                .saturating_add(pad_x)
+                .saturating_add(if is_toc { sort_w } else { 0 });
+            // Below drawer header + tab/pager head row (`~161 / 121` below status bar).
+            let anchor_top = if t.scribe { 161 } else { 121 };
+            jump_list_overlay(
+                ui,
+                anchor_top,
+                right_inset,
+                &entries,
+                cur_page_0 + 1,
+                controller.panel.drawer_jump_group_page,
+                (controller.panel.drawer_jump_group_page > 1)
+                    .then(|| map_action(ReaderAction::DrawerJumpGroupStep(-1))),
+                Some(map_action(ReaderAction::DrawerJumpGroupStep(1))),
+                Some(map_action(ReaderAction::ToggleDrawerJump)),
+                &strings.list,
+            );
+        }
+    });
 }
 
 /// 7. Unified Image Lightbox (illustrations & comic zoom, NO status bar,
-/// `06-reader.md` §7).
+/// `pale` backdrop, borderless `− / 1:1 / +` controls, `06-reader.md` §7).
 fn render_lightbox_view<A, F>(
     ui: &mut Ui<'_, A>,
     lb: &ImageLightboxState,
@@ -2167,9 +2590,10 @@ where
         .saturating_sub(top_bar_total_logical * u32::from(t.scale_factor))
         .max(64);
     let rendered = lb.render_image(t.physical_width, avail_phys_h);
+    let reset_w = if t.scribe { 64 } else { 56 };
 
     ui.vstack(LayoutStyle::fill(), |ui| {
-        // Top bar at y=0 (no status bar): caption · fixed zoom% · `−` · `1:1` · `+` · `×`.
+        // Top bar at y=0 (no status bar): caption · fixed zoom% · borderless `−` · `1:1` · `+` · `×`.
         ui.vstack(LayoutStyle::fill_width(), |ui| {
             ui.panel(
                 LayoutStyle::fill_width()
@@ -2193,7 +2617,7 @@ where
                             ui.hstack(
                                 LayoutStyle::default()
                                     .with_align(Align::Center)
-                                    .with_gap(t.gap_sm),
+                                    .with_gap(4),
                                 |ui| {
                                     ui.panel(
                                         LayoutStyle::fixed(64, t.touch)
@@ -2209,27 +2633,36 @@ where
                                             );
                                         },
                                     );
-                                    action_button(
+                                    vector_step_button(
                                         ui,
-                                        "−",
-                                        None,
                                         false,
                                         true,
                                         Some(map_action(ReaderAction::LightboxZoomStep(-1))),
                                     );
-                                    action_button(
-                                        ui,
-                                        &strings.lightbox_reset,
-                                        None,
-                                        false,
-                                        true,
-                                        Some(map_action(ReaderAction::LightboxResetZoom)),
+                                    let reset_btn = ui.panel(
+                                        LayoutStyle::fixed(reset_w, t.touch)
+                                            .with_align(Align::Center)
+                                            .with_justify(Justify::Center),
+                                        BoxStyle::solid(t.palette.paper)
+                                            .with_surface_class(SurfaceClass::Binary),
+                                        |ui| {
+                                            ui.text(
+                                                &strings.lightbox_reset,
+                                                TextStyle::new(t.caption_size, t.palette.ink)
+                                                    .with_bold(true)
+                                                    .with_align(TextAlign::Center)
+                                                    .with_max_lines(1),
+                                            );
+                                        },
                                     );
-                                    action_button(
+                                    ui.on_touch(
+                                        reset_btn,
+                                        map_action(ReaderAction::LightboxResetZoom),
+                                        PressStyle::InvertBinary,
+                                    );
+                                    vector_step_button(
                                         ui,
-                                        "+",
-                                        None,
-                                        false,
+                                        true,
                                         true,
                                         Some(map_action(ReaderAction::LightboxZoomStep(1))),
                                     );
@@ -2252,7 +2685,9 @@ where
             );
         });
 
-        ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.paper), |ui| {
+        // `06 §7`: Lightbox image backdrop uses `t.palette.pale` so the image
+        // frame boundary stays clear in both Light and Dark mode.
+        ui.panel(LayoutStyle::fill(), BoxStyle::solid(t.palette.pale), |ui| {
             ui.image(rendered, ImageFit::Contain, LayoutStyle::fill());
         });
     })

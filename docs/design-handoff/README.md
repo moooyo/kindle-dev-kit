@@ -11,7 +11,7 @@ This is the implementation handoff for the shared **Kindle Suite** UI: one E-ink
 
 Shared code lives in `moooyo/kindle-dev-kit`, mainly `kindle-eink-ui` (tokens + widgets), `kindle-app-shell` (shelf, settings, chrome, lists, detail, search, QR, sleep), `kindle-reader-kit` (reader chrome and panels), `kindle-comic-kit` and `kindle-ime` (keyboard).
 
-The design source is the Claude Design canvas **“Kindle Suite E-ink 设计系统”**. It was exported here on 2026-12-17 from the latest published version.
+The design source is the Claude Design canvas **“Kindle Suite E-ink 设计系统”**. It was exported here on 2026-12-25 from the latest published version. If you already started from an earlier package, read [`10-changelog.md`](10-changelog.md) first: Part A if you have the first 2026-12-25 package, Parts A and B if you have the 2026-12-17 one.
 
 ## Source of truth
 
@@ -28,11 +28,12 @@ The design source is the Claude Design canvas **“Kindle Suite E-ink 设计系�
 | [`02-foundations.md`](02-foundations.md) + [`tokens.json`](tokens.json) | Devices, palette (light/dark), type scale, layout metrics, icon set |
 | [`03-components.md`](03-components.md) | Every shared control: anatomy, KS1/KPW6 sizes, states, behaviour, which widget it maps to |
 | [`04-app-framework.md`](04-app-framework.md) | The shared frame (shelf + settings + nav), the App config schemas (nav, settings groups, reader tabs), and the 4 app configs |
-| [`05-pages.md`](05-pages.md) | Shelf, settings (KS1 two-pane / KPW6 two-level), search + keyboard, book/comic detail, catalog, sleep, scan-QR, overlays |
-| [`06-reader.md`](06-reader.md) | The shared reader (text + comic): chrome, bottom tabs, panels, App tabs, TOC/bookmark drawer, lightbox, tap zones, stylus |
+| [`05-pages.md`](05-pages.md) | Shelf, settings (KS1 two-pane / KPW6 two-level), search + keyboard, book/comic detail (the chapter list lives here), in-book search, sleep, scan-QR, overlays |
+| [`06-reader.md`](06-reader.md) | The shared reader (text + comic): chrome, bottom tabs, panels, App tabs, TOC/bookmark drawer, loading and failure, search hits, lightbox, tap zones, stylus |
 | [`07-states.md`](07-states.md) | Catalogue of every artboard and state, with props and screenshot links |
 | [`08-spec-delta.md`](08-spec-delta.md) | What changed against `ui-ux-design-spec.md` and current code (tokens, widgets, behaviour) |
 | [`09-implementation-plan.md`](09-implementation-plan.md) | Suggested order of work per crate/app, acceptance checklist, verification |
+| [`10-changelog.md`](10-changelog.md) | What changed since the earlier packages |
 
 ## Folders
 
@@ -40,7 +41,7 @@ The design source is the Claude Design canvas **“Kindle Suite E-ink 设计系�
 |---|---|
 | `screens/` | One PNG per artboard. Device boards are **1:1 physical pixels, 8-bit grayscale** (KS1 1860×2480, KPW6 1272×1696), so they can go on a device for visual sign-off. Documentation boards (foundations / components) are RGB at 1× |
 | `layout/` | One JSON per device-sized artboard: every visible control (tag, role, accessible name, box, background, border, state) and every text run (text, box, font size, weight, color), in **logical px**. Use these for exact geometry instead of measuring PNGs |
-| `icons/` | The 30 icons as standalone SVGs (24×24 grid, stroke 1.9, square caps, miter joins) + `icons.json` (path data) |
+| `icons/` | The 26 icons as standalone SVGs (24×24 grid, stroke 1.9, square caps, miter joins) + `icons.json` (path data) |
 | `prototype/` | The design source: every artboard's `.dc.html`, `canvas.json` (board index, titles, notes), and `FORMAT.md` (how to read the files) |
 
 Board naming: `KS1-*` / `KPW6-*` are interactive pages. `S-<dev>-<code>-*` are state boards: each imports one page with fixed props (see `07-states.md`). `C*` / `F*` / `Main` are documentation boards.
@@ -55,7 +56,7 @@ Board naming: `KS1-*` / `KPW6-*` are interactive pages. `S-<dev>-<code>-*` are s
 
 ## Repository archive note
 
-To keep the shared `kindle-dev-kit` submodule lightweight across all four app repos, this directory commits the specifications (`*.md`), [`tokens.json`](tokens.json), [`i18n-zh-CN.json`](i18n-zh-CN.json) (canonical App-injected `suite.*` string catalog), `icons/`, and `layout/*.json` (~1.6 MB total). The 28 MB `screens/` PNGs and `prototype/` HTML sources are kept outside git in the design handoff release archive.
+To keep the shared `kindle-dev-kit` submodule lightweight across all four app repos, this directory commits the specifications (`*.md`), [`tokens.json`](tokens.json), [`i18n-zh-CN.json`](i18n-zh-CN.json) (canonical App-injected `suite.*` string catalog), `icons/`, and `layout/*.json` (~1.6 MB total). The `screens/` PNGs and `prototype/` HTML sources are kept outside git in the design handoff release archive.
 
 ## Where to put it and how to start
 
