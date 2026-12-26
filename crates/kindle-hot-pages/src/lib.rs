@@ -15,8 +15,11 @@
 //!
 //! Design invariants learned across Aidoku, WeRead, and BiliComics on Kindle:
 //! - Cold-start recording gate: refuse to overwrite when total resident pages
-//!   exceed `max_cold_resident_pages` (default 12 MiB) or when an existing valid
-//!   record already covers all requested `flags` bits.
+//!   exceed `max_cold_resident_pages` (default 12 MiB) OR when resident pages
+//!   reach `max_cold_resident_ratio_pct` (default 85%) of the mapped executable
+//!   (preventing lean 6–9 MiB Fat-LTO binaries from recording 100%-resident warm
+//!   caches as 4 full-segment runs), or when an existing valid record already
+//!   covers all requested `flags` bits.
 //! - Segment priority: record executable `r-xp` (`.text`) mappings first, then
 //!   read-only `r--p` (`.rodata`), then remaining readable mappings (`.data`),
 //!   so low-address `.rodata` can never truncate `.text` under a byte budget.
@@ -35,6 +38,7 @@ pub const HOT_RUN_BYTES: usize = 12;
 pub const MAX_HOT_RUNS: usize = 4096;
 pub const DEFAULT_MAX_HOT_BYTES: u64 = 12 * 1024 * 1024;
 pub const DEFAULT_MAX_COLD_RESIDENT_PAGES: usize = 3072; // 12 MiB at 4 KiB pages
+pub const DEFAULT_MAX_COLD_RESIDENT_RATIO_PCT: u8 = 85; // Reject >=85% resident warm caches on lean binaries
 pub const DEFAULT_RECORD_MERGE_GAP: u64 = 16 * 1024;
 pub const DEFAULT_READ_COALESCE_GAP: u64 = 32 * 1024;
 pub const FAT32_MTIME_TOLERANCE_SEC: i64 = 2;
@@ -97,6 +101,11 @@ pub struct RecordConfig {
     pub requested_flags: u8,
     pub max_hot_bytes: u64,
     pub max_cold_resident_pages: usize,
+    /// Relative cold-start gate expressed as an integer percentage (`1..=99`).
+    /// When `resident_pages / mapped_pages >= max_cold_resident_ratio_pct%`,
+    /// recording returns [`RecordOutcome::SkippedWarmCache`]. Values `>= 100`
+    /// disable the ratio check.
+    pub max_cold_resident_ratio_pct: u8,
     pub fresh_merge_gap: u64,
     pub upgrade_merge_gap: u64,
     pub fat32_tolerant: bool,
@@ -108,11 +117,33 @@ impl Default for RecordConfig {
             requested_flags: 0,
             max_hot_bytes: DEFAULT_MAX_HOT_BYTES,
             max_cold_resident_pages: DEFAULT_MAX_COLD_RESIDENT_PAGES,
+            max_cold_resident_ratio_pct: DEFAULT_MAX_COLD_RESIDENT_RATIO_PCT,
             fresh_merge_gap: DEFAULT_RECORD_MERGE_GAP,
             upgrade_merge_gap: 0,
             fat32_tolerant: true,
         }
     }
+}
+
+/// Return `true` when the observed executable residency indicates a warm page
+/// cache rather than a cold startup, combining the absolute page cap and the
+/// relative mapped-page ratio gate.
+pub fn exceeds_cold_resident_gate(
+    resident_pages: usize,
+    mapped_pages: usize,
+    config: &RecordConfig,
+) -> bool {
+    if resident_pages > config.max_cold_resident_pages {
+        return true;
+    }
+    if config.max_cold_resident_pages == usize::MAX
+        || config.max_cold_resident_ratio_pct >= 100
+        || mapped_pages == 0
+    {
+        return false;
+    }
+    (resident_pages as u128) * 100
+        >= (mapped_pages as u128) * u128::from(config.max_cold_resident_ratio_pct)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -508,6 +539,7 @@ pub fn record_current_exe(
     }
 
     let mut total_resident_pages = 0usize;
+    let mut total_mapped_pages = 0usize;
     let mut bucket_runs: Vec<Vec<HotRun>> = Vec::with_capacity(regions.len());
     for region in &regions {
         let map_len = region.end - region.start;
@@ -526,6 +558,7 @@ pub fn record_current_exe(
         if rc != 0 {
             continue;
         }
+        total_mapped_pages += num_pages;
         total_resident_pages += resident.iter().filter(|&&b| (b & 1) != 0).count();
         let runs = runs_from_resident_bitmap(
             &resident,
@@ -542,7 +575,7 @@ pub fn record_current_exe(
     if total_resident_pages == 0 {
         return Ok(RecordOutcome::SkippedNoResidentPages);
     }
-    if total_resident_pages > config.max_cold_resident_pages {
+    if exceeds_cold_resident_gate(total_resident_pages, total_mapped_pages, config) {
         return Ok(RecordOutcome::SkippedWarmCache {
             resident_pages: total_resident_pages,
         });
@@ -704,6 +737,37 @@ mod tests {
         assert_eq!(coalesced, vec![(0x0, 0x10000), (0x20000, 0x4000)]);
     }
 
+    #[test]
+    fn warm_cache_ratio_gate_rejects_nearly_full_binary_regardless_of_size() {
+        let def = RecordConfig::default();
+        assert_eq!(def.max_cold_resident_ratio_pct, DEFAULT_MAX_COLD_RESIDENT_RATIO_PCT);
+
+        // Lean 6.45 MiB binary (~1650 pages): warm 100% resident must be rejected
+        // even though 1650 < DEFAULT_MAX_COLD_RESIDENT_PAGES (3072).
+        assert!(exceeds_cold_resident_gate(1650, 1650, &def));
+        // Real cold startup (~55.3% resident = 913 / 1650 pages) must pass.
+        assert!(!exceeds_cold_resident_gate(913, 1650, &def));
+
+        // Exact 85% boundary.
+        assert!(exceeds_cold_resident_gate(850, 1000, &def));
+        assert!(!exceeds_cold_resident_gate(849, 1000, &def));
+
+        // Absolute cap still triggers for very large binaries even below 85%.
+        assert!(exceeds_cold_resident_gate(3073, 10_000, &def));
+
+        // Explicit opt-outs disable ratio gating for tests.
+        let no_ratio = RecordConfig {
+            max_cold_resident_ratio_pct: 100,
+            ..def
+        };
+        assert!(!exceeds_cold_resident_gate(1650, 1650, &no_ratio));
+        let unlimited = RecordConfig {
+            max_cold_resident_pages: usize::MAX,
+            ..def
+        };
+        assert!(!exceeds_cold_resident_gate(1650, 1650, &unlimited));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn record_current_exe_writes_khot0001_skips_repeat_and_upgrades_flags() {
@@ -715,6 +779,7 @@ mod tests {
 
         let cfg = RecordConfig {
             requested_flags: 0b01,
+            max_cold_resident_ratio_pct: 100,
             ..RecordConfig::default()
         };
         let first = record_current_exe(&out, None, &cfg).unwrap();
@@ -736,6 +801,7 @@ mod tests {
         // Requesting a new flag bit upgrades flags to 0b11.
         let upgrade_cfg = RecordConfig {
             requested_flags: 0b10,
+            max_cold_resident_ratio_pct: 100,
             ..RecordConfig::default()
         };
         match record_current_exe(&out, None, &upgrade_cfg).unwrap() {
